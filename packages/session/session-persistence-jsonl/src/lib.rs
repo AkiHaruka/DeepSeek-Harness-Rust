@@ -495,7 +495,8 @@ impl JsonlSessionPersistence {
                 Ok((header, events, torn_truncate_to))
             }
             dsh_session_format::HeaderReadResult::MigrationRequired { .. } => {
-                let hdr_map = dsh_session_format::migrations::parse_raw_header_line(first)?;
+                let (hdr_map, seed_length) =
+                    dsh_session_format::migrations::parse_raw_header_line_with_seed(first)?;
                 if hdr_map.get("id").and_then(|v| v.as_str()) != Some(expected_id.as_str()) {
                     anyhow::bail!(
                         "legacy session header id does not match expected {:?}",
@@ -503,14 +504,15 @@ impl JsonlSessionPersistence {
                     );
                 }
                 let mut raw_events = Vec::new();
-                let mut inherited_count = 0u64;
+                let mut inherited_count = seed_length.unwrap_or(0);
                 for (idx, line) in lines.enumerate() {
                     let v: serde_json::Value = serde_json::from_str(line)?;
                     let ev = dsh_session_format::RawSessionEvent::from_value(
                         &v,
                         &format!("legacy event {idx}"),
                     )?;
-                    if ev.event_type == "session/end-seed"
+                    if seed_length.is_none()
+                        && ev.event_type == "session/end-seed"
                         && ev.data.get("inherited").and_then(|b| b.as_bool()) == Some(true)
                     {
                         inherited_count = ev.seq;
@@ -686,7 +688,7 @@ impl Plugin for JsonlPersistencePlugin {
 
             let b_create = Arc::clone(&backend);
             ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
-                b_create.enqueue_create(ev.session.header().clone(), ev.session.snapshot_events());
+                b_create.enqueue_create(ev.session.header().clone(), ev.seed_events());
             });
 
             let b_ev = Arc::clone(&backend);

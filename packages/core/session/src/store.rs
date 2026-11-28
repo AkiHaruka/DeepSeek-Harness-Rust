@@ -6,6 +6,7 @@ use std::sync::Arc;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_util::{now_millis, SessionId};
 use parking_lot::RwLock;
+use tokio::sync::OnceCell;
 
 use crate::session::Session;
 use crate::types::{SessionEvent, SessionHeader, SessionHeaderMeta, SESSION_FORMAT_VERSION};
@@ -13,6 +14,13 @@ use crate::types::{SessionEvent, SessionHeader, SessionHeaderMeta, SESSION_FORMA
 #[derive(Clone)]
 pub struct SessionCreatedEvent {
     pub session: Arc<Session>,
+}
+
+impl SessionCreatedEvent {
+    /// Events already present when the Session was created or resumed.
+    pub fn seed_events(&self) -> Vec<SessionEvent> {
+        self.session.seed_events()
+    }
 }
 
 #[derive(Clone)]
@@ -45,17 +53,39 @@ pub trait SessionPersistence: Send + Sync + 'static {
 
 pub struct SessionStore {
     ctx: Context,
-    sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
-    order: RwLock<Vec<SessionId>>,
+    state: RwLock<StoreState>,
     persistence: RwLock<Option<Arc<dyn SessionPersistence>>>,
+}
+
+type Recovery = OnceCell<Result<Arc<Session>, Arc<anyhow::Error>>>;
+
+#[derive(Default)]
+struct StoreState {
+    sessions: indexmap::IndexMap<SessionId, Arc<Session>>,
+    recovering: HashMap<SessionId, Arc<Recovery>>,
+}
+
+struct RecoveryTicket<'a> {
+    state: &'a RwLock<StoreState>,
+    id: &'a SessionId,
+    recovery: Arc<Recovery>,
+}
+
+impl Drop for RecoveryTicket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.write();
+        // The map and this final ticket are the only two owners.
+        if Arc::strong_count(&self.recovery) == 2 {
+            state.recovering.remove(self.id);
+        }
+    }
 }
 
 impl SessionStore {
     pub fn new(ctx: Context) -> Arc<Self> {
         let store = Arc::new(Self {
             ctx: ctx.clone(),
-            sessions: RwLock::new(HashMap::new()),
-            order: RwLock::new(Vec::new()),
+            state: RwLock::new(StoreState::default()),
             persistence: RwLock::new(None),
         });
         ctx.provide_named("sessions", Arc::clone(&store));
@@ -80,9 +110,6 @@ impl SessionStore {
         meta: SessionHeaderMeta,
         seed: Vec<SessionEvent>,
     ) -> anyhow::Result<Arc<Session>> {
-        if self.sessions.read().contains_key(&id) {
-            anyhow::bail!("session {:?} already exists in store", id.as_str());
-        }
         let header = SessionHeader {
             version: SESSION_FORMAT_VERSION,
             id: id.clone(),
@@ -94,24 +121,43 @@ impl SessionStore {
             delegation_depth: meta.delegation_depth.or(Some(0)),
             agent_preset: meta.agent_preset,
         };
-        let session = Arc::new(Session::new(header, seed, Some(self.ctx.clone())));
+        let session = Arc::new(Session::new_with_publication(header, seed, Some(self.ctx.clone()), false));
         {
-            self.sessions.write().insert(id.clone(), Arc::clone(&session));
-            self.order.write().push(id);
+            let mut state = self.state.write();
+            if state.sessions.contains_key(&id) || state.recovering.contains_key(&id) {
+                anyhow::bail!("session {:?} already exists or is being recovered", id.as_str());
+            }
+            state.sessions.insert(id, Arc::clone(&session));
         }
-        self.ctx.emit(
-            "session/created",
-            &SessionCreatedEvent {
-                session: Arc::clone(&session),
-            },
-        );
+        self.publish_created(&session);
         Ok(session)
     }
 
+    fn publish_created(&self, session: &Arc<Session>) {
+        self.ctx.emit(
+            "session/created",
+            &SessionCreatedEvent {
+                session: Arc::clone(session),
+            },
+        );
+        session.enable_publication();
+    }
+
     pub async fn resume(&self, id: &SessionId, cwd: Option<&str>) -> anyhow::Result<Arc<Session>> {
-        if let Some(existing) = self.get(id) {
-            return Ok(existing);
-        }
+        let ticket = {
+            let mut state = self.state.write();
+            if let Some(existing) = state.sessions.get(id) {
+                return Ok(Arc::clone(existing));
+            }
+            let recovery = Arc::clone(state.recovering.entry(id.clone()).or_default());
+            RecoveryTicket { state: &self.state, id, recovery }
+        };
+        ticket.recovery.get_or_init(|| async {
+            self.recover(id, cwd).await.map_err(Arc::new)
+        }).await.clone().map_err(anyhow::Error::msg)
+    }
+
+    async fn recover(&self, id: &SessionId, cwd: Option<&str>) -> anyhow::Result<Arc<Session>> {
         let backend = self
             .persistence
             .read()
@@ -121,36 +167,29 @@ impl SessionStore {
             .open(id, cwd)
             .await?
             .ok_or_else(|| anyhow::anyhow!("session {:?} not found", id.as_str()))?;
-        let session = Arc::new(Session::new(header, events, Some(self.ctx.clone())));
-        {
-            self.sessions.write().insert(id.clone(), Arc::clone(&session));
-            self.order.write().push(id.clone());
+        if &header.id != id {
+            anyhow::bail!("persistence returned a different session ID");
         }
-        self.ctx.emit(
-            "session/created",
-            &SessionCreatedEvent {
-                session: Arc::clone(&session),
-            },
-        );
+        let session = Arc::new(Session::new_with_publication(header, events, Some(self.ctx.clone()), false));
+        self.state.write().sessions.insert(id.clone(), Arc::clone(&session));
+        self.publish_created(&session);
         Ok(session)
     }
 
     pub fn get(&self, id: &SessionId) -> Option<Arc<Session>> {
-        self.sessions.read().get(id).cloned()
+        self.state.read().sessions.get(id).cloned()
     }
 
     pub fn list(&self) -> Vec<Arc<Session>> {
-        let map = self.sessions.read();
-        self.order
-            .read()
-            .iter()
-            .filter_map(|id| map.get(id).cloned())
-            .collect()
+        self.state.read().sessions.values().cloned().collect()
     }
 
     pub async fn flush(&self, id: &SessionId) -> anyhow::Result<()> {
         let backend = self.persistence.read().clone();
         if let Some(b) = backend {
+            if let Some(session) = self.get(id) {
+                session.wait_for_publication(session.seq()).await;
+            }
             b.flush(id).await?;
         }
         Ok(())
@@ -181,5 +220,113 @@ impl Plugin for SessionPlugin {
             SessionStore::new(ctx.clone());
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::SessionEventData;
+
+    struct BlockingBackend {
+        opens: AtomicUsize,
+        started: Notify,
+        release: Notify,
+    }
+
+    impl SessionPersistence for BlockingBackend {
+        fn open<'a>(
+            &'a self,
+            id: &'a SessionId,
+            _cwd: Option<&'a str>,
+        ) -> BoxFuture<'a, anyhow::Result<OpenedSession>> {
+            Box::pin(async move {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(Some((
+                    SessionHeader {
+                        version: SESSION_FORMAT_VERSION,
+                        id: id.clone(),
+                        created_at: 1,
+                        cwd: None,
+                        parent_session: None,
+                        is_seeded: false,
+                        origin: None,
+                        delegation_depth: None,
+                        agent_preset: None,
+                    },
+                    Vec::new(),
+                )))
+            })
+        }
+
+        fn flush<'a>(&'a self, _id: &'a SessionId) -> BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_recoveries_share_one_session_and_block_conflicting_create() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let backend = Arc::new(BlockingBackend {
+            opens: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        store.set_persistence(backend.clone());
+        let created = Arc::new(AtomicUsize::new(0));
+        let observed = created.clone();
+        ctx.on_emit("session/created", move |_: &SessionCreatedEvent| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let id = SessionId::new("shared");
+        let drive = async {
+            backend.started.notified().await;
+            assert!(store.create(id.clone(), SessionHeaderMeta::default()).is_err());
+            backend.release.notify_one();
+        };
+        let (first, second, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async { tokio::join!(store.resume(&id, None), store.resume(&id, None), drive) },
+        )
+        .await
+        .expect("recoveries should settle");
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        assert_eq!(backend.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+        assert_eq!(store.list().len(), 1);
+        ctx.dispose();
+    }
+
+    #[test]
+    fn publication_orders_created_and_reentrant_appends_for_all_listeners() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        ctx.on_emit("session/created", |ev: &SessionCreatedEvent| {
+            ev.session.append(SessionEventData::TurnStart { turn: 1 }, None, None).unwrap();
+        });
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let created = seen.clone();
+        ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
+            created.lock().push(("create", ev.seed_events().len() as u64));
+        });
+        ctx.on_emit("session/event", |ev: &SessionEventNotification| {
+            if ev.event.seq.as_u64() == 0 {
+                ev.session.append(SessionEventData::TurnStart { turn: 2 }, None, None).unwrap();
+            }
+        });
+        let events = seen.clone();
+        ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
+            events.lock().push(("event", ev.event.seq.as_u64()));
+        });
+
+        store.create(SessionId::new("ordered"), SessionHeaderMeta::default()).unwrap();
+        assert_eq!(*seen.lock(), [("create", 0), ("event", 0), ("event", 1)]);
+        ctx.dispose();
     }
 }

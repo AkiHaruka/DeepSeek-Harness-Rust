@@ -79,6 +79,11 @@ struct SqliteStoreInner {
     closed: bool,
 }
 
+struct PendingBatch {
+    header: SessionHeader,
+    events: Vec<SessionEvent>,
+}
+
 /// Segment-backed SQLite persistence implementing `dsh_session::SessionPersistence`
 /// with transparent legacy JSONL takeover & cross-process write leases.
 pub struct SqliteSessionPersistence {
@@ -87,7 +92,7 @@ pub struct SqliteSessionPersistence {
     frame_events: usize,
     legacy: Arc<JsonlSessionPersistence>,
     inner: Arc<Mutex<SqliteStoreInner>>,
-    pending_batches: Mutex<HashMap<SessionId, (SessionHeader, Vec<SessionEvent>)>>,
+    pending_batches: Mutex<HashMap<SessionId, PendingBatch>>,
 }
 
 impl SqliteSessionPersistence {
@@ -308,7 +313,7 @@ impl SqliteSessionPersistence {
             anyhow::bail!("SQLite persistence is closed");
         }
         if Self::fetch_trace(&guard.conn, &header.id)?.is_some() {
-            return Ok(());
+            return self.write_routing_marker(&guard, &header.id);
         }
         if !guard.leases.contains_key(&header.id) {
             let lease = FileLease::try_acquire(&lock_path)?;
@@ -348,19 +353,30 @@ impl SqliteSessionPersistence {
     }
 
     fn flush_session_sync(&self, id: &SessionId) -> anyhow::Result<()> {
-        let taken = self.pending_batches.lock().remove(id);
-        let Some((header, batch)) = taken else {
+        self.flush_pending(&mut self.pending_batches.lock(), id)
+    }
+
+    fn flush_pending(
+        &self,
+        pending: &mut HashMap<SessionId, PendingBatch>,
+        id: &SessionId,
+    ) -> anyhow::Result<()> {
+        let Some(batch) = pending.get(id) else {
             return Ok(());
         };
-        if Self::fetch_trace(&self.inner.lock().conn, id)?.is_none() {
-            self.commit_trace_create(&header, &batch)?;
-            return Ok(());
-        }
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let frames = Self::encode_chunks(&batch, self.compression, self.frame_events)?;
-        let lock_path = self.lock_path(&header);
+        // Keep the batch reserved until both the transaction and publication
+        // succeed. Holding the pending lock prevents another flush from
+        // overtaking this batch or mistaking an in-flight flush for an empty queue.
+        self.commit_pending(batch)?;
+        pending.remove(id);
+        Ok(())
+    }
+
+    fn commit_pending(&self, pending: &PendingBatch) -> anyhow::Result<()> {
+        let header = &pending.header;
+        let id = &header.id;
+        let batch = &pending.events;
+        let lock_path = self.lock_path(header);
         let mut guard = self.inner.lock();
         if guard.closed {
             anyhow::bail!("SQLite persistence is closed");
@@ -369,18 +385,31 @@ impl SqliteSessionPersistence {
             let lease = FileLease::try_acquire(&lock_path)?;
             guard.leases.insert(id.clone(), lease);
         }
-        let trace = Self::fetch_trace(&guard.conn, id)?
-            .ok_or_else(|| anyhow::anyhow!("missing trace {:?} during flush", id.as_str()))?;
-        let mut start_in_seg = (trace.event_count - trace.base_seq) as i64;
-        let expected_first_seq = batch[0].seq.as_u64();
-        if expected_first_seq != trace.event_count {
-            anyhow::bail!(
-                "session {:?} SQLite append seq mismatch: expected {}, got {}",
-                id.as_str(),
-                trace.event_count,
-                expected_first_seq
-            );
+        let Some(trace) = Self::fetch_trace(&guard.conn, id)? else {
+            drop(guard);
+            Self::check_batch_sequence(batch, 0)?;
+            return self.commit_trace_create(header, batch);
+        };
+        if trace.header != *header {
+            anyhow::bail!("session {:?} header differs from the committed trace", id.as_str());
         }
+        let overlap = batch.partition_point(|ev| ev.seq.as_u64() < trace.event_count);
+        if overlap != 0 {
+            let stored = Self::read_trace_events(&guard.conn, &trace)?;
+            for event in &batch[..overlap] {
+                if stored.get(event.seq.as_u64() as usize) != Some(event) {
+                    anyhow::bail!("session {:?} has a conflicting committed event at {}", id.as_str(), event.seq.as_u64());
+                }
+            }
+        }
+        self.write_routing_marker(&guard, id)?;
+        let batch = &batch[overlap..];
+        Self::check_batch_sequence(batch, trace.event_count)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let frames = Self::encode_chunks(batch, self.compression, self.frame_events)?;
+        let mut start_in_seg = (trace.event_count - trace.base_seq) as i64;
         let tx = guard.conn.transaction()?;
         {
             let mut stmt = tx.prepare(
@@ -399,6 +428,16 @@ impl SqliteSessionPersistence {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    fn check_batch_sequence(events: &[SessionEvent], first_seq: u64) -> anyhow::Result<()> {
+        for (offset, event) in events.iter().enumerate() {
+            let expected = first_seq + offset as u64;
+            if event.seq.as_u64() != expected {
+                anyhow::bail!("SQLite append seq mismatch: expected {expected}, got {}", event.seq.as_u64());
+            }
+        }
         Ok(())
     }
 
@@ -526,22 +565,24 @@ impl SqliteSessionPersistence {
     }
 
     pub fn enqueue_create(&self, header: SessionHeader, seed: Vec<SessionEvent>) {
-        if let Err(e) = self.commit_trace_create(&header, &seed) {
-            tracing::error!(session_id = %header.id.as_str(), "failed SQLite session create: {e}");
+        let sid = header.id.clone();
+        let mut pending = self.pending_batches.lock();
+        pending.entry(sid.clone()).or_insert(PendingBatch { header, events: seed });
+        if let Err(e) = self.flush_pending(&mut pending, &sid) {
+            tracing::error!(session_id = %sid.as_str(), "failed SQLite session create: {e}");
         }
     }
 
     pub fn enqueue_append(&self, header: SessionHeader, event: SessionEvent) {
         let sid = header.id.clone();
-        let should_flush = {
-            let mut map = self.pending_batches.lock();
-            let entry = map
-                .entry(sid.clone())
-                .or_insert_with(|| (header, Vec::new()));
-            entry.1.push(event);
-            entry.1.len() >= self.frame_events
-        };
-        if should_flush && let Err(e) = self.flush_session_sync(&sid) {
+        let mut pending = self.pending_batches.lock();
+        let batch = pending
+            .entry(sid.clone())
+            .or_insert_with(|| PendingBatch { header, events: Vec::new() });
+        batch.events.push(event);
+        if batch.events.len() >= self.frame_events
+            && let Err(e) = self.flush_pending(&mut pending, &sid)
+        {
             tracing::error!(session_id = %sid.as_str(), "failed SQLite session batch flush: {e}");
         }
     }
@@ -556,10 +597,11 @@ impl SessionPersistence for SqliteSessionPersistence {
         let id = id.clone();
         let cwd_s = cwd.map(ToString::to_string);
         Box::pin(async move {
-            let _ = self.flush_session_sync(&id);
+            self.flush_session_sync(&id)?;
             {
                 let guard = self.inner.lock();
                 if let Some(trace) = Self::fetch_trace(&guard.conn, &id)? {
+                    self.write_routing_marker(&guard, &id)?;
                     let events = Self::read_trace_events(&guard.conn, &trace)?;
                     return Ok(Some((trace.header, events)));
                 }
@@ -642,7 +684,7 @@ impl Plugin for SqlitePersistencePlugin {
 
             let b_create = Arc::clone(&backend);
             let d1 = ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
-                b_create.enqueue_create(ev.session.header().clone(), ev.session.snapshot_events());
+                b_create.enqueue_create(ev.session.header().clone(), ev.seed_events());
             });
             let b_ev = Arc::clone(&backend);
             let d2 = ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
@@ -652,9 +694,12 @@ impl Plugin for SqlitePersistencePlugin {
             ctx.fiber().add_disposer(d2);
             let b_close = Arc::clone(&backend);
             ctx.fiber().add_disposer(Disposer::new(move || {
-                let ids: Vec<SessionId> = b_close.pending_batches.lock().keys().cloned().collect();
+                let mut pending = b_close.pending_batches.lock();
+                let ids: Vec<SessionId> = pending.keys().cloned().collect();
                 for id in ids {
-                    let _ = b_close.flush_session_sync(&id);
+                    if let Err(e) = b_close.flush_pending(&mut pending, &id) {
+                        tracing::error!(session_id = %id.as_str(), "failed SQLite session shutdown flush: {e}");
+                    }
                 }
                 let mut g = b_close.inner.lock();
                 g.closed = true;
@@ -670,6 +715,84 @@ mod tests {
     use super::*;
     use dsh_llm::{create_user_message, ContentBlock, MessageSource};
     use dsh_session::SessionEventData;
+
+    #[tokio::test]
+    async fn failed_threshold_flush_retains_batch_for_retry_and_restart() {
+        let dir = std::env::temp_dir().join(format!("dsh_sess_sqlite_{}", uuid::Uuid::new_v4()));
+        let config = SqlitePersistenceConfig {
+            root: Some(dir.to_string_lossy().into_owned()),
+            compression: JsonlCompression::Zstd,
+            frame_events: 1,
+        };
+        let persist = SqliteSessionPersistence::open(config.clone()).unwrap();
+        let id = SessionId::new("retry");
+        let header = SessionHeader {
+            version: SESSION_FORMAT_VERSION,
+            id: id.clone(),
+            created_at: 1000,
+            cwd: None,
+            parent_session: None,
+            is_seeded: false,
+            origin: None,
+            delegation_depth: Some(0),
+            agent_preset: None,
+        };
+        let session = Arc::new(dsh_session::Session::new(header.clone(), Vec::new(), None));
+        persist.enqueue_create(header.clone(), Vec::new());
+        persist.inner.lock().conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_frame BEFORE INSERT ON frames BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        ).unwrap();
+
+        let first = session.append(SessionEventData::TurnStart { turn: 1 }, None, None).unwrap();
+        let second = session.append(SessionEventData::StepStart { turn: 1, step: 1 }, None, None).unwrap();
+        persist.enqueue_append(header.clone(), first.clone());
+        assert!(persist.flush(&id).await.is_err());
+        persist.enqueue_append(header, second.clone());
+        assert!(SessionPersistence::open(persist.as_ref(), &id, None).await.is_err());
+
+        persist.inner.lock().conn.execute_batch("DROP TRIGGER temp.reject_frame").unwrap();
+        persist.flush(&id).await.unwrap();
+        drop(persist);
+        let reopened = SqliteSessionPersistence::open(config).unwrap();
+        let (_, events) = reopened.open(&id, None).await.unwrap().unwrap();
+        assert_eq!(events, [first, second]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn imports_legacy_v0_jsonl_without_rewriting_it() {
+        let dir = std::env::temp_dir().join(format!("dsh_sess_sqlite_{}", uuid::Uuid::new_v4()));
+        let id = SessionId::new("identity");
+        let current_path = dsh_session_persistence_jsonl::session_log_path(
+            &dir, None, &id, JsonlCompression::None,
+        );
+        let legacy_path = current_path.with_file_name("session.jsonl");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        // The upstream v0 canonical header and first two rows, with cwd omitted for portability.
+        let original = concat!(
+            "{\"type\":\"session\",\"version\":0,\"id\":\"identity\",\"createdAt\":1,\"delegationDepth\":0}\n",
+            "{\"type\":\"turn/start\",\"seq\":0,\"time\":2,\"data\":{\"turn\":1}}\n",
+            "{\"type\":\"step/start\",\"seq\":1,\"time\":3,\"data\":{\"turn\":1,\"step\":1}}\n",
+        );
+        std::fs::write(&legacy_path, original).unwrap();
+        let config = SqlitePersistenceConfig {
+            root: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let store = SqliteSessionPersistence::open(config.clone()).unwrap();
+        let imported = store.open(&id, None).await.unwrap().unwrap();
+        assert_eq!(imported.0.version, SESSION_FORMAT_VERSION);
+        assert_eq!(imported.1[0].event_type(), "turn/start");
+        assert_eq!(imported.1[1].event_type(), "step/start");
+        drop(store);
+
+        let reopened = SqliteSessionPersistence::open(config).unwrap();
+        assert_eq!(reopened.open(&id, None).await.unwrap(), Some(imported));
+        assert_eq!(std::fs::read_to_string(legacy_path).unwrap(), original);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn sqlite_segments_fork_sharing_and_legacy_jsonl_takeover() {

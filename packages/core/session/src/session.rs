@@ -6,6 +6,7 @@ use dsh_cordis::Context;
 use dsh_llm::Message;
 use dsh_util::{now_millis, SessionId, SessionSeq};
 use parking_lot::RwLock;
+use tokio::sync::Notify;
 
 use crate::store::SessionEventNotification;
 use crate::types::{
@@ -22,15 +23,45 @@ pub struct Session {
     header: SessionHeader,
     events: RwLock<Vec<SessionEvent>>,
     ctx: Option<Context>,
+    seed_len: usize,
+    publication: parking_lot::Mutex<Publication>,
+    published: Notify,
+}
+
+struct Publication {
+    next: usize,
+    draining: bool,
+    ready: bool,
 }
 
 impl Session {
     pub fn new(header: SessionHeader, seed: Vec<SessionEvent>, ctx: Option<Context>) -> Self {
+        Self::new_with_publication(header, seed, ctx, true)
+    }
+
+    pub(crate) fn new_with_publication(
+        header: SessionHeader,
+        seed: Vec<SessionEvent>,
+        ctx: Option<Context>,
+        ready: bool,
+    ) -> Self {
+        let seed_len = seed.len();
         Self {
             header,
             events: RwLock::new(seed),
             ctx,
+            seed_len,
+            publication: parking_lot::Mutex::new(Publication {
+                next: seed_len,
+                draining: false,
+                ready,
+            }),
+            published: Notify::new(),
         }
+    }
+
+    pub(crate) fn seed_events(&self) -> Vec<SessionEvent> {
+        self.events.read()[..self.seed_len].to_vec()
     }
 
     pub fn id(&self) -> &SessionId {
@@ -75,16 +106,62 @@ impl Session {
             ev
         };
 
-        if let Some(ref ctx) = self.ctx {
+        self.publish_events();
+        Ok(event)
+    }
+
+    pub(crate) fn enable_publication(self: &Arc<Self>) {
+        self.publication.lock().ready = true;
+        self.publish_events();
+    }
+
+    fn publish_events(self: &Arc<Self>) {
+        let Some(ctx) = &self.ctx else {
+            return;
+        };
+        {
+            let mut state = self.publication.lock();
+            if !state.ready || state.draining {
+                return;
+            }
+            state.draining = true;
+        }
+        // One drainer publishes the log in sequence. A reentrant append only
+        // adds to the log, leaving the active drainer to notify it next.
+        loop {
+            let event = {
+                let mut state = self.publication.lock();
+                let Some(event) = self.events.read().get(state.next).cloned() else {
+                    state.draining = false;
+                    return;
+                };
+                event
+            };
             ctx.emit(
                 "session/event",
                 &SessionEventNotification {
                     session: Arc::clone(self),
-                    event: event.clone(),
+                    event,
                 },
             );
+            self.publication.lock().next += 1;
+            self.published.notify_waiters();
         }
-        Ok(event)
+    }
+
+    pub(crate) async fn wait_for_publication(&self, count: u64) {
+        if self.ctx.is_none() {
+            return;
+        }
+        loop {
+            let notified = self.published.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.publication.lock().next as u64 >= count {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn derive_messages(&self) -> Vec<Message> {

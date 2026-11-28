@@ -85,9 +85,11 @@ impl Fiber {
             disposers: Mutex::new(Vec::new()),
             children: Mutex::new(Vec::new()),
         });
+        let mut children = self.children.lock();
         if self.state() == FiberState::Active {
-            self.children.lock().push(Arc::clone(&child));
+            children.push(Arc::clone(&child));
         } else {
+            drop(children);
             child.dispose();
         }
         child
@@ -96,11 +98,13 @@ impl Fiber {
     /// Attach a disposer to this fiber. If the fiber is already unloading/disposed,
     /// the disposer is executed immediately instead of leaking (mirrors Cordis V6 hardening).
     pub fn add_disposer(&self, disposer: Disposer) {
+        let mut disposers = self.disposers.lock();
         if self.state() != FiberState::Active {
+            drop(disposers);
             disposer.dispose();
             return;
         }
-        self.disposers.lock().push(disposer);
+        disposers.push(disposer);
     }
 
     /// Unload child fibers and registered effects in LIFO order.

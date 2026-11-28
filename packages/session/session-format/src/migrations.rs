@@ -120,14 +120,16 @@ pub fn migrate_header_to_current(header_value: &Value) -> HeaderReadResult {
             }
         }
     };
-    if let Err(e) = assert_released_header(obj, stored) {
+    let mut header = obj.clone();
+    if let Err(e) = normalize_physical_header(&mut header)
+        .and_then(|_| assert_released_header(&header, stored))
+    {
         return HeaderReadResult::Unsupported {
             stored_version: Some(stored),
             target_version: CURRENT_SESSION_FORMAT_VERSION,
             reason: e.to_string(),
         };
     }
-    let mut header = obj.clone();
     header.remove("type");
     if stored <= 2 && header.get("agentPreset").and_then(|v| v.as_str()) == Some("code") {
         header.insert("agentPreset".into(), Value::String("ptc".into()));
@@ -1204,6 +1206,13 @@ pub fn migrate_raw_artifact_to_v4(
 
 /// Helper to build a map from raw header JSON string (handles JSONL line `"type":"session"`).
 pub fn parse_raw_header_line(line: &str) -> Result<Map<String, Value>, SessionFormatError> {
+    parse_raw_header_line_with_seed(line).map(|(header, _)| header)
+}
+
+/// Parse the logical header and separate the seed length encoded in v0 and v1.
+pub fn parse_raw_header_line_with_seed(
+    line: &str,
+) -> Result<(Map<String, Value>, Option<u64>), SessionFormatError> {
     let v: Value = serde_json::from_str(line).map_err(|e| {
         SessionFormatError::Malformed(format!("header JSON parse failed: {e}"))
     })?;
@@ -1211,8 +1220,33 @@ pub fn parse_raw_header_line(line: &str) -> Result<Map<String, Value>, SessionFo
         .as_object()
         .ok_or_else(|| SessionFormatError::Malformed("header line must be JSON object".into()))?
         .clone();
+    let seed = normalize_physical_header(&mut obj)?;
     obj.remove("type");
-    Ok(obj)
+    Ok((obj, seed))
+}
+
+fn normalize_physical_header(
+    header: &mut Map<String, Value>,
+) -> Result<Option<u64>, SessionFormatError> {
+    if header.get("type").and_then(Value::as_str) != Some("session")
+        || !matches!(header.get("version").and_then(Value::as_u64), Some(0 | 1))
+    {
+        return Ok(None);
+    }
+    let seed = header
+        .remove("seedLength")
+        .map(|value| require_count(Some(&value), "legacy Session seedLength"))
+        .transpose()?;
+    if let Some(seeded) = header.get("isSeeded") {
+        if seed.is_some() && seeded.as_bool() != Some(true) {
+            return Err(SessionFormatError::Malformed(
+                "legacy Session seedLength conflicts with isSeeded".into(),
+            ));
+        }
+    } else {
+        header.insert("isSeeded".into(), Value::Bool(seed.is_some()));
+    }
+    Ok(seed)
 }
 
 pub fn build_children_index(sources: &[ChildCatalogSource]) -> HashMap<String, ChildCatalogSource> {
