@@ -820,6 +820,8 @@ impl ReactLoopAgent {
                         session_id: self.session.id().clone(),
                         scope: Some(self.scope),
                         cancel: cancel.clone(),
+                        model_provider: Some(self.selection.provider.clone()),
+                        model_name: Some(self.selection.model.clone()),
                     });
                 }
 

@@ -13,6 +13,12 @@ members = [
     "crates/dsh-agent-loop",
     "crates/dsh-boot",
     "crates/dsh-headless",
+    "crates/dsh-sandbox",
+    "crates/dsh-fs",
+    "crates/dsh-subprocess",
+    "crates/dsh-tool-shell",
+    "crates/dsh-compaction",
+    "crates/dsh-context",
     "apps/dsh-cli",
 ]
 
@@ -36,6 +42,12 @@ dsh-agent = { path = "crates/dsh-agent" }
 dsh-agent-loop = { path = "crates/dsh-agent-loop" }
 dsh-boot = { path = "crates/dsh-boot" }
 dsh-headless = { path = "crates/dsh-headless" }
+dsh-sandbox = { path = "crates/dsh-sandbox" }
+dsh-fs = { path = "crates/dsh-fs" }
+dsh-subprocess = { path = "crates/dsh-subprocess" }
+dsh-tool-shell = { path = "crates/dsh-tool-shell" }
+dsh-compaction = { path = "crates/dsh-compaction" }
+dsh-context = { path = "crates/dsh-context" }
 
 anyhow = "1"
 thiserror = "2"
@@ -45,7 +57,7 @@ serde_yaml_ng = "0.10"
 indexmap = { version = "2", features = ["serde"] }
 parking_lot = "0.12"
 futures = "0.3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "signal"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "signal", "process"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
 bytes = "1"
@@ -54,6 +66,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zstd = { version = "0.13", default-features = false }
 dirs = "6"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+globset = "0.4"
+similar = "2"
 
 [profile.release]
 lto = "thin"

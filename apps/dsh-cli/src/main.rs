@@ -8,13 +8,25 @@ use std::sync::Arc;
 use dsh_agent::{AgentDefaultModelPlugin, AgentPlugin};
 use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin};
 use dsh_boot::{compose_profile_entries, resolve_entries_for_dump, PluginRegistry};
+use dsh_compaction::{
+    CompactionBasicPlugin, RepeatToolReminderPlugin, SpillLocalPlugin, SpillPolicyPlugin,
+    TimeoutPolicyPlugin, TokenMeterPlugin, ToolResultPrunerPlugin,
+};
+use dsh_context::{AgentInstructionsPlugin, ToolTodoPlugin};
 use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_fs::{FsLocalPlugin, ToolFsPlugin, ToolFsSearchPlugin};
 use dsh_headless::HeadlessRunnerPlugin;
 use dsh_llm::LlmRuntime;
 use dsh_llm_deepseek::DeepSeekApiKeyPlugin;
+use dsh_sandbox::{
+    FsSandboxPlugin, PermissionPresetsPlugin, SandboxLocalPlugin, SandboxMode,
+    SandboxPolicyPlugin, UserApprovalPlugin, WorkingDirectoryPlugin,
+};
 use dsh_session::SessionPlugin;
 use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
+use dsh_subprocess::{JobsLocalPlugin, ShellEnvPlugin, SubprocessLocalPlugin, ToolJobsPlugin};
 use dsh_system_prompt::SystemPromptPlugin;
+use dsh_tool_shell::{BashLocalPlugin, PwshLocalPlugin, ToolBashPlugin, ToolPwshPlugin};
 use dsh_tools::ToolsPlugin;
 use dsh_util::resolve_dsh_home;
 use serde_json::{json, Map, Value};
@@ -38,12 +50,101 @@ const BASE_PATCH_YAML: &str = r#"
       name: '@deepseek-ai/dsh-session-persistence-jsonl'
       config:
         root: !!js dshHomePath('sessions')
+    - id: working-directory
+      name: '@deepseek-ai/dsh-working-directory'
+    - id: subprocess
+      name: '@deepseek-ai/dsh-subprocess-local'
+    - id: sandbox
+      name: '@deepseek-ai/dsh-sandbox-local'
+    - id: sandbox-policy
+      name: '@deepseek-ai/dsh-sandbox-policy'
+      config:
+        mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+        workspaceRoot: !!js process.cwd()
+    - id: approval
+      name: '@deepseek-ai/dsh-user-approval'
+      config:
+        policy: !!js "(process.env.DSH_PERMISSION_MODE ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"
+    - id: permission
+      name: '@deepseek-ai/dsh-permission-presets'
+      config:
+        presets:
+          read-only:
+            sandbox: read-only
+            approval: ask
+          workspace-write:
+            sandbox: workspace-write
+            approval: ask
+          danger-full-access:
+            sandbox: danger-full-access
+            approval: never
+    - id: shell-env
+      name: '@deepseek-ai/dsh-shell-env'
+    - id: jobs
+      name: '@deepseek-ai/dsh-jobs-local'
     - id: tools
       name: '@deepseek-ai/dsh-tools'
     - id: system-prompt
       name: '@deepseek-ai/dsh-system-prompt'
       config:
         personaPrefix: ''
+    - id: fs-sandbox
+      name: '@deepseek-ai/dsh-fs-sandbox'
+    - id: fs-local
+      name: '@deepseek-ai/dsh-fs-local'
+    - id: tool-fs
+      name: '@deepseek-ai/dsh-tool-fs'
+      config:
+        applyPatch: false
+    - id: tool-fs-search
+      name: '@deepseek-ai/dsh-tool-fs-search'
+      config:
+        sampleOverCapGlobResults: false
+    - id: bash-local
+      name: '@deepseek-ai/dsh-bash-local'
+      disabled: !!js process.platform === 'win32'
+    - id: pwsh-local
+      name: '@deepseek-ai/dsh-pwsh-local'
+      disabled: !!js process.platform !== 'win32'
+    - id: tool-bash
+      name: '@deepseek-ai/dsh-tool-bash'
+      disabled: !!js process.platform === 'win32'
+    - id: tool-pwsh
+      name: '@deepseek-ai/dsh-tool-pwsh'
+      disabled: !!js process.platform !== 'win32'
+    - id: tool-jobs
+      name: '@deepseek-ai/dsh-tool-jobs'
+    - id: timeout-policy
+      name: '@deepseek-ai/dsh-tool-call-timeout-policy'
+    - id: token-meter
+      name: '@deepseek-ai/dsh-token-meter'
+    - id: spill-local
+      name: '@deepseek-ai/dsh-spill-local'
+    - id: spill-policy
+      name: '@deepseek-ai/dsh-spill-policy'
+      config:
+        maxInlineTokens: 12500
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 8192
+        headChars: 4096
+        tailChars: 1024
+    - id: compaction-basic
+      name: '@deepseek-ai/dsh-compaction-basic'
+    - id: repeat-tool-reminder
+      name: '@deepseek-ai/dsh-repeat-tool-reminder'
+      config:
+        thresholds: [3, 5, 8]
+        argumentsPreviewChars: 500
+    - id: agent-instructions
+      name: '@deepseek-ai/dsh-agent-instructions'
+      config:
+        maxBytes: 65536
+    - id: tool-todo
+      name: '@deepseek-ai/dsh-tool-todo'
+      config:
+        allowParallelInProgress: true
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
     - id: llm-deepseek
@@ -54,6 +155,12 @@ const HEADLESS_PATCH_YAML: &str = r#"
 - id: system-prompt
   config:
     personaPrefix: 'You are a coding agent powered by the {{model}} model.'
+- id: sandbox-policy
+  inject: [headlessStartup]
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: !!js ctx.headlessStartup.additionalWritableRoots
 - insert:
     - id: headless-runner
       name: '@deepseek-ai/dsh-headless'
@@ -119,6 +226,8 @@ struct CliArgs {
     json: bool,
     session_id: Option<String>,
     model: Option<String>,
+    permission_mode: Option<SandboxMode>,
+    add_dirs: Vec<String>,
     patch_files: Vec<PathBuf>,
     task: Option<String>,
     help: bool,
@@ -131,6 +240,8 @@ fn parse_args() -> anyhow::Result<CliArgs> {
     let mut json = false;
     let mut session_id = None;
     let mut model = None;
+    let mut permission_mode = None;
+    let mut add_dirs = Vec::new();
     let mut patch_files = Vec::new();
     let mut positional = Vec::new();
     let mut help = false;
@@ -156,6 +267,24 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                     args.next()
                         .ok_or_else(|| anyhow::anyhow!("--model requires a value"))?,
                 );
+            }
+            "--permission-mode" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--permission-mode requires a value"))?;
+                permission_mode = Some(SandboxMode::parse_str(&raw)?);
+            }
+            "--add-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--add-dir requires a path"))?;
+                let pb = PathBuf::from(&raw);
+                let abs = if pb.is_absolute() {
+                    pb
+                } else {
+                    std::env::current_dir()?.join(pb)
+                };
+                add_dirs.push(abs.to_string_lossy().into_owned());
             }
             "--patch" => {
                 let p = args
@@ -199,6 +328,8 @@ fn parse_args() -> anyhow::Result<CliArgs> {
         json,
         session_id,
         model,
+        permission_mode,
+        add_dirs,
         patch_files,
         task,
         help,
@@ -227,13 +358,15 @@ fn main() -> anyhow::Result<()> {
             "dsh (Rust port of DeepSeek Harness)\n\n\
              Usage: dsh [options] [task...]\n\n\
              Options:\n\
-               --profile <name>      Select profile (default: headless)\n\
-               --model <id>          Override default model (e.g. deepseek-flash, deepseek-chat)\n\
-               --session-id <id>     Resume an existing persisted session\n\
-               --json                Emit newline-delimited JSON events to stdout\n\
-               --patch <file>        Apply an extra cordis.patch.yml overlay\n\
-               --dump-config         Print composed plugin entries and exit\n\
-               -h, --help            Show this help"
+               --profile <name>           Select profile (default: headless)\n\
+               --model <id>               Override default model (e.g. deepseek-flash, deepseek-chat)\n\
+               --permission-mode <mode>   Sandbox mode: read-only | workspace-write | danger-full-access\n\
+               --add-dir <path>           Add extra writable directory (repeatable)\n\
+               --session-id <id>          Resume an existing persisted session\n\
+               --json                     Emit newline-delimited JSON events to stdout\n\
+               --patch <file>             Apply an extra cordis.patch.yml overlay\n\
+               --dump-config              Print composed plugin entries and exit\n\
+               -h, --help                 Show this help"
         );
         return Ok(());
     }
@@ -260,6 +393,10 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
             .unwrap_or(Value::Null),
     );
     startup.insert("json".into(), Value::Bool(cli.json));
+    startup.insert(
+        "additionalWritableRoots".into(),
+        Value::Array(cli.add_dirs.iter().cloned().map(Value::String).collect()),
+    );
     ctx.provide_named("headlessStartup", Arc::new(startup));
 
     let extra_refs: Vec<&std::path::Path> = cli.patch_files.iter().map(|p| p.as_path()).collect();
@@ -275,6 +412,26 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
                 && let Some(obj) = e.config.as_object_mut()
             {
                 obj.insert("model".into(), json!(model_override));
+            }
+        }
+    }
+
+    if let Some(perm_mode) = cli.permission_mode {
+        for e in &mut entries {
+            if e.id.as_deref() == Some("sandbox-policy")
+                && let Some(obj) = e.config.as_object_mut()
+            {
+                obj.insert("mode".into(), json!(perm_mode.as_str()));
+            }
+            if e.id.as_deref() == Some("approval")
+                && let Some(obj) = e.config.as_object_mut()
+            {
+                let pol = if perm_mode == SandboxMode::DangerFullAccess {
+                    "never"
+                } else {
+                    "ask"
+                };
+                obj.insert("policy".into(), json!(pol));
             }
         }
     }
@@ -298,8 +455,34 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     registry.register(Arc::new(AgentDefaultModelPlugin));
     registry.register(Arc::new(LlmRetryPlugin));
     registry.register(Arc::new(JsonlPersistencePlugin));
+    registry.register(Arc::new(WorkingDirectoryPlugin));
+    registry.register(Arc::new(SubprocessLocalPlugin));
+    registry.register(Arc::new(SandboxLocalPlugin));
+    registry.register(Arc::new(SandboxPolicyPlugin));
+    registry.register(Arc::new(UserApprovalPlugin));
+    registry.register(Arc::new(PermissionPresetsPlugin));
+    registry.register(Arc::new(ShellEnvPlugin));
+    registry.register(Arc::new(JobsLocalPlugin));
     registry.register(Arc::new(ToolsPlugin));
     registry.register(Arc::new(SystemPromptPlugin));
+    registry.register(Arc::new(FsSandboxPlugin));
+    registry.register(Arc::new(FsLocalPlugin));
+    registry.register(Arc::new(ToolFsPlugin));
+    registry.register(Arc::new(ToolFsSearchPlugin));
+    registry.register(Arc::new(BashLocalPlugin));
+    registry.register(Arc::new(PwshLocalPlugin));
+    registry.register(Arc::new(ToolBashPlugin));
+    registry.register(Arc::new(ToolPwshPlugin));
+    registry.register(Arc::new(ToolJobsPlugin));
+    registry.register(Arc::new(TimeoutPolicyPlugin));
+    registry.register(Arc::new(TokenMeterPlugin));
+    registry.register(Arc::new(SpillLocalPlugin));
+    registry.register(Arc::new(SpillPolicyPlugin));
+    registry.register(Arc::new(ToolResultPrunerPlugin));
+    registry.register(Arc::new(CompactionBasicPlugin));
+    registry.register(Arc::new(RepeatToolReminderPlugin));
+    registry.register(Arc::new(AgentInstructionsPlugin));
+    registry.register(Arc::new(ToolTodoPlugin));
     registry.register(Arc::new(AgentLoopPlugin));
     registry.register(Arc::new(DeepSeekApiKeyPlugin));
     registry.register(Arc::new(HeadlessRunnerPlugin));

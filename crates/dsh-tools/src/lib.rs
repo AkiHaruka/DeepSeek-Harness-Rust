@@ -21,6 +21,8 @@ pub struct ToolExecution {
     pub session_id: SessionId,
     pub scope: Option<ScopeId>,
     pub cancel: CancellationToken,
+    pub model_provider: Option<String>,
+    pub model_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,12 @@ pub enum PostToolDecision {
 pub trait ToolDefinition: Send + Sync + 'static {
     fn schema(&self) -> ToolSchema;
 
+    /// Optional cooperative timeout budget in milliseconds, enforced by
+    /// `dsh-timeout-policy` when mounted on `tools/execute`.
+    fn timeout_ms(&self) -> Option<u64> {
+        None
+    }
+
     fn execute<'a>(
         &'a self,
         exec: &'a ToolExecution,
@@ -99,6 +107,10 @@ impl ToolsService {
                 ctx.emit("tools/change", &());
             }
         })
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn ToolDefinition>> {
+        self.tools.read().get(name).cloned()
     }
 
     pub fn schemas(&self) -> Vec<ToolSchema> {
@@ -226,6 +238,8 @@ mod tests {
             session_id: SessionId::new("s1"),
             scope: None,
             cancel: CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
         }
     }
 

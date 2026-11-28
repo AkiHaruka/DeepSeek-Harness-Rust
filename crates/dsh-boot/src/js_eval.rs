@@ -32,6 +32,8 @@ pub fn eval_js_value(val: &Value, ctx: &Context) -> anyhow::Result<Value> {
 }
 
 pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
+    let expr = strip_outer_parens(expr.trim());
+
     // 0. String / number / boolean literals (used in ternary branches or wrappers)
     if expr == "true" {
         return Ok(Value::Bool(true));
@@ -42,13 +44,29 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
     if expr == "null" {
         return Ok(Value::Null);
     }
-    if (expr.starts_with('\'') && expr.ends_with('\''))
-        || (expr.starts_with('"') && expr.ends_with('"'))
-    {
+    if is_quoted_literal(expr) {
         return Ok(Value::String(strip_quotes(expr).to_string()));
     }
     if let Ok(n) = expr.parse::<i64>() {
         return Ok(Value::Number(n.into()));
+    }
+
+    // 0b. Top-level ternary: `cond ? a : b`
+    if let Some((cond_s, t_s, f_s)) = split_top_level_ternary(expr) {
+        let cond = eval_js_expr(cond_s, ctx)?;
+        return if is_truthy(&cond) {
+            eval_js_expr(t_s, ctx)
+        } else {
+            eval_js_expr(f_s, ctx)
+        };
+    }
+
+    // 0c. Top-level strict equality: `lhs === rhs` or `lhs !== rhs`
+    if let Some((lhs, rhs, negate)) = split_top_level_eq(expr) {
+        let lv = eval_js_expr(lhs, ctx)?;
+        let rv = eval_js_expr(rhs, ctx)?;
+        let eq = lv == rv;
+        return Ok(Value::Bool(if negate { !eq } else { eq }));
     }
 
     // 1. process.cwd()
@@ -170,11 +188,174 @@ fn current_node_platform() -> &'static str {
 }
 
 fn strip_quotes(s: &str) -> &str {
-    if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
-    {
+    if is_quoted_literal(s) {
         &s[1..s.len() - 1]
     } else {
         s
     }
+}
+
+fn is_quoted_literal(s: &str) -> bool {
+    if s.len() < 2 {
+        return false;
+    }
+    let quote = s.as_bytes()[0];
+    if (quote != b'\'' && quote != b'"') || s.as_bytes()[s.len() - 1] != quote {
+        return false;
+    }
+    let mut escaped = false;
+    for (i, b) in s.bytes().enumerate().skip(1).take(s.len() - 2) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == quote && i < s.len() - 1 {
+            return false;
+        }
+    }
+    !escaped
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut in_quote: Option<u8> = None;
+        let mut escaped = false;
+        let mut wraps_all = true;
+        let bytes = s.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if let Some(q) = in_quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => in_quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = s[1..s.len() - 1].trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn split_top_level_ternary(s: &str) -> Option<(&str, &str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut q_pos: Option<usize> = None;
+    let mut ternary_depth = 0usize;
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'?' if depth == 0 => {
+                // Skip nullish coalescing `??`
+                if bytes.get(i + 1) == Some(&b'?') {
+                    i += 2;
+                    continue;
+                }
+                if q_pos.is_none() {
+                    q_pos = Some(i);
+                } else {
+                    ternary_depth += 1;
+                }
+            }
+            b':' if depth == 0 && q_pos.is_some() => {
+                if ternary_depth == 0 {
+                    let q = q_pos?;
+                    return Some((s[..q].trim(), s[q + 1..i].trim(), s[i + 1..].trim()));
+                }
+                ternary_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_eq(s: &str) -> Option<(&str, &str, bool)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && &bytes[i..i + 3] == b"===" => {
+                return Some((s[..i].trim(), s[i + 3..].trim(), false));
+            }
+            b'!' if depth == 0 && &bytes[i..i + 3] == b"!==" => {
+                return Some((s[..i].trim(), s[i + 3..].trim(), true));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }

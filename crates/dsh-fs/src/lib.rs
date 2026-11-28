@@ -1,0 +1,105 @@
+//! Local filesystem service (`ctx.fs`), file manipulation tools (`read`, `write`, `edit`),
+//! and ripgrep-backed search tools (`glob`, `grep`).
+
+pub mod tool_fs;
+pub mod tool_search;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_sandbox::{
+    SandboxExecutionPolicy, SandboxMode, SandboxPolicyService, WorkingDirectoryService,
+    check_write_access,
+};
+use dsh_session::SessionStore;
+use dsh_util::SessionId;
+use serde_json::Value;
+
+pub use tool_fs::{ToolFsConfig, ToolFsPlugin};
+pub use tool_search::{ToolFsSearchConfig, ToolFsSearchPlugin};
+
+/// Local filesystem capability (`ctx.fs`) bound to `WorkingDirectoryService`
+/// and `SandboxPolicyService`.
+pub struct FsLocalService {
+    ctx: Context,
+}
+
+impl FsLocalService {
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let svc = Arc::new(Self { ctx: ctx.clone() });
+        ctx.provide_named("fs", Arc::clone(&svc));
+        svc
+    }
+
+    pub fn resolve_cwd(&self, session_id: &SessionId) -> PathBuf {
+        let session = self
+            .ctx
+            .get::<SessionStore>()
+            .and_then(|store| store.get(session_id));
+        if let Some(wd) = self.ctx.get::<WorkingDirectoryService>() {
+            wd.resolve_for_session(session.as_deref())
+        } else if let Some(cwd) = session.as_deref().and_then(|s| s.header().cwd.as_deref()) {
+            PathBuf::from(cwd)
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        }
+    }
+
+    pub fn resolve_path(&self, session_id: &SessionId, raw: &str) -> anyhow::Result<PathBuf> {
+        let cwd = self.resolve_cwd(session_id);
+        if let Some(wd) = self.ctx.get::<WorkingDirectoryService>() {
+            wd.resolve_path(&cwd, raw)
+        } else {
+            if raw.contains('\0') {
+                anyhow::bail!("path must not contain NUL bytes");
+            }
+            let p = Path::new(raw);
+            Ok(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            })
+        }
+    }
+
+    pub fn policy_for(&self, session_id: &SessionId) -> SandboxExecutionPolicy {
+        let session = self
+            .ctx
+            .get::<SessionStore>()
+            .and_then(|store| store.get(session_id));
+        if let Some(sp) = self.ctx.get::<SandboxPolicyService>() {
+            sp.resolve(session.as_deref(), None)
+        } else {
+            SandboxExecutionPolicy {
+                mode: SandboxMode::DangerFullAccess,
+                workspace_root: self.resolve_cwd(session_id),
+                additional_writable_roots: Vec::new(),
+            }
+        }
+    }
+
+    pub fn check_write(&self, session_id: &SessionId, target: &Path) -> anyhow::Result<()> {
+        let policy = self.policy_for(session_id);
+        check_write_access(&policy, target).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+pub struct FsLocalPlugin;
+
+impl Plugin for FsLocalPlugin {
+    fn name(&self) -> &'static str {
+        "fs-local"
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            FsLocalService::new(ctx);
+            Ok(())
+        })
+    }
+}

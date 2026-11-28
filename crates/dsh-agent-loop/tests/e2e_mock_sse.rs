@@ -512,3 +512,171 @@ async fn e2e_mid_stream_abort_persists_interrupted_prefix() {
     ctx.dispose();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
+    let dir = std::env::temp_dir().join(format!("dsh_e2e_coding_{}", random_uuid()));
+    let ws = dir.join("ws");
+    let sess_dir = dir.join("sessions");
+    std::fs::create_dir_all(&ws).unwrap();
+    let target_file = ws.join("note.txt");
+    let target_str = target_file.to_string_lossy().into_owned();
+
+    let call1 = serde_json::json!({ "file_path": target_str, "content": "alpha_value\n" }).to_string();
+    let call2 = serde_json::json!({
+        "file_path": target_str,
+        "old_string": "alpha_value",
+        "new_string": "beta_value"
+    })
+    .to_string();
+    let call3 = serde_json::json!({ "file_path": target_str, "offset": 1, "limit": 10 }).to_string();
+
+    let make_tool_sse = |id: &str, name: &str, args_json: &str| {
+        let mut s = String::new();
+        s.push_str(&sse_event(json!({
+            "type": "message_start",
+            "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": args_json }
+        })));
+        s.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+        s.push_str(&sse_event(json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "tool_use" },
+            "usage": { "output_tokens": 10 }
+        })));
+        s.push_str(&sse_event(json!({ "type": "message_stop" })));
+        s
+    };
+
+    let mut sse4 = String::new();
+    sse4.push_str(&sse_event(json!({
+        "type": "message_start",
+        "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+    })));
+    sse4.push_str(&sse_event(json!({
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": { "type": "text", "text": "" }
+    })));
+    sse4.push_str(&sse_event(json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": { "type": "text_delta", "text": "all tools verified" }
+    })));
+    sse4.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+    sse4.push_str(&sse_event(json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "end_turn" },
+        "usage": { "output_tokens": 5 }
+    })));
+    sse4.push_str(&sse_event(json!({ "type": "message_stop" })));
+
+    let responses = vec![
+        make_tool_sse("t1", "write", &call1),
+        make_tool_sse("t2", "edit", &call2),
+        make_tool_sse("t3", "read", &call3),
+        sse4,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let idx = Arc::new(AtomicUsize::new(0));
+    let idx_srv = Arc::clone(&idx);
+    tokio::spawn(async move {
+        for sse in responses {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                idx_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let (ctx, sessions, agents) = setup_runtime(format!("http://{addr}/anthropic"), sess_dir).await;
+    dsh_sandbox::WorkingDirectoryPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_sandbox::SandboxPolicyPlugin
+        .apply(
+            &ctx,
+            json!({
+                "mode": "workspace-write",
+                "workspaceRoot": ws.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+    dsh_fs::FsLocalPlugin.apply(&ctx, Value::Null).await.unwrap();
+    dsh_fs::ToolFsPlugin.apply(&ctx, Value::Null).await.unwrap();
+    dsh_compaction::TimeoutPolicyPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_compaction::TokenMeterPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_compaction::SpillLocalPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_compaction::SpillPolicyPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_context::ToolTodoPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions
+        .create(
+            sid,
+            SessionHeaderMeta {
+                cwd: Some(ws.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let agent = agents
+        .create(
+            Arc::clone(&sess),
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text {
+            text: "write, edit and read note.txt".into(),
+        }],
+        MessageSource::User,
+    ));
+    let reason = agent.when_idle().await;
+    assert!(matches!(reason, Some(TurnEndReason::Completed)));
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "beta_value\n");
+    assert_eq!(idx.load(Ordering::SeqCst), 4);
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}

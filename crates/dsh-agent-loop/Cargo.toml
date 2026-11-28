@@ -22,5 +22,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+dsh-compaction.workspace = true
+dsh-context.workspace = true
+dsh-fs.workspace = true
 dsh-llm-deepseek.workspace = true
+dsh-sandbox.workspace = true
 dsh-session-persistence-jsonl.workspace = true
+dsh-subprocess.workspace = true
+dsh-tool-shell.workspace = true
