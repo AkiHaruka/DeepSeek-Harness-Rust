@@ -115,10 +115,7 @@ impl FileReferenceService {
                 let Some(name) = entry.file_name().to_str() else {
                     return true;
                 };
-                if entry.depth() > 0 && excluded.contains(name) {
-                    return false;
-                }
-                true
+                !(entry.depth() > 0 && excluded.contains(name))
             });
 
         let mut candidates = Vec::new();

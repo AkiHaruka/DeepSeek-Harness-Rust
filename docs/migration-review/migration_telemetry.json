@@ -70,6 +70,16 @@
       "clippy_warnings": null,
       "failures_summary": "First run inherited DSH_TELEMETRY_DISABLED=1, breaking the local mock feedback exporter fixture.",
       "fix_applied": "Removed telemetry override for repository tests; kept it for standalone process validation."
+    },
+    {
+      "iteration": 3,
+      "total": 147,
+      "passed": 146,
+      "failed": 0,
+      "coverage_pct": null,
+      "clippy_warnings": 0,
+      "failures_summary": "WSL clippy 0.1.100 caught needless_bool in packages/context/context/src/file_reference.rs and Linux sh mock format mismatch in packages/lsp/lsp/src/stdio.rs; cross-platform header cwd check aligned with Node isAbsolute via Path::has_root().",
+      "fix_applied": "Fixed file_reference.rs clippy guard, aligned dsh-lsp non-Windows stdio mock output format, and verified 146 passed / 0 failed / 1 ignored (search_latency) across both Windows rustc 1.98.1 and WSL Linux rustc 1.100.1 plus Linux release binary E2E checks."
     }
   ],
   "parity_iterations": [
@@ -80,6 +90,14 @@
       "max_abs_error": "0",
       "divergence_cause": "Unmodified Base plus SDK App exits at tool-schedule: schedules service not available; SDK lacks sdkSessionActivation.",
       "fix_applied": "Separate explicit bundle layers; scope preset assets; accept telemetry mode aliases; declare tool service dependencies and annotate mount failures."
+    },
+    {
+      "iteration": 6,
+      "seeds_tested": 6,
+      "seeds_passed": 6,
+      "max_abs_error": "0",
+      "divergence_cause": "Closed remaining SDK activation, Web peripheral RPC/WS/streaming upload parity, JSONL bounded queue & sticky write error semantics, TS format v0..v4 golden parity, two-process SQLite leases & SQLite->JSONL rollback, and WSL Linux deployment verification.",
+      "fix_applied": "Verified unmodified upstream base/sdk-app/sdk-minimal bundles, 26 HTTP RPCs + 9 mux streams + streaming binary upload, v0..v4 golden tests, two-process FileLease contention, explicit sqlite patch + --export-sqlite-sessions rollback, and real WSL release execution across all 5 profiles."
     }
   ],
   "benchmarks": [

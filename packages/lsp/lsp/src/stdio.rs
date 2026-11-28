@@ -521,7 +521,7 @@ mod tests {
             vec![
                 "-c".to_string(),
                 format!(
-                    r#"while IFS= read -r line; do case "$line" in Content-Length:*) len=$(printf '%s' "$line" | tr -cd '0-9'); IFS= read -r _; body=$(dd bs=1 count="$len" 2>/dev/null); printf '%s\n' "$body" >> "{}"; case "$body" in *'"initialize"'*) resp='{{"jsonrpc":"2.0","id":1,"result":{{}}}}'; printf 'Content-Length: %s\r\n\r\n%s' "${{#resp}}" "$resp" ;; *'"textDocument/hover"'*) resp='{{"jsonrpc":"2.0","id":2,"result":null}}'; printf 'Content-Length: %s\r\n\r\n%s' "${{#resp}}" "$resp" ;; esac ;; esac; done"#,
+                    r#"while IFS= read -r line; do case "$line" in Content-Length:*) len=$(printf '%s' "$line" | tr -cd '0-9'); IFS= read -r _; body=$(dd bs=1 count="$len" 2>/dev/null); m=$(printf '%s' "$body" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p'); v=$(printf '%s' "$body" | sed -n 's/.*"version":\([0-9]*\).*/\1/p'); printf '%s:%s\n' "$m" "$v" >> "{}"; case "$body" in *'"initialize"'*) resp='{{"jsonrpc":"2.0","id":1,"result":{{}}}}'; printf 'Content-Length: %s\r\n\r\n%s' "${{#resp}}" "$resp" ;; *'"textDocument/hover"'*) resp='{{"jsonrpc":"2.0","id":2,"result":null}}'; printf 'Content-Length: %s\r\n\r\n%s' "${{#resp}}" "$resp" ;; esac ;; esac; done"#,
                     log_file.display()
                 ),
             ],

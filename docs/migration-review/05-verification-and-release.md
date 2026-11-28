@@ -75,3 +75,17 @@ WSL 有阻碍先处理，再用同一已验版本上云。上云后核对服务�
 - **Windows 真进程 `dsh.exe` 验证**（隔离临时 `DSH_HOME`）：
   - `--profile web --dump-config`（`exit=0`）与 `--profile web --bundle-patch .../packages/bundle/web-app/cordis.patch.yml --dump-config`（`exit=0`）均成功。
   - `--profile web --host 127.0.0.1 --port 0` 在无 `DEEPSEEK_API_KEY`（`exit` 前监听输出就绪）与有测试 key 两种模式下均正常启动；实连完成认证、`session/create`、`/api/session/uploadFileBinary`、26 项启动/外围 HTTP RPC 与 9 条 `/api/remote.mux` WebSocket 流（`$events`、`session/control`、`sessionStatus/follow`、`account/watch`、`workspace/follow`、`pluginEvents/follow`、`terminal/watch`、`connectorAccounts/watch`、`mcpManager/watch`）均返回有效帧且零报错（上游 `apps/web/dist` 在当前离线环境未预构建，前端通过 HTTP+WS 协议夹具实测覆盖）。
+
+### Phase 4 & 5（Windows + WSL Linux）验证与清理记录
+
+- **Phase 4 Windows（`09f373e`，`rustc 1.98.1`）**：
+  - `cargo clippy --workspace --offline --locked --all-targets -- -D warnings` 退出码 `0`。
+  - `cargo test --workspace --offline --locked --all-targets` 与 `cargo test --workspace --offline --locked --doc` 全部通过（`passed=146 failed=0 ignored=1`，其中 `ignored=1` 为 `search_latency` 基准护栏；涵盖 `golden_ts_parity` 5 项、`dsh-session-persistence-jsonl` 有界队列/粘滞错误/`Context::dispose()` 排空/截断尾 5 项、`dsh-session-persistence-sqlite` 跨进程租约与 `SQLite -> JSONL` 回滚 5 项、`dsh-cli` 显式补丁组合 4 项）。
+- **Phase 5 WSL Ubuntu Linux（`rustc 1.100.1` / `clippy 0.1.100` via `rustup`）**：
+  - 修复 `packages/context/context/src/file_reference.rs` 在 Clippy `1.100.1` 下的 `needless_bool` 及 `packages/lsp/lsp/src/stdio.rs` 非 Windows Mock 脚本输出格式。
+  - `cargo clippy --workspace --offline --locked --all-targets -- -D warnings` 退出码 `0`。
+  - `cargo test --workspace --offline --locked --all-targets --no-fail-fast` 与 `--doc` 全部通过（136 个测试集合计 `passed=146 failed=0 ignored=1`）。
+  - `cargo build --release --offline --locked -p dsh-cli` 退出码 `0`，生成 `29M` Linux Release 二进制。
+  - **WSL 真进程部署验证**（独立临时 `DSH_HOME`）：验证 `--help`、全部 5 套默认 Profile（`headless`/`sdk`/`sdk-minimal`/`acp`/`web`）`--dump-config`、`--patch apps/cli/patches/sqlite-sessions.cordis.patch.yml --dump-config`、`sdk`/`acp` stdio JSON-RPC `initialize`、`--profile web` `/connect` + RPC + `/api/session/uploadFileBinary`（70B 1x1 PNG）+ `/api/remote.mux` WS 观测流及进程优雅退出，以及 `--export-sqlite-sessions` 真实将 SQLite 会话导出为 `_no-cwd/.../session.v4.jsonl.zstd`。
+- **构建缓存清理（遵循 `AGENTS.md`）**：Windows 清理 `dsh-rs/target`（分别释放 `121.7 GiB` 与 `17.7 GiB`），WSL 清理 `/tmp/dsh-wsl-target` 与 `~/.cargo_target/dsh-rs`（释放 `12 GiB`）。
+- **剩余云端门槛说明**：云端真实 `DEEPSEEK_API_KEY` 在线回归与正式环境分发发布仍按 V3 门槛留待后续凭据/发布流程执行；`apps/web/dist` 在当前离线检出目录未预构建，Web 前端协议通过真实服务器 HTTP RPC + Streaming Upload + WS Mux 端到端验证。
