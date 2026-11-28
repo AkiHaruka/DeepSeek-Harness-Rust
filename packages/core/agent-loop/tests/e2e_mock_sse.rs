@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dsh_agent::{AgentPlugin, AgentRegistry, ModelSelection, PreStepDecision, PreStepInput};
 use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin};
 use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin};
 use dsh_llm::{
-    create_user_message, extract_text_content, ContentBlock, LlmRuntime, MessageSource, ToolSchema,
+    ContentBlock, LlmRuntime, MessageSource, ToolSchema, create_user_message, extract_text_content,
 };
 use dsh_llm_deepseek::{DeepSeekAdapter, DeepSeekAdapterConfig};
 use dsh_session::{
@@ -15,11 +15,13 @@ use dsh_session::{
 use dsh_session_persistence_jsonl::{
     JsonlCompression, JsonlPersistenceConfig, JsonlSessionPersistence,
 };
-use dsh_system_prompt::{SystemPromptConfig, SystemPromptService};
+use dsh_system_prompt::{
+    SystemPromptConfig, SystemPromptService, register_section_admission_projection,
+};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
-use dsh_util::{random_uuid, ReasoningEffortId, SessionId};
+use dsh_util::{ReasoningEffortId, SessionId, random_uuid};
 use parking_lot::Mutex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -44,8 +46,16 @@ impl ToolDefinition for AddTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let a = exec.arguments.get("a").and_then(|v| v.as_i64()).unwrap_or(0);
-            let b = exec.arguments.get("b").and_then(|v| v.as_i64()).unwrap_or(0);
+            let a = exec
+                .arguments
+                .get("a")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let b = exec
+                .arguments
+                .get("b")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             ToolExecutionResult::ok_text(exec.call_id.clone(), format!("{}", a + b))
         })
     }
@@ -117,9 +127,12 @@ async fn setup_runtime(
     sessions.set_persistence(Arc::clone(&jsonl) as Arc<dyn SessionPersistence>);
 
     let jc = Arc::clone(&jsonl);
-    ctx.on_emit("session/created", move |ev: &dsh_session::SessionCreatedEvent| {
-        jc.enqueue_create(ev.session.header().clone(), ev.session.snapshot_events());
-    });
+    ctx.on_emit(
+        "session/created",
+        move |ev: &dsh_session::SessionCreatedEvent| {
+            jc.enqueue_create(ev.session.header().clone(), ev.session.snapshot_events());
+        },
+    );
     let je = Arc::clone(&jsonl);
     ctx.on_emit(
         "session/event",
@@ -132,6 +145,8 @@ async fn setup_runtime(
         },
     );
 
+    dsh_session_projection::SessionProjectionRegistry::new(&ctx);
+    register_section_admission_projection(&ctx).unwrap();
     SystemPromptService::new(
         ctx.clone(),
         SystemPromptConfig {
@@ -263,7 +278,9 @@ async fn e2e_tool_loop_signature_replay_and_jsonl_resume() {
         setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
 
     let sid = SessionId::new(format!("session-{}", random_uuid()));
-    let sess = sessions.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+    let sess = sessions
+        .create(sid.clone(), SessionHeaderMeta::default())
+        .unwrap();
     let agent = agents
         .create(
             Arc::clone(&sess),
@@ -431,6 +448,24 @@ async fn e2e_request_error_triggers_retry_and_recovers() {
     let reason = agent.when_idle().await;
     assert_eq!(reason, Some(TurnEndReason::Completed));
     assert_eq!(count.load(Ordering::SeqCst), 2);
+    let first_attempt = sess
+        .snapshot_events()
+        .into_iter()
+        .find_map(|event| match event.payload {
+            dsh_session::SessionEventData::AssistantAttempt { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .expect("pre-stream failure must persist an assistant attempt");
+    assert!(first_attempt.iter().any(|record| matches!(
+        record,
+        dsh_llm::AssistantStreamRecord::Chunk {
+            chunk: dsh_llm::StreamChunk::Finish {
+                reason: dsh_llm::FinishReason::Error { .. },
+                ..
+            },
+            ..
+        }
+    )));
 
     ctx.dispose();
     let _ = std::fs::remove_dir_all(&dir);
@@ -509,7 +544,10 @@ async fn e2e_mid_stream_abort_persists_interrupted_prefix() {
             } if extract_text_content(&message.content, "", false) == "partial prefix"
         )
     });
-    assert!(has_interrupted_msg, "expected interrupted assistant/message persisted");
+    assert!(
+        has_interrupted_msg,
+        "expected interrupted assistant/message persisted"
+    );
 
     ctx.dispose();
     let _ = std::fs::remove_dir_all(&dir);
@@ -524,14 +562,16 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
     let target_file = ws.join("note.txt");
     let target_str = target_file.to_string_lossy().into_owned();
 
-    let call1 = serde_json::json!({ "file_path": target_str, "content": "alpha_value\n" }).to_string();
+    let call1 =
+        serde_json::json!({ "file_path": target_str, "content": "alpha_value\n" }).to_string();
     let call2 = serde_json::json!({
         "file_path": target_str,
         "old_string": "alpha_value",
         "new_string": "beta_value"
     })
     .to_string();
-    let call3 = serde_json::json!({ "file_path": target_str, "offset": 1, "limit": 10 }).to_string();
+    let call3 =
+        serde_json::json!({ "file_path": target_str, "offset": 1, "limit": 10 }).to_string();
 
     let make_tool_sse = |id: &str, name: &str, args_json: &str| {
         let mut s = String::new();
@@ -549,7 +589,9 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
             "index": 0,
             "delta": { "type": "input_json_delta", "partial_json": args_json }
         })));
-        s.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+        s.push_str(&sse_event(
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ));
         s.push_str(&sse_event(json!({
             "type": "message_delta",
             "delta": { "stop_reason": "tool_use" },
@@ -574,7 +616,9 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
         "index": 0,
         "delta": { "type": "text_delta", "text": "all tools verified" }
     })));
-    sse4.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+    sse4.push_str(&sse_event(
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ));
     sse4.push_str(&sse_event(json!({
         "type": "message_delta",
         "delta": { "stop_reason": "end_turn" },
@@ -623,7 +667,10 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
         )
         .await
         .unwrap();
-    dsh_fs::FsLocalPlugin.apply(&ctx, Value::Null).await.unwrap();
+    dsh_fs::FsLocalPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
     dsh_fs::ToolFsPlugin.apply(&ctx, Value::Null).await.unwrap();
     dsh_compaction::TimeoutPolicyPlugin
         .apply(&ctx, Value::Null)
@@ -676,7 +723,10 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
     ));
     let reason = agent.when_idle().await;
     assert!(matches!(reason, Some(TurnEndReason::Completed)));
-    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "beta_value\n");
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "beta_value\n"
+    );
     assert_eq!(idx.load(Ordering::SeqCst), 4);
 
     ctx.dispose();
@@ -704,7 +754,9 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
             "index": 0,
             "delta": { "type": "text_delta", "text": text }
         })));
-        s.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+        s.push_str(&sse_event(
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ));
         s.push_str(&sse_event(json!({
             "type": "message_delta",
             "delta": { "stop_reason": "end_turn" },
@@ -730,7 +782,9 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
         "index": 0,
         "delta": { "type": "input_json_delta", "partial_json": sub_args }
     })));
-    parent_call_sse.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+    parent_call_sse.push_str(&sse_event(
+        json!({ "type": "content_block_stop", "index": 0 }),
+    ));
     parent_call_sse.push_str(&sse_event(json!({
         "type": "message_delta",
         "delta": { "stop_reason": "tool_use" },
@@ -763,12 +817,16 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
         }
     });
 
-    let (ctx, sessions, agents) = setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
+    let (ctx, sessions, agents) =
+        setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
     dsh_agent_loop::SessionCheckpointPolicyPlugin
         .apply(&ctx, Value::Null)
         .await
         .unwrap();
-    dsh_subagent::SubagentPlugin.apply(&ctx, Value::Null).await.unwrap();
+    dsh_subagent::SubagentPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
     dsh_subagent::SubagentSpawnInProcessPlugin
         .apply(&ctx, Value::Null)
         .await
@@ -782,7 +840,10 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
         .await
         .unwrap();
     dsh_subagent::ToolSubagentPlugin
-        .apply(&ctx, json!({ "provider": "fork", "toolName": "subagent_fork" }))
+        .apply(
+            &ctx,
+            json!({ "provider": "fork", "toolName": "subagent_fork" }),
+        )
         .await
         .unwrap();
     dsh_subagent::ToolSubagentControlPlugin

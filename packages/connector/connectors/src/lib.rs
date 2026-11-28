@@ -4,16 +4,23 @@
 //!   `dingtalk` (`dws`), `wecom` (`wecom-cli`), `tencent-meeting` (`tmeet`)
 //! - Hosted MCP & prompt guidance connectors: `linear`, `notion`, `tencent-docs`
 
+pub mod connector_accounts;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
+
+pub use crate::connector_accounts::{
+    ConnectorAccountOperation, ConnectorAccountRegistration, ConnectorAccountSource,
+    ConnectorAccountsService, ConnectorListener,
+};
 use dsh_skill::{SkillMeta, SkillService};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +85,80 @@ impl CliAccountsService {
     }
 }
 
+struct CliConnectorAccountSource {
+    registration: CliAccountRegistration,
+}
+
+impl ConnectorAccountSource for CliConnectorAccountSource {
+    fn snapshot(&self) -> Value {
+        json!({
+            "account": {
+                "product": self.registration.product,
+                "program": self.registration.program,
+                "ready": self.registration.ready,
+            }
+        })
+    }
+
+    fn observe(&self, _listener: crate::connector_accounts::ConnectorListener) -> Disposer {
+        Disposer::new(|| {})
+    }
+
+    fn start<'a>(&'a self, kind: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
+        Box::pin(async move {
+            anyhow::bail!(
+                "connectorAccounts: {} has no page operation {kind}",
+                self.registration.package_name
+            )
+        })
+    }
+
+    fn cancel<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn localized(en: &str, zh: &str) -> Value {
+    json!({ "en": en, "zh": zh })
+}
+
+fn cli_connector_registration(
+    registration: CliAccountRegistration,
+) -> ConnectorAccountRegistration {
+    let product = registration.product.clone();
+    let program = registration.program.clone();
+    let package_name = registration.package_name.clone();
+    ConnectorAccountRegistration {
+        key: registration.package_name.clone(),
+        package_name: Some(package_name),
+        source: Arc::new(CliConnectorAccountSource { registration }),
+        operations: Vec::new(),
+        copy: json!({
+            "title": localized(&product, &product),
+            "hint": localized("Uses the local CLI executable.", "使用本地 CLI 可执行文件。"),
+            "activation": {
+                "title": localized(&product, &product),
+                "body": localized("Install and authorize the CLI before using connector tools.", "使用连接器工具前请安装并授权 CLI。"),
+                "connect": localized("Connect", "连接"),
+            }
+        }),
+        present: Arc::new(move |view| {
+            let is_ready = view["account"]["ready"].as_bool().unwrap_or(false);
+            json!({
+                "phase": if is_ready { "disconnected" } else { "unavailable" },
+                "status": if is_ready {
+                    localized("CLI installed; account authorization is not checked.", "CLI 已安装；尚未检查账户授权。")
+                } else {
+                    localized("CLI executable is unavailable.", "CLI 可执行文件不可用。")
+                },
+                "detail": localized(&program, &program),
+                "buttons": [],
+                "notes": []
+            })
+        }),
+    }
+}
+
 pub struct CliAccountsPlugin;
 
 impl Plugin for CliAccountsPlugin {
@@ -87,6 +168,7 @@ impl Plugin for CliAccountsPlugin {
 
     fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            ConnectorAccountsService::install(ctx.clone());
             let svc = CliAccountsService::new(ctx.clone());
             ctx.provide_named("cliAccounts", svc);
             Ok(())
@@ -131,7 +213,11 @@ struct CliConnectorSpec<'a> {
     skill_body: &'a str,
 }
 
-fn register_cli_connector(ctx: &Context, config: Value, spec: CliConnectorSpec<'_>) {
+fn register_cli_connector(
+    ctx: &Context,
+    config: Value,
+    spec: CliConnectorSpec<'_>,
+) -> anyhow::Result<()> {
     let cfg: CliConnectorConfig = if config.is_null() {
         CliConnectorConfig { bin_dir: None }
     } else {
@@ -140,7 +226,7 @@ fn register_cli_connector(ctx: &Context, config: Value, spec: CliConnectorSpec<'
     let (executable, ready) = resolve_exe_path(cfg.bin_dir.as_ref(), spec.program);
 
     if let Some(ca) = ctx.get::<CliAccountsService>() {
-        let d = ca.register(CliAccountRegistration {
+        let cli_disposer = ca.register(CliAccountRegistration {
             name: spec.plugin_id.to_string(),
             package_name: spec.package_name.to_string(),
             product: spec.product.to_string(),
@@ -149,7 +235,23 @@ fn register_cli_connector(ctx: &Context, config: Value, spec: CliConnectorSpec<'
             authorization_hosts: spec.auth_hosts.iter().map(|s| (*s).to_string()).collect(),
             ready,
         });
-        ctx.fiber().add_disposer(d);
+        if let Some(accounts) = ctx.get::<ConnectorAccountsService>() {
+            match accounts.register(cli_connector_registration(
+                ca.list()
+                    .into_iter()
+                    .find(|entry| entry.name == spec.plugin_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("CLI account registration missing: {}", spec.plugin_id)
+                    })?,
+            )) {
+                Ok(disposer) => ctx.fiber().add_disposer(disposer),
+                Err(error) => {
+                    cli_disposer.dispose();
+                    return Err(error);
+                }
+            }
+        }
+        ctx.fiber().add_disposer(cli_disposer);
     }
 
     if let Some(skills) = ctx.get::<SkillService>() {
@@ -158,8 +260,13 @@ fn register_cli_connector(ctx: &Context, config: Value, spec: CliConnectorSpec<'
             description: spec.skill_desc.to_string(),
             path: PathBuf::from(format!("builtin://connectors/{}/SKILL.md", spec.plugin_id)),
             body: spec.skill_body.to_string(),
+            provider: "builtin".into(),
+            resource_base: None,
+            model_invocable: true,
+            user_invocable: false,
         });
     }
+    Ok(())
 }
 
 fn register_mcp_connector(
@@ -186,6 +293,10 @@ fn register_mcp_connector(
             description: skill_desc.to_string(),
             path: PathBuf::from(format!("builtin://connectors/{plugin_id}/SKILL.md")),
             body: format!("{guidance}\nEndpoint: `{default_url}`"),
+            provider: "builtin".into(),
+            resource_base: None,
+            model_invocable: true,
+            user_invocable: false,
         });
     }
 }
@@ -212,7 +323,7 @@ impl Plugin for FeishuPlugin {
                     skill_desc: "Feishu/Lark workspace CLI operations (docs, messages, tasks, calendar).",
                     skill_body: "Use `lark-cli` for Feishu documents, messages, tasks, and calendar operations.",
                 },
-            );
+            )?;
             Ok(())
         })
     }
@@ -240,7 +351,7 @@ impl Plugin for DingtalkPlugin {
                     skill_desc: "DingTalk workspace CLI operations (calendar, docs, backlog, chat).",
                     skill_body: "Use `dws` for DingTalk workspace operations.",
                 },
-            );
+            )?;
             Ok(())
         })
     }
@@ -268,7 +379,7 @@ impl Plugin for WecomPlugin {
                     skill_desc: "WeCom (Enterprise WeChat) CLI connector.",
                     skill_body: "Use `wecom-cli` for WeCom automation.",
                 },
-            );
+            )?;
             Ok(())
         })
     }
@@ -296,7 +407,7 @@ impl Plugin for TencentMeetingPlugin {
                     skill_desc: "Tencent Meeting CLI connector (`tmeet`).",
                     skill_body: "Use `tmeet` for Tencent Meeting scheduling, transcripts, and room operations.",
                 },
-            );
+            )?;
             Ok(())
         })
     }
@@ -403,12 +514,30 @@ mod tests {
         assert!(list.iter().any(|c| c.program == "wecom-cli"));
         assert!(list.iter().any(|c| c.program == "tmeet"));
 
-        let skills = ctx.get_named("skills").unwrap().downcast::<SkillService>().unwrap();
+        let accounts = ctx.get::<ConnectorAccountsService>().unwrap();
+        let view = accounts.subscribe().receiver.borrow().clone();
+        assert_eq!(view["accounts"].as_array().unwrap().len(), 4);
+        assert!(
+            view["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["key"] == "@deepseek-ai/dsh-feishu")
+        );
+
+        let skills = ctx
+            .get_named("skills")
+            .unwrap()
+            .downcast::<SkillService>()
+            .unwrap();
         assert!(skills.get("feishu").is_some());
         assert!(skills.get("linear").is_some());
         assert!(skills.get("tencent-docs").is_some());
 
-        let prompt = ctx.get::<SystemPromptService>().unwrap().assemble("deepseek-chat");
+        let prompt = ctx
+            .get::<SystemPromptService>()
+            .unwrap()
+            .assemble("deepseek-chat");
         assert!(prompt.contains("lark-cli"));
         assert!(prompt.contains("https://mcp.linear.app/mcp"));
     }

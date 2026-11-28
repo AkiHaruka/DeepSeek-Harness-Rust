@@ -1,4 +1,4 @@
-﻿//! Typert RPC and Stream controllers (`session/*`, `workspace/*`,
+//! Typert RPC and Stream controllers (`session/*`, `workspace/*`,
 //! `settings/*`, `job/*`, `workspaceFiles/*`) bridged to `dsh-gateway`.
 
 pub mod credentials;
@@ -12,9 +12,9 @@ pub mod session;
 pub mod settings;
 pub mod terminal;
 pub mod upload;
+mod web_timeline;
 pub mod workspace;
 pub mod workspace_files;
-mod web_timeline;
 
 use std::sync::Arc;
 
@@ -41,8 +41,9 @@ pub(crate) fn get_service<T: Send + Sync + 'static>(ctx: &Context, name: &str) -
 }
 
 pub(crate) fn require_gateway(ctx: &Context) -> anyhow::Result<Arc<TypertGatewayService>> {
-    get_service::<TypertGatewayService>(ctx, "typertGateway")
-        .ok_or_else(|| anyhow::anyhow!("typertGateway service not mounted (mount api-gateway first)"))
+    get_service::<TypertGatewayService>(ctx, "typertGateway").ok_or_else(|| {
+        anyhow::anyhow!("typertGateway service not mounted (mount api-gateway first)")
+    })
 }
 
 pub(crate) fn require_str(params: &Value, key: &str) -> Result<String, RpcFailure> {
@@ -51,7 +52,9 @@ pub(crate) fn require_str(params: &Value, key: &str) -> Result<String, RpcFailur
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| RpcFailure::new("invalid_params", format!("missing non-empty field {key:?}")))
+        .ok_or_else(|| {
+            RpcFailure::new("invalid_params", format!("missing non-empty field {key:?}"))
+        })
 }
 
 #[cfg(test)]
@@ -59,9 +62,10 @@ mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use axum::routing::post;
-    use axum::{body::Body, http::header, Router};
+    use axum::{Router, body::Body, http::header};
     use dsh_agent::{AgentDefaultModelPlugin, AgentPlugin};
     use dsh_agent_loop::AgentLoopPlugin;
+    use dsh_boot::ConfigEditorService;
     use dsh_cordis::{BoxFuture, Plugin};
     use dsh_gateway::{
         ApiGatewayPlugin, PeerPrincipal, RemoteAccessBinding, RemoteAccessPlugin,
@@ -69,13 +73,14 @@ mod tests {
         WebServerHandle, WebServerPlugin,
     };
     use dsh_llm::{
-        runtime::ChunkStream, types::ContentBlockType, ContentBlock, FinishReason, GenerateOptions,
-        LlmAdapter, LlmError, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime,
-        StreamChunk,
+        ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmModelInfo,
+        LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, StreamChunk, runtime::ChunkStream,
+        types::ContentBlockType,
     };
     use dsh_sandbox::WorkingDirectoryPlugin;
     use dsh_session::{SessionPlugin, SessionStore};
     use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
+    use dsh_settings::SettingsFormsPlugin;
     use dsh_storage::{
         SessionProjectionCachePlugin, StorageJsonPlugin, StoragePlugin, WorkspacePlugin,
     };
@@ -127,7 +132,10 @@ mod tests {
             })
         }
 
-        fn stream<'a>(&'a self, _options: GenerateOptions) -> BoxFuture<'a, Result<ChunkStream, LlmError>> {
+        fn stream<'a>(
+            &'a self,
+            _options: GenerateOptions,
+        ) -> BoxFuture<'a, Result<ChunkStream, LlmError>> {
             let url = format!("{}/chat/completions", self.base_url);
             Box::pin(async move {
                 let body = reqwest::Client::new()
@@ -154,7 +162,10 @@ mod tests {
                         index: 0,
                         block_type: ContentBlockType::Text,
                     }),
-                    Ok(StreamChunk::TextDelta { index: 0, text: text.clone() }),
+                    Ok(StreamChunk::TextDelta {
+                        index: 0,
+                        text: text.clone(),
+                    }),
                     Ok(StreamChunk::BlockEnd {
                         index: 0,
                         block: ContentBlock::Text { text },
@@ -231,7 +242,10 @@ mod tests {
             .await
             .unwrap();
         WorkspacePlugin.apply(&ctx, json!({})).await.unwrap();
-        SessionProjectionCachePlugin.apply(&ctx, json!({})).await.unwrap();
+        SessionProjectionCachePlugin
+            .apply(&ctx, json!({}))
+            .await
+            .unwrap();
         WorkingDirectoryPlugin
             .apply(&ctx, json!({ "fallbackRoot": ws_dir }))
             .await
@@ -267,9 +281,36 @@ mod tests {
             .await
             .unwrap();
         ApiRemotesPlugin.apply(&ctx, json!({})).await.unwrap();
-        SessionControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-        WorkspaceControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-        SettingsControllerPlugin.apply(&ctx, json!({})).await.unwrap();
+        SessionControllerPlugin
+            .apply(&ctx, json!({}))
+            .await
+            .unwrap();
+        WorkspaceControllerPlugin
+            .apply(&ctx, json!({}))
+            .await
+            .unwrap();
+        let editor = Arc::new(ConfigEditorService::new(
+            storage_root.join("profile.cordis.patch.yml"),
+        ));
+        ctx.provide_named("configEditor", editor.clone());
+        SettingsFormsPlugin.apply(&ctx, json!({})).await.unwrap();
+        editor.record_entry(
+            "fixture".into(),
+            Some("@fixture/settings".into()),
+            json!({ "theme": "light", "apiKey": "secret-value" }),
+            Some(json!({
+                "type": "object",
+                "dict": {
+                    "theme": { "type": "string", "meta": { "default": "light" } },
+                    "apiKey": { "type": "string", "meta": { "role": "secret" } }
+                }
+            })),
+            &["theme", "apiKey"],
+        );
+        SettingsControllerPlugin
+            .apply(&ctx, json!({}))
+            .await
+            .unwrap();
         JobControllerPlugin.apply(&ctx, json!({})).await.unwrap();
         WorkspaceFilesPlugin.apply(&ctx, json!({})).await.unwrap();
         ctx
@@ -289,7 +330,13 @@ mod tests {
         std::fs::write(outside_dir.join("secret.txt"), "top-secret").unwrap();
 
         let mock_base_url = spawn_mock_sse_server().await;
-        let ctx = mount_web_stack(&storage_root, &sessions_root, &ws_dir, mock_base_url.clone()).await;
+        let ctx = mount_web_stack(
+            &storage_root,
+            &sessions_root,
+            &ws_dir,
+            mock_base_url.clone(),
+        )
+        .await;
 
         let handle = get_service::<WebServerHandle>(&ctx, "webServer").unwrap();
         let addr = handle.bound_addr();
@@ -352,7 +399,10 @@ mod tests {
             json!({ "workspaceId": ws_id, "title": "Renamed WS" }),
         )
         .await;
-        assert_eq!(ws_ren["result"]["value"]["workspace"]["title"], "Renamed WS");
+        assert_eq!(
+            ws_ren["result"]["value"]["workspace"]["title"],
+            "Renamed WS"
+        );
 
         // 2. Session create + WS follow + prompt streaming
         let sess_res = rpc_call(
@@ -440,6 +490,18 @@ mod tests {
             .unwrap();
 
         // 3. Settings concurrent expectedRevision race check (1 succeeds, 1 conflicts)
+        let before = rpc_call(
+            &client,
+            &base_http,
+            &bearer,
+            "sd-0",
+            "settings/describe",
+            json!({}),
+        )
+        .await;
+        let settings_revision = before["result"]["value"]["namespaces"][0]["revision"]
+            .as_u64()
+            .unwrap();
         let (r1, r2) = tokio::join!(
             rpc_call(
                 &client,
@@ -447,7 +509,7 @@ mod tests {
                 &bearer,
                 "set-1",
                 "settings/update",
-                json!({ "expectedRevision": 0, "values": { "theme": "dark", "apiKey": "secret123" } })
+                json!({ "args": ["fixture", { "theme": "dark", "apiKey": "secret123" }, settings_revision] })
             ),
             rpc_call(
                 &client,
@@ -455,14 +517,17 @@ mod tests {
                 &bearer,
                 "set-2",
                 "settings/update",
-                json!({ "expectedRevision": 0, "values": { "theme": "light" } })
+                json!({ "args": ["fixture", { "theme": "blue" }, settings_revision] })
             ),
         );
         let ok_count = [r1["result"]["ok"].as_bool(), r2["result"]["ok"].as_bool()]
             .into_iter()
             .filter(|x| *x == Some(true))
             .count();
-        assert_eq!(ok_count, 1, "exactly one concurrent expectedRevision=0 update must win");
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent expectedRevision=0 update must win"
+        );
 
         let settings_desc = rpc_call(
             &client,
@@ -473,10 +538,12 @@ mod tests {
             json!({}),
         )
         .await;
-        assert_eq!(settings_desc["result"]["value"]["revision"].as_u64(), Some(1));
-        if settings_desc["result"]["value"]["values"].get("apiKey").is_some() {
-            assert_eq!(settings_desc["result"]["value"]["values"]["apiKey"]["set"], true);
-        }
+        assert!(settings_desc["result"]["value"].get("revision").is_none());
+        assert!(settings_desc["result"]["value"].get("values").is_none());
+        let namespace = &settings_desc["result"]["value"]["namespaces"][0];
+        assert_eq!(namespace["ns"], "fixture");
+        assert!(namespace["value"].get("apiKey").is_none());
+        assert_eq!(namespace["secrets"][0]["set"], true);
 
         // 4. workspaceFiles/* checks (list, stat, NUL rejection, traversal)
         let files_res = rpc_call(
@@ -507,7 +574,10 @@ mod tests {
         )
         .await;
         assert_eq!(bin_res["result"]["ok"], false);
-        assert_eq!(bin_res["result"]["error"]["code"], "workspace-file/not-text");
+        assert_eq!(
+            bin_res["result"]["error"]["code"],
+            "workspace-file/not-text"
+        );
 
         let trav_res = rpc_call(
             &client,
@@ -569,10 +639,7 @@ mod tests {
     }
 
     impl RemoteAccessPolicy for WorkspaceScopedPeerPolicy {
-        fn bindings(
-            &self,
-            _principal: &PeerPrincipal,
-        ) -> anyhow::Result<Vec<RemoteAccessBinding>> {
+        fn bindings(&self, _principal: &PeerPrincipal) -> anyhow::Result<Vec<RemoteAccessBinding>> {
             let role = RemoteAccessRole::new([
                 "workspace/list",
                 "session/list",
@@ -733,10 +800,7 @@ mod tests {
                     .flatten()
             {
                 let v: Value = serde_json::from_str(&txt).unwrap();
-                assert_ne!(
-                    v["type"], "error",
-                    "unexpected mux stream error frame: {v}"
-                );
+                assert_ne!(v["type"], "error", "unexpected mux stream error frame: {v}");
                 if v["streamId"] == "ra-1" && v["value"]["type"] == "baseline" {
                     let grants = v["value"]["grants"].as_array().unwrap();
                     assert_eq!(grants.len(), 1);
@@ -767,8 +831,12 @@ mod tests {
             if let WsMsg::Text(txt) = msg {
                 let v: Value = serde_json::from_str(&txt).unwrap();
                 if v["streamId"] == "ev-1" && v["value"]["type"] == "emit" {
-                    received_sessions
-                        .push(v["value"]["args"]["sessionId"].as_str().unwrap().to_string());
+                    received_sessions.push(
+                        v["value"]["args"]["sessionId"]
+                            .as_str()
+                            .unwrap()
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -779,8 +847,7 @@ mod tests {
         ra.invalidate();
         let mut saw_upsert = false;
         for _ in 0..8 {
-            if let Ok(Some(Ok(msg))) =
-                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            if let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await
             {
                 if let WsMsg::Text(txt) = msg {
                     let v: Value = serde_json::from_str(&txt).unwrap();
@@ -800,19 +867,42 @@ mod tests {
         policy.allowed_workspaces.write().retain(|id| id != &wb_id);
         ra.invalidate();
 
-        let peer_ws_list = rpc_call(&client, &base, &peer_token, "p-1", "workspace/list", json!({})).await;
-        let ws_items = peer_ws_list["result"]["value"]["workspaces"].as_array().unwrap();
+        let peer_ws_list = rpc_call(
+            &client,
+            &base,
+            &peer_token,
+            "p-1",
+            "workspace/list",
+            json!({}),
+        )
+        .await;
+        let ws_items = peer_ws_list["result"]["value"]["workspaces"]
+            .as_array()
+            .unwrap();
         assert_eq!(ws_items.len(), 1);
         assert_eq!(ws_items[0]["id"], wa_id);
 
-        let peer_sess_list = rpc_call(&client, &base, &peer_token, "p-2", "session/list", json!({})).await;
-        let sess_items = peer_sess_list["result"]["value"]["sessions"].as_array().unwrap();
+        let peer_sess_list = rpc_call(
+            &client,
+            &base,
+            &peer_token,
+            "p-2",
+            "session/list",
+            json!({}),
+        )
+        .await;
+        let sess_items = peer_sess_list["result"]["value"]["sessions"]
+            .as_array()
+            .unwrap();
         assert_eq!(sess_items.len(), 1);
         assert_eq!(sess_items[0]["sessionId"], sa_id);
 
         let denied = client
             .post(format!("{base}/api/session/get"))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .json(&json!({
                 "type": "client-request",
                 "rpcId": "p-deny",
@@ -824,7 +914,10 @@ mod tests {
             .unwrap();
         assert_eq!(denied.status(), 403);
         let denied_json: Value = denied.json().await.unwrap();
-        assert_eq!(denied_json["result"]["error"]["code"], "remote-access/denied");
+        assert_eq!(
+            denied_json["result"]["error"]["code"],
+            "remote-access/denied"
+        );
 
         let allowed = rpc_call(
             &client,
@@ -844,7 +937,10 @@ mod tests {
             .post(format!(
                 "{base}/api/workspace-files/upload?workspaceId={wa_id}&path=sub/big.bin"
             ))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(large.clone())
             .send()
@@ -856,7 +952,10 @@ mod tests {
             .get(format!(
                 "{base}/api/workspace-files/download?workspaceId={wa_id}&path=sub/big.bin"
             ))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .send()
             .await
             .unwrap();
@@ -868,7 +967,10 @@ mod tests {
             .get(format!(
                 "{base}/api/workspace-files/download?workspaceId={wa_id}&path=sub/big.bin"
             ))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .header(reqwest::header::RANGE, "bytes=1000-1999")
             .send()
             .await
@@ -891,8 +993,13 @@ mod tests {
             .as_bytes(),
         );
         let up_mp = client
-            .post(format!("{base}/api/workspace-files/upload?workspaceId={wa_id}"))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .post(format!(
+                "{base}/api/workspace-files/upload?workspaceId={wa_id}"
+            ))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .header(
                 reqwest::header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
@@ -911,7 +1018,10 @@ mod tests {
             .get(format!(
                 "{base}/api/workspace-files/download?workspaceId={wb_id}&path=b.txt"
             ))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {peer_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {peer_token}"),
+            )
             .send()
             .await
             .unwrap();

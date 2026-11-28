@@ -69,26 +69,52 @@ impl LlmError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.code.as_str(),
-            "RATE_LIMIT" | "SERVER" | "TIMEOUT" | "TRANSPORT" | "STREAM_CLOSED"
+            "EMPTY_RESPONSE" | "RATE_LIMIT" | "SERVER" | "TIMEOUT" | "TRANSPORT"
         )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetryMode {
+    #[default]
+    Normal,
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ResolvedRetryPolicy {
+    pub mode: RetryMode,
     pub max_retries: u32,
+    pub retryable_codes: Vec<String>,
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
+    pub jitter_ratio: f64,
 }
 
 impl Default for ResolvedRetryPolicy {
     fn default() -> Self {
         Self {
+            mode: RetryMode::Normal,
             max_retries: 5,
+            retryable_codes: vec![
+                "EMPTY_RESPONSE".into(),
+                "RATE_LIMIT".into(),
+                "SERVER".into(),
+                "TIMEOUT".into(),
+                "TRANSPORT".into(),
+            ],
             base_delay_ms: 500,
-            max_delay_ms: 30_000,
+            max_delay_ms: 10_000,
+            jitter_ratio: 0.1,
         }
+    }
+}
+
+impl ResolvedRetryPolicy {
+    pub fn allows(&self, code: &str) -> bool {
+        self.mode == RetryMode::Always || self.retryable_codes.iter().any(|entry| entry == code)
     }
 }
 
@@ -305,13 +331,13 @@ pub struct LlmCallConfigAdapterDefaults {
     pub max_tokens: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestUserInput {
     pub role: String,
     pub content: Vec<ContentBlock>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestMessage {
     Durable(Message),

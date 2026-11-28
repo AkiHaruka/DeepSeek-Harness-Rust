@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::ToolSchema;
@@ -20,6 +22,7 @@ pub const DEFAULT_GREP_MAX_MATCHES: usize = 250;
 pub const DEFAULT_GREP_MAX_LINE_BYTES: usize = 2000;
 pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 30_000;
 const VCS_EXCLUDES: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
+static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,11 +75,7 @@ impl Plugin for ToolFsSearchPlugin {
         &["tools", "fs"]
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolFsSearchConfig = if config.is_null() {
                 ToolFsSearchConfig::default()
@@ -101,10 +100,7 @@ impl Plugin for ToolFsSearchPlugin {
                 fs: Arc::clone(&fs),
                 cfg: cfg.clone(),
             }));
-            let d_grep = tools.register(Arc::new(GrepTool {
-                fs,
-                cfg,
-            }));
+            let d_grep = tools.register(Arc::new(GrepTool { fs, cfg }));
             ctx.fiber().add_disposer(d_glob);
             ctx.fiber().add_disposer(d_grep);
             Ok(())
@@ -176,67 +172,78 @@ impl ToolDefinition for GlobTool {
             let sample_over_cap = self.cfg.sample_over_cap_glob_results;
             let cancel = exec.cancel.clone();
 
-            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, bool)> {
-                let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
-                // Align with upstream `rg --files --no-ignore --hidden` excluding VCS dirs.
-                let walker = WalkBuilder::new(&root)
-                    .hidden(false)
-                    .ignore(false)
-                    .git_ignore(false)
-                    .git_global(false)
-                    .git_exclude(false)
-                    .filter_entry(|entry| {
-                        let name = entry.file_name().to_string_lossy();
-                        !VCS_EXCLUDES.contains(&name.as_ref())
-                    })
-                    .build();
-                for entry in walker {
-                    if cancel.is_cancelled() {
-                        anyhow::bail!("glob cancelled");
+            let res = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(Vec<String>, usize, String)> {
+                    let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
+                    // Align with upstream `rg --files --no-ignore --hidden` excluding VCS dirs.
+                    let walker = WalkBuilder::new(&root)
+                        .hidden(false)
+                        .ignore(false)
+                        .git_ignore(false)
+                        .git_global(false)
+                        .git_exclude(false)
+                        .filter_entry(|entry| {
+                            let name = entry.file_name().to_string_lossy();
+                            !VCS_EXCLUDES.contains(&name.as_ref())
+                        })
+                        .build();
+                    for entry in walker {
+                        if cancel.is_cancelled() {
+                            anyhow::bail!("glob cancelled");
+                        }
+                        let Ok(entry) = entry else { continue };
+                        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                            continue;
+                        }
+                        let rel = entry
+                            .path()
+                            .strip_prefix(&root)
+                            .unwrap_or(entry.path())
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if matcher.is_match(&rel) {
+                            let mtime = entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            matches.push((mtime, rel));
+                        }
                     }
-                    let Ok(entry) = entry else { continue };
-                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let rel = entry
-                        .path()
-                        .strip_prefix(&root)
-                        .unwrap_or(entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if matcher.is_match(&rel) {
-                        let mtime = entry
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        matches.push((mtime, rel));
-                    }
-                }
-                matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let truncated = matches.len() > cap;
-                let selected: Vec<String> = if truncated && sample_over_cap {
-                    sample_across_top_level(
-                        matches.into_iter().map(|(_, p)| p).collect(),
-                        cap,
-                    )
-                } else {
-                    matches.into_iter().take(cap).map(|(_, p)| p).collect()
-                };
-                Ok((selected, truncated))
-            })
+                    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let all_paths: Vec<String> =
+                        matches.into_iter().map(|(_, path)| path).collect();
+                    let seen = all_paths.len();
+                    let full_out = all_paths.join("\n");
+                    let truncated = seen > cap;
+                    let selected: Vec<String> = if truncated && sample_over_cap {
+                        sample_across_top_level(all_paths.clone(), cap)
+                    } else {
+                        all_paths.into_iter().take(cap).collect()
+                    };
+                    Ok((selected, seen, full_out))
+                },
+            )
             .await;
 
             match res {
-                Ok(Ok((paths, truncated))) => {
+                Ok(Ok((paths, seen, full_out))) => {
                     if paths.is_empty() {
-                        ToolExecutionResult::ok_text(exec.call_id.clone(), "No files matched.")
+                        ToolExecutionResult::ok_text(exec.call_id.clone(), "No files found")
+                    } else if seen <= cap {
+                        ToolExecutionResult::ok_text(exec.call_id.clone(), paths.join("\n"))
                     } else {
-                        let mut out = paths.join("\n");
-                        if truncated {
-                            out.push_str(&format!("\n\n[Results capped at {cap} files]"));
-                        }
-                        ToolExecutionResult::ok_text(exec.call_id.clone(), out)
+                        let recovery = spill_search_result("glob", &full_out)
+                            .map(|path| format!("Full sorted result stored at: {}. Use read with offset/limit, or grep this path to search within it.", path.display()))
+                            .unwrap_or_else(|| "The complete result could not be saved; narrow pattern or path to see more.".to_string());
+                        ToolExecutionResult::ok_text(
+                            exec.call_id.clone(),
+                            format!(
+                                "{}\\n\\n(Showing {} of {seen} paths. {recovery})",
+                                paths.join("\n"),
+                                paths.len()
+                            ),
+                        )
                     }
                 }
                 Ok(Err(e)) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
@@ -330,7 +337,7 @@ impl ToolDefinition for GrepTool {
                 .get("-i")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let context_lines = exec
+            let _context_lines = exec
                 .arguments
                 .get("-C")
                 .and_then(|v| v.as_u64())
@@ -354,138 +361,94 @@ impl ToolDefinition for GrepTool {
                     );
                 }
             };
+            let mut searcher = SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(0))
+                .line_number(true)
+                .build();
             let cancel = exec.cancel.clone();
 
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-                let mut searcher = SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(b'\x00'))
-                    .before_context(if output_mode == "content" {
-                        context_lines
-                    } else {
-                        0
-                    })
-                    .after_context(if output_mode == "content" {
-                        context_lines
-                    } else {
-                        0
-                    })
-                    .build();
-
-                let mut files: Vec<String> = Vec::new();
-                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                let mut grouped_matches: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+                let mut grouped_matches: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+                let mut files = Vec::new();
+                let mut counts = BTreeMap::new();
                 let mut total_hits = 0usize;
-                let mut truncated = false;
-
                 let walker = WalkBuilder::new(&root)
                     .hidden(false)
-                    .require_git(false)
-                    .filter_entry(|entry| entry.file_name() != ".git")
+                    .ignore(false)
+                    .git_ignore(false)
+                    .git_global(false)
+                    .git_exclude(false)
+                    .filter_entry(|entry| {
+                        let name = entry.file_name().to_string_lossy();
+                        !VCS_EXCLUDES.contains(&name.as_ref())
+                    })
                     .build();
-
                 for entry in walker {
                     if cancel.is_cancelled() {
                         anyhow::bail!("grep cancelled");
                     }
-                    let Ok(entry) = entry else { continue };
+                    let Ok(entry) = entry else { continue; };
                     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
                         continue;
                     }
-                    let rel = entry
-                        .path()
-                        .strip_prefix(&root)
-                        .unwrap_or(entry.path())
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path())
+                        .to_string_lossy().replace('\\', "/");
                     if let Some(ref gf) = glob_filter {
                         let fname = entry.file_name().to_string_lossy();
-                        if !gf.is_match(&rel) && !gf.is_match(fname.as_ref()) {
-                            continue;
-                        }
+                        if !gf.is_match(&rel) && !gf.is_match(fname.as_ref()) { continue; }
                     }
-
                     let mut file_hits = 0usize;
                     let rel_for_group = rel.clone();
-                    let _ = searcher.search_path(
-                        &matcher,
-                        entry.path(),
-                        UTF8(|line_num, line| {
-                            file_hits += 1;
-                            if output_mode == "content" {
-                                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                                let preview = preview_utf8_bytes(trimmed, max_line_bytes);
-                                grouped_matches
-                                    .entry(rel_for_group.clone())
-                                    .or_default()
-                                    .push((line_num, preview));
-                            }
-                            if total_hits + file_hits >= max_matches && output_mode == "content" {
-                                truncated = true;
-                                return Ok(false);
-                            }
-                            Ok(true)
-                        }),
-                    );
-
+                    let _ = searcher.search_path(&matcher, entry.path(), UTF8(|line_num, line| {
+                        file_hits += 1;
+                        if output_mode == "content" {
+                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                            grouped_matches.entry(rel_for_group.clone()).or_default()
+                                .push((line_num as usize, preview_utf8_bytes(trimmed, max_line_bytes)));
+                        }
+                        Ok(true)
+                    }));
                     if file_hits > 0 {
                         total_hits += file_hits;
                         match output_mode.as_str() {
-                            "files_with_matches" => {
-                                files.push(rel);
-                                if files.len() >= max_matches {
-                                    truncated = true;
-                                    break;
-                                }
-                            }
-                            "count" => {
-                                counts.insert(rel, file_hits);
-                                if counts.len() >= max_matches {
-                                    truncated = true;
-                                    break;
-                                }
-                            }
-                            _ => {
-                                if truncated {
-                                    break;
-                                }
-                            }
+                            "files_with_matches" => files.push(rel),
+                            "count" => { counts.insert(rel, file_hits); }
+                            _ => {}
                         }
                     }
                 }
 
-                let mut out = match output_mode.as_str() {
-                    "count" => counts
-                        .into_iter()
-                        .map(|(f, c)| format!("{f}:{c}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    "content" => {
-                        if grouped_matches.is_empty() {
-                            String::new()
-                        } else {
-                            let sections: Vec<String> = grouped_matches
-                                .into_iter()
-                                .map(|(path, items)| {
-                                    let lines: Vec<String> = items
-                                        .into_iter()
-                                        .map(|(ln, txt)| format!("Line {ln}: {txt}"))
-                                        .collect();
-                                    format!("{path}\n{}", lines.join("\n"))
-                                })
-                                .collect();
-                            let noun = if total_hits == 1 { "match" } else { "matches" };
-                            format!("Found {total_hits} {noun}\n\n{}", sections.join("\n\n"))
-                        }
-                    }
+                let seen = match output_mode.as_str() {
+                    "files_with_matches" => files.len(),
+                    "count" => counts.len(),
+                    _ => total_hits,
+                };
+                let cap = max_matches;
+                let truncated = seen > cap;
+                let full_out = match output_mode.as_str() {
+                    "count" => counts.iter().map(|(f, c)| format!("{f}:{c}")).collect::<Vec<_>>().join("\n"),
+                    "content" => format_groups(&grouped_matches, total_hits, None),
                     _ => files.join("\n"),
                 };
-                if out.is_empty() {
-                    return Ok("No matches found.".into());
+                if seen == 0 {
+                    return Ok("No matches found".to_string());
                 }
-                if truncated {
-                    out.push_str(&format!("\n\n[Matches capped at {max_matches}]"));
+                if !truncated {
+                    return Ok(full_out);
                 }
-                Ok(out)
+                let spill = spill_search_result("grep", &full_out);
+                let kept = cap.min(seen);
+                let body = match output_mode.as_str() {
+                    "count" => counts.iter().take(cap).map(|(f, c)| format!("{f}:{c}")).collect::<Vec<_>>().join("\n"),
+                    "content" => {
+                        let retained = grouped_matches.into_iter().take(cap).collect::<BTreeMap<_, _>>();
+                        format_groups(&retained, total_hits, Some(kept))
+                    }
+                    _ => files.into_iter().take(cap).collect::<Vec<_>>().join("\n"),
+                };
+                let recovery = spill.map(|path| format!("Full grep result stored at: {}. Use read with offset/limit, or grep this path to search within it.", path.display()))
+                    .unwrap_or_else(|| "The complete result could not be saved; narrow pattern, path, or include to see more.".to_string());
+                Ok(format!("{body}\n\n({recovery})"))
             })
             .await;
 
@@ -506,7 +469,9 @@ fn validate_include_glob(include: &str) -> Result<(), String> {
         return Err("include must be a non-empty glob when given".into());
     }
     if include.starts_with('!') {
-        return Err("include must be a positive glob filter; negated patterns are not supported".into());
+        return Err(
+            "include must be a positive glob filter; negated patterns are not supported".into(),
+        );
     }
     let mut brace_depth = 0usize;
     for ch in include.chars() {
@@ -547,6 +512,42 @@ fn sample_across_top_level(paths: Vec<String>, cap: usize) -> Vec<String> {
     out
 }
 
+fn format_groups(
+    groups: &BTreeMap<String, Vec<(usize, String)>>,
+    seen: usize,
+    kept: Option<usize>,
+) -> String {
+    let header = if let Some(kept) = kept {
+        format!("Found {kept} of {seen} matches")
+    } else {
+        format!(
+            "Found {seen} {}",
+            if seen == 1 { "match" } else { "matches" }
+        )
+    };
+    let sections = groups
+        .iter()
+        .map(|(path, items)| {
+            let lines = items
+                .iter()
+                .map(|(line, text)| format!("Line {line}: {text}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{path}\n{lines}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    format!("{header}\n\n{sections}")
+}
+
+fn spill_search_result(tool: &str, text: &str) -> Option<PathBuf> {
+    let id = NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("dsh-{tool}-{}-{id}.txt", std::process::id()));
+    let mut file = std::fs::File::create(&path).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    Some(path)
+}
+
 fn preview_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -560,6 +561,7 @@ fn preview_utf8_bytes(s: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use dsh_cordis::{Context, Plugin};
     use dsh_sandbox::WorkingDirectoryPlugin;
     use dsh_system_prompt::SystemPromptPlugin;
@@ -577,7 +579,10 @@ mod tests {
         std::fs::write(dir.join("ignored.txt"), "secret_needle\n").unwrap();
 
         let ctx = Context::root();
-        ToolsPlugin.apply(&ctx, serde_json::Value::Null).await.unwrap();
+        ToolsPlugin
+            .apply(&ctx, serde_json::Value::Null)
+            .await
+            .unwrap();
         SystemPromptPlugin
             .apply(&ctx, serde_json::Value::Null)
             .await
@@ -667,7 +672,10 @@ mod tests {
             ))
             .await;
         let gr_text = format!("{:?}", gr.content);
-        assert!(gr_text.contains("hello.rs") && gr_text.contains("Line 2:"), "{gr_text}");
+        assert!(
+            gr_text.contains("hello.rs") && gr_text.contains("Line 2:"),
+            "{gr_text}"
+        );
         assert!(!gr_text.contains("ignored.txt"));
 
         // Verify invalid negated include is rejected.
@@ -680,5 +688,18 @@ mod tests {
         assert!(bad_gr.is_error);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_cap_header_and_spill_are_canonical() {
+        let mut groups = BTreeMap::new();
+        groups.insert("a.rs".to_string(), vec![(2, "needle".to_string())]);
+        assert_eq!(
+            format_groups(&groups, 3, Some(1)),
+            "Found 1 of 3 matches\n\na.rs\nLine 2: needle"
+        );
+        let path = spill_search_result("grep-test", "full").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "full");
+        let _ = std::fs::remove_file(path);
     }
 }

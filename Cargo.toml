@@ -16,6 +16,7 @@ members = [
     "packages/session/session-persistence-sqlite",
     "packages/session-query/session-query",
     "packages/session-query/session-query-sqlite",
+    "packages/settings/settings",
     "packages/core/tools",
     "packages/interaction/commands",
     "packages/preset/agent-preset-registry",
@@ -92,6 +93,7 @@ dsh-session-persistence-jsonl = { path = "packages/session/session-persistence-j
 dsh-session-persistence-sqlite = { path = "packages/session/session-persistence-sqlite" }
 dsh-session-query = { path = "packages/session-query/session-query" }
 dsh-session-query-sqlite = { path = "packages/session-query/session-query-sqlite" }
+dsh-settings = { path = "packages/settings/settings" }
 dsh-tools = { path = "packages/core/tools" }
 dsh-commands = { path = "packages/interaction/commands" }
 dsh-preset = { path = "packages/preset/agent-preset-registry" }

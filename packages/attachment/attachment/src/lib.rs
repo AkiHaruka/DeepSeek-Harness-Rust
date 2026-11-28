@@ -9,11 +9,11 @@ use base64::Engine;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::ContentBlock;
 use dsh_util::atomic_write::atomic_write_bytes;
-use dsh_util::{dsh_home_path, random_uuid, SessionId};
+use dsh_util::{SessionId, dsh_home_path, random_uuid};
 use futures::{Stream, StreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -76,6 +76,26 @@ pub struct AttachmentRef {
     pub path: String,
 }
 
+/// Canonical durable reference to one immutable normalized image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
+    pub bytes: usize,
+    pub width: usize,
+    pub height: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Verified image bytes and their canonical durable reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredImageAttachment {
+    pub image_ref: ImageAttachmentRef,
+    pub data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StagedUpload {
@@ -130,7 +150,10 @@ impl AttachmentStore {
         name: Option<&str>,
     ) -> anyhow::Result<AttachmentRef> {
         if bytes.is_empty() || bytes.len() > DEFAULT_MAX_IMAGE_BYTES {
-            anyhow::bail!("image size {} out of bounds (1..={DEFAULT_MAX_IMAGE_BYTES})", bytes.len());
+            anyhow::bail!(
+                "image size {} out of bounds (1..={DEFAULT_MAX_IMAGE_BYTES})",
+                bytes.len()
+            );
         }
         let detected = detect_image_mime(bytes)
             .ok_or_else(|| anyhow::anyhow!("unsupported or invalid image magic bytes"))?;
@@ -149,7 +172,10 @@ impl AttachmentStore {
         name: Option<&str>,
     ) -> anyhow::Result<AttachmentRef> {
         if bytes.len() > DEFAULT_MAX_FILE_BYTES {
-            anyhow::bail!("file size {} exceeds limit {DEFAULT_MAX_FILE_BYTES}", bytes.len());
+            anyhow::bail!(
+                "file size {} exceeds limit {DEFAULT_MAX_FILE_BYTES}",
+                bytes.len()
+            );
         }
         let mime = media_type.unwrap_or("application/octet-stream");
         self.persist_blob("file", bytes, mime, name)
@@ -161,6 +187,128 @@ impl AttachmentStore {
         }
         let blob_path = self.root.join("blobs").join(id);
         Ok(std::fs::read(blob_path)?)
+    }
+
+    /// Parse canonical and legacy local image references without trusting paths.
+    pub fn parse_image_ref(value: &Value) -> anyhow::Result<ImageAttachmentRef> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("image attachment must be an object"))?;
+        let raw_id = object
+            .get("attachmentId")
+            .or_else(|| object.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image attachment is missing attachmentId"))?;
+        let digest = raw_id.strip_prefix("sha256:").unwrap_or(raw_id);
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            anyhow::bail!("image attachment id must be a sha256 digest");
+        }
+        let digest = digest.to_ascii_lowercase();
+        let media_type = object
+            .get("mediaType")
+            .or_else(|| object.get("media_type"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("image attachment is missing mediaType"))?
+            .to_ascii_lowercase();
+        if !matches!(
+            media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            anyhow::bail!("unsupported image media type {media_type}");
+        }
+        let bytes = object
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| anyhow::anyhow!("image attachment has invalid bytes"))?;
+        let width = object
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        let height = object
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0);
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        Ok(ImageAttachmentRef {
+            attachment_id: format!("sha256:{digest}"),
+            media_type,
+            bytes,
+            width,
+            height,
+            name,
+        })
+    }
+
+    /// Read and verify one image against its durable content-addressed reference.
+    pub fn read_image(
+        &self,
+        image_ref: &ImageAttachmentRef,
+    ) -> anyhow::Result<StoredImageAttachment> {
+        let digest = image_ref
+            .attachment_id
+            .strip_prefix("sha256:")
+            .ok_or_else(|| anyhow::anyhow!("image attachment id must start with sha256:"))?;
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            anyhow::bail!("image attachment id must be a sha256 digest");
+        }
+        let data = self.read_blob(digest)?;
+        if data.is_empty() || data.len() > DEFAULT_MAX_IMAGE_BYTES {
+            anyhow::bail!("stored image size {} is out of bounds", data.len());
+        }
+        if data.len() != image_ref.bytes {
+            anyhow::bail!(
+                "stored image byte length {} does not match reference {}",
+                data.len(),
+                image_ref.bytes
+            );
+        }
+        if hex_sha256(&data) != digest.to_ascii_lowercase() {
+            anyhow::bail!("stored image digest does not match attachmentId");
+        }
+        let detected = detect_image_mime(&data).ok_or_else(|| {
+            anyhow::anyhow!("stored image has unsupported or invalid magic bytes")
+        })?;
+        if !detected.eq_ignore_ascii_case(&image_ref.media_type) {
+            anyhow::bail!(
+                "stored image media type {detected} does not match reference {}",
+                image_ref.media_type
+            );
+        }
+        let size = imagesize::blob_size(&data)
+            .map_err(|error| anyhow::anyhow!("stored image dimensions are invalid: {error}"))?;
+        if size.width == 0 || size.height == 0 {
+            anyhow::bail!("stored image dimensions must be positive");
+        }
+        if (image_ref.width != 0 && image_ref.width != size.width)
+            || (image_ref.height != 0 && image_ref.height != size.height)
+        {
+            anyhow::bail!(
+                "stored image dimensions {}x{} do not match reference {}x{}",
+                size.width,
+                size.height,
+                image_ref.width,
+                image_ref.height
+            );
+        }
+        let mut verified = image_ref.clone();
+        verified.width = size.width;
+        verified.height = size.height;
+        Ok(StoredImageAttachment {
+            image_ref: verified,
+            data,
+        })
+    }
+
+    /// Read one canonical or legacy image reference and return verified bytes.
+    pub fn read_image_value(&self, value: &Value) -> anyhow::Result<StoredImageAttachment> {
+        self.read_image(&Self::parse_image_ref(value)?)
     }
 
     fn persist_blob(
@@ -253,9 +401,7 @@ impl AttachmentStore {
         if require_non_empty && total_bytes == 0 {
             anyhow::bail!("uploaded attachment must not be empty");
         }
-        if !prefix_checked
-            && let Some(check) = inspect_prefix
-        {
+        if !prefix_checked && let Some(check) = inspect_prefix {
             check(&prefix_buf)?;
         }
 
@@ -352,11 +498,7 @@ impl FileUploadService {
         &self.attachments
     }
 
-    pub fn stage_attachment_ref(
-        &self,
-        session_id: &SessionId,
-        att: AttachmentRef,
-    ) -> StagedUpload {
+    pub fn stage_attachment_ref(&self, session_id: &SessionId, att: AttachmentRef) -> StagedUpload {
         let receipt_id = format!("rcpt-{}", random_uuid());
         let upload = StagedUpload {
             receipt_id: receipt_id.clone(),
@@ -444,14 +586,17 @@ impl FileUploadService {
             match kind {
                 "text" => {
                     if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                        out.push(ContentBlock::Text { text: t.to_string() });
+                        out.push(ContentBlock::Text {
+                            text: t.to_string(),
+                        });
                     }
                 }
                 "image" => {
                     if let Some(receipt_id) = part.get("receiptId").and_then(|v| v.as_str()) {
-                        let staged = self
-                            .take_receipt(session_id, receipt_id)
-                            .ok_or_else(|| anyhow::anyhow!("unknown upload receipt {receipt_id:?}"))?;
+                        let staged =
+                            self.take_receipt(session_id, receipt_id).ok_or_else(|| {
+                                anyhow::anyhow!("unknown upload receipt {receipt_id:?}")
+                            })?;
                         img_count += 1;
                         img_bytes += staged.attachment.bytes;
                         out.push(ContentBlock::Image {
@@ -459,7 +604,8 @@ impl FileUploadService {
                             offloaded: None,
                         });
                     } else if let Some(data_b64) = part.get("data").and_then(|v| v.as_str()) {
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())?;
+                        let bytes =
+                            base64::engine::general_purpose::STANDARD.decode(data_b64.trim())?;
                         let media = part.get("mediaType").and_then(|v| v.as_str());
                         let name = part.get("name").and_then(|v| v.as_str());
                         let att = self.attachments.save_image(&bytes, media, name)?;
@@ -473,9 +619,10 @@ impl FileUploadService {
                 }
                 "file" => {
                     if let Some(receipt_id) = part.get("receiptId").and_then(|v| v.as_str()) {
-                        let staged = self
-                            .take_receipt(session_id, receipt_id)
-                            .ok_or_else(|| anyhow::anyhow!("unknown upload receipt {receipt_id:?}"))?;
+                        let staged =
+                            self.take_receipt(session_id, receipt_id).ok_or_else(|| {
+                                anyhow::anyhow!("unknown upload receipt {receipt_id:?}")
+                            })?;
                         if staged.attachment.kind == "image" {
                             img_count += 1;
                             img_bytes += staged.attachment.bytes;
@@ -606,7 +753,11 @@ mod tests {
         let sid = SessionId::new("s-att");
 
         // Fake PNG bytes must fail magic check
-        assert!(uploads.upload_bytes(&sid, b"not-a-png", Some("image/png"), None).is_err());
+        assert!(
+            uploads
+                .upload_bytes(&sid, b"not-a-png", Some("image/png"), None)
+                .is_err()
+        );
 
         // Real minimal PNG signature
         let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
@@ -627,8 +778,13 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[1], ContentBlock::Image { .. }));
         // Receipt consumed
-        assert!(uploads
-            .admit_prompt_parts(&sid, &[json!({ "type": "file", "receiptId": staged.receipt_id })])
-            .is_err());
+        assert!(
+            uploads
+                .admit_prompt_parts(
+                    &sid,
+                    &[json!({ "type": "file", "receiptId": staged.receipt_id })]
+                )
+                .is_err()
+        );
     }
 }

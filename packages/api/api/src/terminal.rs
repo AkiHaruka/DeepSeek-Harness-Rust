@@ -66,11 +66,7 @@ impl Plugin for TerminalControllerPlugin {
         "api-terminal-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
 
@@ -80,7 +76,9 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let sid = params.get("sessionId").and_then(|v| v.as_str());
                         let list = terminals.list(sid);
                         Ok(json!({ "terminals": list }))
@@ -94,12 +92,14 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let opts: CreateTerminalOptions =
                             serde_json::from_value(params).unwrap_or_default();
-                        let info = terminals
-                            .create(opts)
-                            .map_err(|e| RpcFailure::new("terminal_create_failed", e.to_string()))?;
+                        let info = terminals.create(opts).map_err(|e| {
+                            RpcFailure::new("terminal_create_failed", e.to_string())
+                        })?;
                         Ok(json!({ "terminal": info }))
                     })
                 });
@@ -111,7 +111,9 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let id = require_str(&params, "id")?;
                         let data = params
                             .get("data")
@@ -131,19 +133,15 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let id = require_str(&params, "id")?;
-                        let cols = params
-                            .get("cols")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(80) as u16;
-                        let rows = params
-                            .get("rows")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(24) as u16;
-                        terminals
-                            .resize(&id, cols, rows)
-                            .map_err(|e| RpcFailure::new("terminal_resize_failed", e.to_string()))?;
+                        let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+                        let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                        terminals.resize(&id, cols, rows).map_err(|e| {
+                            RpcFailure::new("terminal_resize_failed", e.to_string())
+                        })?;
                         Ok(json!({ "ok": true }))
                     })
                 });
@@ -155,10 +153,13 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let id = require_str(&params, "id")?;
                         let closed = terminals
                             .close(&id)
+                            .await
                             .map_err(|e| RpcFailure::new("terminal_close_failed", e.to_string()))?;
                         Ok(json!({ "closed": closed }))
                     })
@@ -171,7 +172,9 @@ impl Plugin for TerminalControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let terminals = get_service::<TerminalSessionService>(&ctx_c, "terminals")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "terminals not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "terminals not mounted")
+                            })?;
                         let id = require_str(&params, "id")?;
                         let data = terminals.scrollback(&id).ok_or_else(|| {
                             RpcFailure::new("not_found", format!("terminal not found: {id}"))
@@ -319,9 +322,9 @@ impl Plugin for TerminalControllerPlugin {
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                             .ok_or_else(|| RpcFailure::new("invalid_params", "missing title"))?;
-                        let info = terminals
-                            .rename(&id, &title)
-                            .map_err(|e| RpcFailure::new("terminal_rename_failed", e.to_string()))?;
+                        let info = terminals.rename(&id, &title).map_err(|e| {
+                            RpcFailure::new("terminal_rename_failed", e.to_string())
+                        })?;
                         Ok(web_terminal_info(&info))
                     })
                 });

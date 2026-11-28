@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dsh_cordis::{BoxFuture, Disposer};
+use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
 use dsh_llm::ToolSchema;
+use dsh_system_prompt::{
+    PromptSectionProvider, SystemPromptService, compare_names, section_orders,
+};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
@@ -79,8 +83,17 @@ pub struct McpServerStatus {
     pub tools: Vec<McpToolInfo>,
 }
 
+#[derive(Default)]
+struct McpPromptSnapshot {
+    instructions: String,
+    catalog: String,
+}
+
+type SharedPromptSnapshot = Arc<RwLock<McpPromptSnapshot>>;
+
 struct ServerRuntime {
     config: McpServerConfig,
+    prompt: SharedPromptSnapshot,
     client: Option<Arc<McpClient>>,
     status: String,
     error: Option<String>,
@@ -89,6 +102,8 @@ struct ServerRuntime {
 }
 
 pub struct McpManagerService {
+    ctx: Context,
+    system_prompt: Option<Arc<SystemPromptService>>,
     servers: Mutex<HashMap<String, ServerRuntime>>,
     tools: Arc<ToolsService>,
     credentials: Option<Arc<CredentialsService>>,
@@ -101,6 +116,8 @@ impl McpManagerService {
         config: McpManagerConfig,
         tools: Arc<ToolsService>,
         credentials: Option<Arc<CredentialsService>>,
+        ctx: Context,
+        system_prompt: Option<Arc<SystemPromptService>>,
     ) -> Self {
         let mut servers = HashMap::new();
         for (name, cfg) in config.servers {
@@ -113,6 +130,7 @@ impl McpManagerService {
                 name,
                 ServerRuntime {
                     config: cfg,
+                    prompt: Arc::new(RwLock::new(McpPromptSnapshot::default())),
                     client: None,
                     status,
                     error: None,
@@ -123,6 +141,8 @@ impl McpManagerService {
         }
         let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
         Self {
+            ctx,
+            system_prompt,
             servers: Mutex::new(servers),
             tools,
             credentials,
@@ -153,23 +173,152 @@ impl McpManagerService {
     }
 
     pub async fn connect_eager(&self) {
-        let names: Vec<String> = {
+        let (eager, on_demand) = {
             let guard = self.servers.lock().await;
-            guard
-                .iter()
-                .filter(|(_, rt)| rt.config.is_enabled() && !rt.config.is_on_demand())
-                .map(|(name, _)| name.clone())
-                .collect()
+            let mut eager = Vec::new();
+            let mut on_demand = Vec::new();
+            for (name, runtime) in guard.iter() {
+                if !runtime.config.is_enabled() {
+                    continue;
+                }
+                if runtime.config.is_on_demand() {
+                    on_demand.push(name.clone());
+                } else {
+                    eager.push(name.clone());
+                }
+            }
+            (eager, on_demand)
         };
-        for name in names {
+        for name in eager {
             if let Err(err) = self.load_server_tools(&name).await {
                 tracing::warn!(server = %name, error = %err, "failed to connect eager MCP server");
             }
         }
+        for name in on_demand {
+            if let Err(err) = self.probe_server(&name).await {
+                tracing::warn!(server = %name, error = %err, "failed to probe on-demand MCP server");
+            }
+        }
+    }
+
+    async fn probe_server(&self, name: &str) -> anyhow::Result<Vec<McpToolInfo>> {
+        let cfg = {
+            let guard = self.servers.lock().await;
+            let runtime = guard
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+            if !runtime.config.is_enabled() {
+                anyhow::bail!("MCP server is disabled: {name}");
+            }
+            runtime.config.clone()
+        };
+        let client = match self.connect_client(name, &cfg).await {
+            Ok(client) => Arc::new(client),
+            Err(error) => {
+                let mut guard = self.servers.lock().await;
+                if let Some(runtime) = guard.get_mut(name) {
+                    runtime.status = "error".to_string();
+                    runtime.error = Some(error.to_string());
+                }
+                return Err(error);
+            }
+        };
+        let remote_tools = match client.list_tools().await {
+            Ok(tools) => tools,
+            Err(error) => {
+                client.close().await;
+                let mut guard = self.servers.lock().await;
+                if let Some(runtime) = guard.get_mut(name) {
+                    runtime.status = "error".to_string();
+                    runtime.error = Some(error.to_string());
+                }
+                return Err(error);
+            }
+        };
+        let infos = remote_tool_infos(name, &remote_tools);
+        let raw_instructions = client.instructions().await;
+        let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
+            instructions: attributed_instructions(name, &raw_instructions),
+            catalog: if cfg.is_on_demand() {
+                render_tool_catalog(name, &infos)
+            } else {
+                String::new()
+            },
+        }));
+        let prompt_disposers =
+            match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
+                Ok(disposers) => disposers,
+                Err(error) => {
+                    client.close().await;
+                    return Err(error);
+                }
+            };
+        let mut guard = self.servers.lock().await;
+        if let Some(runtime) = guard.get_mut(name) {
+            if let Some(old_client) = runtime.client.take() {
+                old_client.close().await;
+            }
+            for disposer in runtime.disposers.drain(..) {
+                disposer.dispose();
+            }
+            runtime.prompt = prompt_snapshot;
+            runtime.client = Some(client);
+            runtime.status = "connected".to_string();
+            runtime.error = None;
+            runtime.tools = infos.clone();
+            runtime.disposers = prompt_disposers;
+        }
+        Ok(infos)
+    }
+
+    fn register_prompt_sections(
+        &self,
+        name: &str,
+        snapshot: SharedPromptSnapshot,
+    ) -> anyhow::Result<Vec<Disposer>> {
+        let Some(system_prompt) = self.system_prompt.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let superseded = superseded_instructions(name);
+        let instructions_snapshot = Arc::clone(&snapshot);
+        let instructions = system_prompt.add_dynamic_section(
+            &self.ctx,
+            PromptSectionProvider {
+                name: format!("mcp:{name}"),
+                order: section_orders::MCP_SERVERS as f64,
+                text: Arc::new(move |_| instructions_snapshot.read().instructions.clone()),
+                interpolate: Some(false),
+                complete: None,
+                replacement: Some(superseded.clone()),
+                retirement: Some(superseded),
+            },
+        )?;
+        let catalog_snapshot = Arc::clone(&snapshot);
+        let catalog = system_prompt.add_dynamic_section(
+            &self.ctx,
+            PromptSectionProvider {
+                name: format!("mcp:{name}:tools"),
+                order: section_orders::MCP_SERVERS as f64,
+                text: Arc::new(move |_| catalog_snapshot.read().catalog.clone()),
+                interpolate: Some(false),
+                complete: None,
+                replacement: None,
+                retirement: None,
+            },
+        )?;
+        Ok(vec![instructions, catalog])
     }
 
     pub async fn load_server_tools(&self, name: &str) -> anyhow::Result<Vec<McpToolInfo>> {
-        let cfg = {
+        self.load_server_tools_internal(name, false).await
+    }
+
+    async fn load_server_tools_internal(
+        &self,
+        name: &str,
+        reconnect: bool,
+    ) -> anyhow::Result<Vec<McpToolInfo>> {
+        let (cfg, existing_client) = {
             let guard = self.servers.lock().await;
             let rt = guard
                 .get(name)
@@ -177,25 +326,34 @@ impl McpManagerService {
             if !rt.config.is_enabled() {
                 anyhow::bail!("MCP server is disabled: {name}");
             }
-            rt.config.clone()
+            (
+                rt.config.clone(),
+                if reconnect { None } else { rt.client.clone() },
+            )
         };
 
-        let client = match self.connect_client(name, &cfg).await {
-            Ok(c) => Arc::new(c),
-            Err(err) => {
-                let mut guard = self.servers.lock().await;
-                if let Some(rt) = guard.get_mut(name) {
-                    rt.status = "error".to_string();
-                    rt.error = Some(err.to_string());
+        let (client, created_client) = if let Some(client) = existing_client {
+            (client, false)
+        } else {
+            match self.connect_client(name, &cfg).await {
+                Ok(client) => (Arc::new(client), true),
+                Err(err) => {
+                    let mut guard = self.servers.lock().await;
+                    if let Some(rt) = guard.get_mut(name) {
+                        rt.status = "error".to_string();
+                        rt.error = Some(err.to_string());
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
         let remote_tools = match client.list_tools().await {
             Ok(t) => t,
             Err(err) => {
-                client.close().await;
+                if created_client {
+                    client.close().await;
+                }
                 let mut guard = self.servers.lock().await;
                 if let Some(rt) = guard.get_mut(name) {
                     rt.status = "error".to_string();
@@ -231,15 +389,40 @@ impl McpManagerService {
             infos.push(info);
         }
 
+        let raw_instructions = client.instructions().await;
+        let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
+            instructions: attributed_instructions(name, &raw_instructions),
+            catalog: if cfg.is_on_demand() {
+                render_tool_catalog(name, &infos)
+            } else {
+                String::new()
+            },
+        }));
+        let prompt_disposers =
+            match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
+                Ok(disposers) => disposers,
+                Err(error) => {
+                    for disposer in new_disposers {
+                        disposer.dispose();
+                    }
+                    if created_client {
+                        client.close().await;
+                    }
+                    return Err(error);
+                }
+            };
+        new_disposers.extend(prompt_disposers);
+
         let mut guard = self.servers.lock().await;
         if let Some(rt) = guard.get_mut(name) {
-            if let Some(old_client) = rt.client.take() {
+            let old_client = rt.client.replace(client.clone());
+            if created_client && let Some(old_client) = old_client {
                 old_client.close().await;
             }
             for d in rt.disposers.drain(..) {
                 d.dispose();
             }
-            rt.client = Some(client);
+            rt.prompt = prompt_snapshot;
             rt.status = "connected".to_string();
             rt.error = None;
             rt.tools = infos.clone();
@@ -249,7 +432,7 @@ impl McpManagerService {
     }
 
     pub async fn reconnect_server(&self, name: &str) -> anyhow::Result<McpServerStatus> {
-        let _ = self.load_server_tools(name).await;
+        let _ = self.load_server_tools_internal(name, true).await;
         self.list_servers()
             .await
             .into_iter()
@@ -287,6 +470,8 @@ impl McpManagerService {
             if let Some(client) = rt.client.take() {
                 client.close().await;
             }
+            *rt.prompt.write() = McpPromptSnapshot::default();
+            rt.tools.clear();
             if rt.config.is_enabled() {
                 rt.status = "disconnected".to_string();
             }
@@ -444,6 +629,77 @@ impl McpManagerService {
     }
 }
 
+pub(super) fn superseded_instructions(server: &str) -> String {
+    let server = serde_json::to_string(server).expect("MCP server name serializes");
+    format!("The earlier instructions supplied by MCP server {server} no longer apply.")
+}
+
+fn remote_tool_infos(server: &str, tools: &[McpRemoteTool]) -> Vec<McpToolInfo> {
+    tools
+        .iter()
+        .map(|tool| McpToolInfo {
+            name: tool.name.clone(),
+            registered_name: format!("mcp__{server}__{}", tool.name),
+            description: tool.description.clone().unwrap_or_default(),
+            input_schema: tool
+                .input_schema
+                .clone()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+        })
+        .collect()
+}
+
+pub(super) fn attributed_instructions(server: &str, raw: &str) -> String {
+    let text = raw.trim_end();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("### MCP server: {server}\n\n{text}")
+    }
+}
+
+fn render_tool_catalog(server: &str, tools: &[McpToolInfo]) -> String {
+    if tools.is_empty() {
+        return String::new();
+    }
+    let mut tools = tools.to_vec();
+    tools.sort_by(|left, right| compare_names(&left.name, &right.name));
+    let lines = tools
+        .into_iter()
+        .map(|tool| {
+            let summary = catalog_summary(&tool.description);
+            if summary.is_empty() {
+                format!("- {}", tool.name)
+            } else {
+                format!("- {}: {summary}", tool.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "### On-demand tools from MCP server {server}\n\nThese tools are not in your tool list. Before calling one, load it with mcp_load_tools.\n\n{lines}"
+    )
+}
+
+pub(super) fn catalog_summary(description: &str) -> String {
+    let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.encode_utf16().count() <= 160 {
+        return line;
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in line.chars() {
+        let next = units + ch.len_utf16();
+        if next > 157 {
+            break;
+        }
+        out.push(ch);
+        units = next;
+    }
+    out.push_str("...");
+    out
+}
+
 struct McpProxyTool {
     registered_name: String,
     remote_name: String,
@@ -474,7 +730,8 @@ impl ToolDefinition for McpProxyTool {
                         .get("isError")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let text = serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
+                    let text =
+                        serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
                     if is_error {
                         ToolExecutionResult::err_text(exec.call_id.clone(), text)
                     } else {
@@ -588,8 +845,9 @@ impl ToolDefinition for ListMcpResourcesTool {
         ToolSchema {
             defer_loading: None,
             name: "list_mcp_resources".to_string(),
-            description: "List available resources exposed by connected MCP servers (or one named server)."
-                .to_string(),
+            description:
+                "List available resources exposed by connected MCP servers (or one named server)."
+                    .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

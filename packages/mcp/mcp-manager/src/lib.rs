@@ -1,14 +1,17 @@
+pub mod account;
 pub mod manager;
 pub mod oauth;
 pub mod transport;
 
 use std::sync::Arc;
 
+pub use account::McpAccountPlugin;
 use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_credentials::CredentialsService;
 use dsh_gateway::TypertGatewayService;
+use dsh_system_prompt::SystemPromptService;
 use dsh_tools::ToolsService;
 pub use manager::{
     ListMcpResourceTemplatesTool, ListMcpResourcesTool, McpLoadToolsTool, McpManagerConfig,
@@ -45,8 +48,18 @@ impl Plugin for McpManagerPlugin {
             let credentials = ctx
                 .get_named("credentials")
                 .and_then(|v| v.downcast::<CredentialsService>().ok());
-            let has_on_demand = cfg.servers.values().any(|s| s.is_enabled() && s.is_on_demand());
-            let service = Arc::new(McpManagerService::new(cfg, tools.clone(), credentials.clone()));
+            let has_on_demand = cfg
+                .servers
+                .values()
+                .any(|s| s.is_enabled() && s.is_on_demand());
+            let system_prompt = ctx.get::<SystemPromptService>();
+            let service = Arc::new(McpManagerService::new(
+                cfg,
+                tools.clone(),
+                credentials.clone(),
+                ctx.clone(),
+                system_prompt,
+            ));
             service.spawn_notification_listener();
             service.connect_eager().await;
 
@@ -183,7 +196,8 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let tools = ToolsService::new(Context::root());
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
         let mut servers = HashMap::new();
         servers.insert(
             "mock".to_string(),
@@ -192,10 +206,19 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mgr = McpManagerService::new(McpManagerConfig { servers }, tools.clone(), None);
+        let mgr = McpManagerService::new(
+            McpManagerConfig { servers },
+            tools.clone(),
+            None,
+            ctx.clone(),
+            None,
+        );
         mgr.connect_eager().await;
 
-        assert!(tools.get("mcp__mock__ping").is_some(), "mcp__mock__ping should be registered");
+        assert!(
+            tools.get("mcp__mock__ping").is_some(),
+            "mcp__mock__ping should be registered"
+        );
         let exec = ToolExecution {
             call_id: dsh_util::ToolCallId::new("c1"),
             name: "mcp__mock__ping".to_string(),
@@ -251,7 +274,8 @@ done"#
             ],
         );
 
-        let tools = ToolsService::new(Context::root());
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
         let mut servers = HashMap::new();
         servers.insert(
             "local".to_string(),
@@ -261,7 +285,13 @@ done"#
                 ..Default::default()
             },
         );
-        let mgr = McpManagerService::new(McpManagerConfig { servers }, tools.clone(), None);
+        let mgr = McpManagerService::new(
+            McpManagerConfig { servers },
+            tools.clone(),
+            None,
+            ctx.clone(),
+            None,
+        );
         mgr.connect_eager().await;
 
         assert!(
@@ -269,6 +299,105 @@ done"#
             "stdio MCP tool mcp__local__hello should be registered"
         );
         mgr.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_prompt_sections_track_generations_and_disconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generation = Arc::new(AtomicUsize::new(0));
+        let response_generation = Arc::clone(&generation);
+        let app = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let current = response_generation.load(Ordering::SeqCst);
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "instructions": if current == 0 { "Instructions v1" } else { "Instructions v2" }
+                    }),
+                    "tools/list" => if current == 0 {
+                        json!({ "tools": [{ "name": "ping", "description": "Echo ping" }] })
+                    } else {
+                        json!({ "tools": [{ "name": "pong", "description": "Echo pong" }] })
+                    },
+                    _ => json!({}),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        let prompt = Arc::new(SystemPromptService::standalone());
+        let mut servers = HashMap::new();
+        servers.insert(
+            "mock".to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}/mcp")),
+                load_mode: Some("on-demand".into()),
+                ..Default::default()
+            },
+        );
+        let mgr = McpManagerService::new(
+            McpManagerConfig { servers },
+            tools.clone(),
+            None,
+            ctx.clone(),
+            Some(prompt.clone()),
+        );
+
+        mgr.connect_eager().await;
+        let first = prompt.assemble("m");
+        assert!(first.contains("### MCP server: mock\n\nInstructions v1"));
+        assert!(first.contains("### On-demand tools from MCP server mock"));
+        assert!(first.contains("- ping: Echo ping"));
+        assert!(tools.get("mcp__mock__ping").is_none());
+
+        generation.store(1, Ordering::SeqCst);
+        mgr.load_server_tools("mock").await.unwrap();
+        let second = prompt.assemble("m");
+        assert!(second.contains("Instructions v1"));
+        assert!(second.contains("- pong: Echo pong"));
+        assert!(!second.contains("- ping: Echo ping"));
+        assert!(tools.get("mcp__mock__ping").is_none());
+        assert!(tools.get("mcp__mock__pong").is_some());
+
+        mgr.reconnect_server("mock").await.unwrap();
+        let reconnected = prompt.assemble("m");
+        assert!(reconnected.contains("Instructions v2"));
+        assert!(reconnected.contains("- pong: Echo pong"));
+
+        mgr.disconnect_all().await;
+        let disconnected = prompt.assemble("m");
+        assert!(!disconnected.contains("MCP server: mock"));
+        assert!(!disconnected.contains("On-demand tools from MCP server mock"));
+        assert!(tools.get("mcp__mock__pong").is_none());
+    }
+
+    #[test]
+    fn mcp_prompt_text_matches_upstream() {
+        assert_eq!(
+            super::manager::attributed_instructions("docs", "Use the docs.\n"),
+            "### MCP server: docs\n\nUse the docs."
+        );
+        assert_eq!(
+            super::manager::superseded_instructions("docs"),
+            "The earlier instructions supplied by MCP server \"docs\" no longer apply."
+        );
+        assert_eq!(
+            super::manager::catalog_summary("  first\nline   with\tspace  "),
+            "first line with space"
+        );
+        let long = super::manager::catalog_summary(&"x".repeat(200));
+        assert_eq!(long.encode_utf16().count(), 160);
+        assert!(long.ends_with("..."));
     }
 
     #[tokio::test]
@@ -314,7 +443,10 @@ done"#
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let ctx = Context::root();
-        dsh_tools::ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        dsh_tools::ToolsPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         McpManagerPlugin
             .apply(
                 &ctx,
@@ -393,9 +525,17 @@ done"#
             .await
             .unwrap();
         assert_eq!(res.server_name, "linear");
-        assert_eq!(creds.resolve("MCP_OAUTH_LINEAR").unwrap().value, "auth-code-99");
+        assert_eq!(
+            creds.resolve("MCP_OAUTH_LINEAR").unwrap().value,
+            "auth-code-99"
+        );
         // Replay blocked
-        assert!(oauth.complete_callback(&state, "auth-code-99", Some(&creds)).await.is_err());
+        assert!(
+            oauth
+                .complete_callback(&state, "auth-code-99", Some(&creds))
+                .await
+                .is_err()
+        );
 
         ctx.dispose();
     }

@@ -31,6 +31,16 @@ pub trait Plugin: Send + Sync + 'static {
         &[]
     }
 
+    /// Optional serialized Config schema used by the Settings forms surface.
+    fn config_schema(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Config paths that may be edited through the Settings forms surface.
+    fn config_volatile_paths(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Mount the plugin into `ctx` with resolved JSON configuration.
     fn apply<'a>(
         &'a self,

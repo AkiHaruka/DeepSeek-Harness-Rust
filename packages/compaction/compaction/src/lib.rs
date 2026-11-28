@@ -15,16 +15,14 @@ use dsh_agent::{AgentRequestErrorInput, PreStepDecision, PreStepInput, RequestEr
 use dsh_commands::{CommandDefinition, CommandResult, CommandsService};
 use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin};
 use dsh_llm::{
-    ContentBlock, GenerateOptions, LlmRuntime, Message, MessageSource, RequestMessage,
-    StreamChunk, create_user_message,
+    ContentBlock, GenerateOptions, LlmRuntime, Message, MessageSource, RequestMessage, StreamChunk,
+    create_user_message,
 };
 use dsh_session::{
     CompactionSummaryData, ImageOffloadTarget, SeqRange, Session, SessionEventData, SessionStore,
     SurfaceOp,
 };
-use dsh_tools::{
-    PostToolDecision, ToolExecution, ToolExecutionResult, ToolsService,
-};
+use dsh_tools::{PostToolDecision, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::{SessionId, atomic_write::atomic_write_bytes, dsh_home_path};
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -187,13 +185,28 @@ impl SpillService {
         let safe_session: String = session_id
             .as_str()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let safe_call: String = call_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
-        let path = self.root.join(safe_session).join(format!("{safe_call}.txt"));
+        let path = self
+            .root
+            .join(safe_session)
+            .join(format!("{safe_call}.txt"));
         atomic_write_bytes(&path, content.as_bytes())?;
         Ok(path)
     }
@@ -267,9 +280,7 @@ impl Plugin for SpillPolicyPlugin {
                         let est = meter
                             .as_ref()
                             .map(|m| m.estimate_blocks(&current.content))
-                            .unwrap_or_else(|| {
-                                TokenMeterService.estimate_blocks(&current.content)
-                            });
+                            .unwrap_or_else(|| TokenMeterService.estimate_blocks(&current.content));
                         if est <= max_tokens {
                             return PostToolDecision::Accept(current);
                         }
@@ -304,7 +315,12 @@ impl Plugin for SpillPolicyPlugin {
     }
 }
 
-fn head_tail_preview(text: &str, head_chars: usize, tail_chars: usize, path: &std::path::Path) -> String {
+fn head_tail_preview(
+    text: &str,
+    head_chars: usize,
+    tail_chars: usize,
+    path: &std::path::Path,
+) -> String {
     let total_chars = text.chars().count();
     if total_chars <= head_chars + tail_chars {
         return text.to_string();
@@ -322,6 +338,8 @@ fn head_tail_preview(text: &str, head_chars: usize, tail_chars: usize, path: &st
 }
 
 // ── 4. ToolResultPrunerPlugin ───────────────────────────────────────────────
+
+const PRUNE_MARKER: &str = "\n\n[... tool result middle pruned ...]\n\n";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,7 +425,7 @@ impl ToolResultPruner {
                 kept.extend(&chars[..take_head.min(chars.len())]);
             }
             if !marker_inserted {
-                kept.push_str(&format!("\n\n[... pruned {omitted} chars ...]\n\n"));
+                kept.push_str(PRUNE_MARKER);
                 marker_inserted = true;
             }
             if block_end > removed_end {
@@ -437,6 +455,18 @@ impl Plugin for ToolResultPrunerPlugin {
             } else {
                 serde_json::from_value(config)?
             };
+            if cfg.threshold_chars == 0 {
+                anyhow::bail!(
+                    "ToolResultPruneConfig: thresholdChars (0) must be a positive integer"
+                );
+            }
+            let emitted = cfg.head_chars + PRUNE_MARKER.chars().count() + cfg.tail_chars;
+            if emitted > cfg.threshold_chars {
+                anyhow::bail!(
+                    "ToolResultPruneConfig: headChars + marker + tailChars ({emitted}) must be at most thresholdChars ({})",
+                    cfg.threshold_chars
+                );
+            }
             ToolResultPruner::new(ctx, cfg);
             Ok(())
         })
@@ -573,7 +603,11 @@ fn effective_threshold_tokens(session: &Session, cfg: &CompactionBasicConfig) ->
     (window * cfg.threshold_ratio).round().max(1.0) as usize
 }
 
-fn prune_older_tool_results(ctx: &Context, session: &Arc<Session>, keep_from_seq: dsh_util::SessionSeq) -> bool {
+fn prune_older_tool_results(
+    ctx: &Context,
+    session: &Arc<Session>,
+    keep_from_seq: dsh_util::SessionSeq,
+) -> bool {
     let Some(pruner) = ctx.get::<ToolResultPruner>() else {
         return false;
     };
@@ -666,7 +700,9 @@ async fn compact_session_with_options(
     let snapshot = session.snapshot_events();
     for ev in &snapshot {
         let node = match &ev.payload {
-            SessionEventData::SystemMessage { .. } => Some((ev.seq, "system", String::new(), false)),
+            SessionEventData::SystemMessage { .. } => {
+                Some((ev.seq, "system", String::new(), false))
+            }
             SessionEventData::UserMessage(m) => Some((
                 ev.seq,
                 "user",
@@ -697,7 +733,9 @@ async fn compact_session_with_options(
             continue;
         };
         match &ev.surface_op {
-            Some(SurfaceOp::Replace { start_seq, end_seq, .. }) => {
+            Some(SurfaceOp::Replace {
+                start_seq, end_seq, ..
+            }) => {
                 if let (Some(s), Some(e)) = (
                     surface_entries.iter().position(|x| x.0 == *start_seq),
                     surface_entries.iter().position(|x| x.0 == *end_seq),
@@ -712,10 +750,7 @@ async fn compact_session_with_options(
         }
     }
 
-    let first_idx = if surface_entries
-        .first()
-        .is_some_and(|e| e.1 == "system")
-    {
+    let first_idx = if surface_entries.first().is_some_and(|e| e.1 == "system") {
         1
     } else {
         0
@@ -761,8 +796,10 @@ async fn compact_session_with_options(
     // Phase 2: LLM-summarized compaction over [first_idx .. keep_from_idx).
     let start_seq = surface_entries[first_idx].0;
     let end_seq = surface_entries[keep_from_idx - 1].0;
-    let shadowed_seqs: Vec<dsh_util::SessionSeq> =
-        surface_entries[first_idx..keep_from_idx].iter().map(|e| e.0).collect();
+    let shadowed_seqs: Vec<dsh_util::SessionSeq> = surface_entries[first_idx..keep_from_idx]
+        .iter()
+        .map(|e| e.0)
+        .collect();
     let shadowed_token_count: usize = surface_entries[first_idx..keep_from_idx]
         .iter()
         .map(|e| TokenMeterService.estimate_text(&e.2) + 8)
@@ -781,7 +818,7 @@ async fn compact_session_with_options(
 
     let compaction_id = dsh_util::random_uuid();
     let turn = session.last_turn_number();
-    session.append(
+    let start_event = session.append(
         SessionEventData::CompactionStart {
             compaction_id: compaction_id.clone(),
             source_command_id: source_command_id.map(str::to_string),
@@ -808,7 +845,7 @@ async fn compact_session_with_options(
             summary_text.trim()
         ),
     }];
-    session.append(
+    let summary_event = session.append(
         SessionEventData::CompactionSummary(Box::new(CompactionSummaryData {
             compaction_id: compaction_id.clone(),
             source_command_id: source_command_id.map(str::to_string),
@@ -817,7 +854,7 @@ async fn compact_session_with_options(
                 start: start_seq,
                 end: end_seq,
             },
-            shadowed_seqs,
+            shadowed_seqs: shadowed_seqs.clone(),
             shadowed_token_count,
             provider: provider.to_string(),
             model: model.to_string(),
@@ -830,14 +867,22 @@ async fn compact_session_with_options(
         None,
     )?;
 
-    let summary_msg = create_user_message(
-        summary_blocks,
-        MessageSource::Other("compaction".into()),
-    );
+    let mut checkpoint_source = serde_json::json!({
+        "kind": "compact-checkpoint",
+        "compactionId": compaction_id,
+    });
+    if let Some(command_id) = source_command_id {
+        checkpoint_source["sourceCommandId"] = serde_json::json!(command_id);
+    }
+    let summary_msg = create_user_message(summary_blocks, MessageSource::Other(checkpoint_source));
+    let mut source_event_seqs = Vec::with_capacity(shadowed_seqs.len() + 2);
+    source_event_seqs.push(start_event.seq);
+    source_event_seqs.push(summary_event.seq);
+    source_event_seqs.extend(shadowed_seqs);
     session.append(
         SessionEventData::UserMessage(summary_msg),
         Some(SurfaceOp::replace(start_seq, end_seq)),
-        None,
+        Some(source_event_seqs),
     )?;
     session.append(
         SessionEventData::CompactionEnd {
@@ -1029,58 +1074,54 @@ impl Plugin for RepeatToolReminderPlugin {
 
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let cfg: RepeatToolReminderConfig = if config.is_null() {
+            let mut cfg: RepeatToolReminderConfig = if config.is_null() {
                 RepeatToolReminderConfig::default()
             } else {
                 serde_json::from_value(config)?
             };
-            if cfg.thresholds.is_empty() || cfg.thresholds.iter().any(|&t| t < 2) {
-                anyhow::bail!("repeat-tool-reminder: thresholds must be non-empty integers >= 2");
-            }
-
             let state: Arc<Mutex<HashMap<SessionId, RepeatState>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-
-            let st_res = Arc::clone(&state);
-            let cfg_res = cfg.clone();
-            let d1 = ctx.on_emit::<(ToolExecution, ToolExecutionResult), _>(
-                "tools/result",
-                move |(exec, _res)| {
-                    if cfg_res.exclude.iter().any(|p| wildcard_match(p, &exec.name)) {
-                        return;
-                    }
-                    if !cfg_res.include.is_empty()
-                        && !cfg_res.include.iter().any(|p| wildcard_match(p, &exec.name))
-                    {
-                        return;
-                    }
-                    let mut map = st_res.lock();
-                    let entry = map.entry(exec.session_id.clone()).or_default();
-                    let canonical_args = serde_json::to_string(&canonicalize_json(&exec.arguments))
-                        .unwrap_or_else(|_| exec.raw_arguments.clone());
-                    let key = (exec.name.clone(), canonical_args.clone());
-                    if entry.last_key.as_ref() == Some(&key) {
-                        entry.consecutive += 1;
-                    } else {
-                        entry.last_key = Some(key);
-                        entry.consecutive = 1;
-                    }
-                    if cfg_res.thresholds.contains(&entry.consecutive) {
-                        if entry.consecutive == cfg_res.thresholds[0] {
-                            entry.pending_reminder = Some(
-                                "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call.".to_string(),
-                            );
-                        } else {
-                            let preview: String = canonical_args
-                                .chars()
-                                .take(cfg_res.arguments_preview_chars)
-                                .collect();
-                            entry.pending_reminder = Some(format!(
-                                "Repeated tool call detected:\n- tool: {}\n- consecutive_calls: {}\n- arguments_preview: {}",
-                                exec.name, entry.consecutive, preview
-                            ));
+            if cfg.thresholds.is_empty() || cfg.thresholds.iter().any(|&threshold| threshold < 2) {
+                anyhow::bail!("repeat-tool-reminder: thresholds must be non-empty integers >= 2");
+            }
+            cfg.thresholds.sort_unstable();
+            if cfg.thresholds.windows(2).any(|pair| pair[0] == pair[1]) {
+                anyhow::bail!("repeat-tool-reminder: thresholds must not contain duplicates");
+            }
+            let st_post = Arc::clone(&state);
+            let cfg_post = cfg.clone();
+            let d1 = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>(
+                "tools/post-execute",
+                EventOptions::default(),
+                move |(exec, result), next| {
+                    let st = Arc::clone(&st_post);
+                    let cfg = cfg_post.clone();
+                    Box::pin(async move {
+                        if !cfg.exclude.iter().any(|pattern| wildcard_match(pattern, &exec.name))
+                            && (cfg.include.is_empty()
+                                || cfg.include.iter().any(|pattern| wildcard_match(pattern, &exec.name)))
+                        {
+                            let canonical_args = serde_json::to_string(&canonicalize_json(&exec.arguments))
+                                .unwrap_or_else(|_| exec.raw_arguments.clone());
+                            let key = (exec.name.clone(), canonical_args.clone());
+                            let mut map = st.lock();
+                            let entry = map.entry(exec.session_id.clone()).or_default();
+                            if entry.last_key.as_ref() == Some(&key) {
+                                entry.consecutive += 1;
+                            } else {
+                                entry.last_key = Some(key);
+                                entry.consecutive = 1;
+                            }
+                            if cfg.thresholds.contains(&entry.consecutive) {
+                                entry.pending_reminder = Some(if entry.consecutive == cfg.thresholds[0] {
+                                    "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call.".to_string()
+                                } else {
+                                    detailed_reminder(&exec.name, entry.consecutive, &canonical_args, cfg.arguments_preview_chars)
+                                });
+                            }
                         }
-                    }
+                        next((exec, result)).await
+                    })
                 },
             );
 
@@ -1089,12 +1130,15 @@ impl Plugin for RepeatToolReminderPlugin {
                 "agent/pre-step",
                 EventOptions::default(),
                 move |input, next| {
-                    let st_inner = Arc::clone(&st_pre);
+                    let st = Arc::clone(&st_pre);
                     Box::pin(async move {
-                        let reminder = st_inner
+                        if input.messages.iter().any(|user| user.source == MessageSource::User) {
+                            st.lock().remove(&input.session_id);
+                        }
+                        let reminder = st
                             .lock()
                             .get_mut(&input.session_id)
-                            .and_then(|e| e.pending_reminder.take());
+                            .and_then(|entry| entry.pending_reminder.take());
                         let decision = next(input).await;
                         match (decision, reminder) {
                             (
@@ -1104,9 +1148,9 @@ impl Plugin for RepeatToolReminderPlugin {
                                 },
                                 Some(text),
                             ) => {
-                                messages.push(create_user_message(
+                                messages.insert(0, create_user_message(
                                     vec![ContentBlock::Text { text }],
-                                    MessageSource::Other("repeat-tool-reminder".into()),
+                                    MessageSource::Other(json!({ "kind": "repeat-tool-reminder", "form": "notice" })),
                                 ));
                                 PreStepDecision::Enter {
                                     messages,
@@ -1124,6 +1168,22 @@ impl Plugin for RepeatToolReminderPlugin {
             Ok(())
         })
     }
+}
+
+fn detailed_reminder(tool: &str, count: usize, canonical: &str, cap: usize) -> String {
+    let total = canonical.chars().count();
+    let preview = if total <= cap {
+        canonical.to_string()
+    } else {
+        format!(
+            "{}… (+{} more chars)",
+            canonical.chars().take(cap).collect::<String>(),
+            total - cap
+        )
+    };
+    format!(
+        "Repeated tool call detected:\n- tool: {tool}\n- consecutive_calls: {count}\n- arguments: {preview}\nThe repeated calls are not making progress. Do not call this tool with these exact arguments again. Inspect the latest result and choose a different action, different arguments, or finish the task if enough evidence has been gathered."
+    )
 }
 
 pub const IMAGE_OFFLOAD_REQUIRED_CODE: &str = "IMAGE_OFFLOAD_REQUIRED";
@@ -1225,9 +1285,9 @@ impl Plugin for CommandCompactPlugin {
                             .await
                             {
                                 Ok(true) => CommandResult::ok("Conversation compacted."),
-                                Ok(false) => {
-                                    CommandResult::ok("Conversation already concise; nothing to compact.")
-                                }
+                                Ok(false) => CommandResult::ok(
+                                    "Conversation already concise; nothing to compact.",
+                                ),
                                 Err(e) => CommandResult::err(format!("Compaction failed: {e}")),
                             }
                         })
@@ -1391,15 +1451,14 @@ pub fn offload_oldest_images(session: &Arc<Session>, count: usize) -> bool {
         .is_ok()
 }
 
-fn apply_surface_img_node<T>(
-    surface: &mut Vec<T>,
-    op: Option<&SurfaceOp>,
-    node: T,
-) where
+fn apply_surface_img_node<T>(surface: &mut Vec<T>, op: Option<&SurfaceOp>, node: T)
+where
     T: HasSeq,
 {
     match op {
-        Some(SurfaceOp::Replace { start_seq, end_seq, .. }) => {
+        Some(SurfaceOp::Replace {
+            start_seq, end_seq, ..
+        }) => {
             if let (Some(s), Some(e)) = (
                 surface.iter().position(|n| n.seq() == *start_seq),
                 surface.iter().position(|n| n.seq() == *end_seq),
@@ -1469,7 +1528,8 @@ mod tests {
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
         TokenMeterPlugin.apply(&ctx, Value::Null).await.unwrap();
         TimeoutPolicyPlugin.apply(&ctx, Value::Null).await.unwrap();
-        let spill_dir = std::env::temp_dir().join(format!("dsh_spill_test_{}", uuid::Uuid::new_v4()));
+        let spill_dir =
+            std::env::temp_dir().join(format!("dsh_spill_test_{}", uuid::Uuid::new_v4()));
         SpillService::new(&ctx, Some(spill_dir.clone()));
         SpillPolicyPlugin
             .apply(&ctx, json!({ "maxInlineTokens": 500 }))
@@ -1526,7 +1586,10 @@ mod tests {
             }])
             .unwrap();
         let ptxt = format!("{:?}", pruned);
-        assert!(ptxt.contains("pruned 110 chars"), "{ptxt}");
+        assert!(
+            ptxt.contains("[... tool result middle pruned ...]"),
+            "{ptxt}"
+        );
 
         // Verify `read` tool is exempt from SpillPolicy.
         struct ReadTool;
@@ -1539,7 +1602,10 @@ mod tests {
                     parameters: json!({"type": "object"}),
                 }
             }
-            fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+            fn execute<'a>(
+                &'a self,
+                exec: &'a ToolExecution,
+            ) -> BoxFuture<'a, ToolExecutionResult> {
                 Box::pin(async move {
                     ToolExecutionResult::ok_text(exec.call_id.clone(), "y".repeat(5_000))
                 })
@@ -1564,6 +1630,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&spill_dir);
     }
 
+    #[test]
+    fn detailed_repeat_reminder_uses_canonical_fields_and_preview() {
+        let text = detailed_reminder("bash", 5, "{\"a\":1}", 3);
+        assert_eq!(
+            text,
+            "Repeated tool call detected:\n- tool: bash\n- consecutive_calls: 5\n- arguments: {\"a… (+4 more chars)\nThe repeated calls are not making progress. Do not call this tool with these exact arguments again. Inspect the latest result and choose a different action, different arguments, or finish the task if enough evidence has been gathered."
+        );
+    }
+
     #[tokio::test]
     async fn repeat_tool_reminder_canonicalizes_keys_and_triggers_at_threshold() {
         let ctx = Context::root();
@@ -1578,12 +1653,9 @@ mod tests {
         let tools = ctx.get::<ToolsService>().unwrap();
         tools.register(Arc::new(BigTool));
 
-        for (idx, args) in [
-            json!({ "a": 1, "b": 2 }),
-            json!({ "b": 2, "a": 1 }),
-        ]
-        .into_iter()
-        .enumerate()
+        for (idx, args) in [json!({ "a": 1, "b": 2 }), json!({ "b": 2, "a": 1 })]
+            .into_iter()
+            .enumerate()
         {
             let _ = tools
                 .execute_one(ToolExecution {
@@ -1627,7 +1699,9 @@ mod tests {
         match dec {
             PreStepDecision::Enter { messages, .. } => {
                 assert_eq!(messages.len(), 1);
-                assert!(format!("{:?}", messages[0]).contains("repeating the exact same tool call"));
+                assert!(
+                    format!("{:?}", messages[0]).contains("repeating the exact same tool call")
+                );
             }
             PreStepDecision::Reject => panic!("unexpected reject"),
         }
@@ -1681,14 +1755,54 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(&e.payload, SessionEventData::CompactionStart { source_command_id: Some(c), .. } if c == "cmd_1")));
-        assert!(events
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.payload, SessionEventData::CompactionSummary(_)))
+        );
+        assert!(events.iter().any(|e| matches!(
+            &e.payload,
+            SessionEventData::CompactionEnd { error: None, .. }
+        )));
+        let start_seq = events
             .iter()
-            .any(|e| matches!(&e.payload, SessionEventData::CompactionSummary(_))));
-        assert!(events
+            .find(|e| matches!(&e.payload, SessionEventData::CompactionStart { .. }))
+            .map(|e| e.seq)
+            .unwrap();
+        let summary_seq = events
             .iter()
-            .any(|e| matches!(&e.payload, SessionEventData::CompactionEnd { error: None, .. })));
+            .find(|e| matches!(&e.payload, SessionEventData::CompactionSummary(_)))
+            .map(|e| e.seq)
+            .unwrap();
+        let checkpoint = events
+            .iter()
+            .find(|e| matches!(
+                &e.payload,
+                SessionEventData::UserMessage(message)
+                    if matches!(&message.source, MessageSource::Other(source) if source["kind"] == "compact-checkpoint")
+            ))
+            .unwrap();
+        assert!(matches!(
+            &checkpoint.surface_op,
+            Some(SurfaceOp::Replace { .. })
+        ));
+        let lineage = checkpoint.source_event_seqs.as_ref().unwrap();
+        assert_eq!(lineage[0], start_seq);
+        assert_eq!(lineage[1], summary_seq);
+        assert!(lineage.len() >= 2);
+        if let SessionEventData::UserMessage(message) = &checkpoint.payload {
+            let MessageSource::Other(source) = &message.source else {
+                panic!("checkpoint source must be structured");
+            };
+            assert_eq!(source["sourceCommandId"], "cmd_1");
+            assert!(source["compactionId"].as_str().is_some());
+        }
         let derived = session.derive_messages();
-        assert!(derived.len() < 8, "surface should be compacted: {}", derived.len());
+        assert!(
+            derived.len() < 8,
+            "surface should be compacted: {}",
+            derived.len()
+        );
     }
 
     #[tokio::test]

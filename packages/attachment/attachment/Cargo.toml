@@ -12,6 +12,7 @@ dsh-cordis.workspace = true
 dsh-llm.workspace = true
 dsh-util.workspace = true
 futures.workspace = true
+imagesize = { version = "0.15", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

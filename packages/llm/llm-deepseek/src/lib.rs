@@ -2,8 +2,19 @@
 //! `@deepseek-ai/dsh-llm-deepseek`, `@deepseek-ai/dsh-llm-deepseek-api-key`, and
 //! `@deepseek-ai/dsh-llm-deepseek-account`.
 
+pub mod config;
+pub mod defaults;
+pub mod images;
+pub mod model_info;
 pub mod serialize;
 pub mod translate;
+pub mod transport;
+pub mod types;
+
+pub use config::{RetryPolicyConfig, default_models, resolve_adapter_options};
+pub use defaults::*;
+pub use transport::{classify_http_error, provider_error};
+pub use types::{DeepSeekCatalogModel, DeepSeekConnectionOptions, RequestDefaults, ThinkingMode};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,26 +23,24 @@ use dsh_account::{
     AuthDestination, DeepSeekAuthBilling, DeepSeekAuthConnection, DeepSeekAuthKind,
     DeepSeekAuthRequest, DeepSeekAuthService,
 };
+use dsh_attachment::AttachmentStore;
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_deepseek_extensions::{DeepSeekLlmApiExtensionRegistry, ExtensionRequest};
 use dsh_llm::runtime::StreamResult;
 use dsh_llm::{
-    LlmAdapter, LlmError, LlmModelContext, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo,
-    LlmRuntime, ResolvedRetryPolicy, SystemPromptUpdate, ToolUpdate,
+    LlmAdapter, LlmError, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime,
+    ResolvedRetryPolicy,
 };
-use dsh_util::ProviderRequestId;
+use dsh_util::ReasoningEffortId;
 use futures::StreamExt;
 use parking_lot::RwLock;
-use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const PUBLIC_BASE_URL: &str = "https://api.deepseek.com/anthropic";
 pub const ACCOUNT_PROVIDER_ID: &str = "deepseek-account";
-pub const OFFICIAL_CONTEXT_WINDOW: u64 = 1_048_576;
-pub const DEFAULT_MAX_TOKENS: u32 = 256_000;
-pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+pub use config::OFFICIAL_CONTEXT_WINDOW;
 pub const MESSAGES_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 pub const HARNESS_USER_AGENT: &str = concat!("deepseek-harness-rs/", env!("CARGO_PKG_VERSION"));
 
@@ -71,6 +80,24 @@ pub struct DeepSeekAdapterConfig {
     pub billing: Option<DeepSeekAuthBilling>,
     #[serde(default)]
     pub discover_models: bool,
+    #[serde(default)]
+    pub thinking: Option<ThinkingMode>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffortId>,
+    #[serde(default)]
+    pub default_context_window: Option<u64>,
+    #[serde(default)]
+    pub models: Option<Vec<DeepSeekCatalogModel>>,
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicyConfig>,
+    #[serde(default)]
+    pub max_inline_request_image_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_images_per_request: Option<usize>,
+    #[serde(default)]
+    pub inline_image_offload_byte_quantum: Option<usize>,
+    #[serde(default)]
+    pub image_offload_count_quantum: Option<usize>,
 }
 
 impl Default for DeepSeekAdapterConfig {
@@ -84,6 +111,15 @@ impl Default for DeepSeekAdapterConfig {
             stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
             billing: None,
             discover_models: false,
+            thinking: None,
+            reasoning_effort: None,
+            default_context_window: None,
+            models: None,
+            retry_policy: None,
+            max_inline_request_image_bytes: None,
+            max_images_per_request: None,
+            inline_image_offload_byte_quantum: None,
+            image_offload_count_quantum: None,
         }
     }
 }
@@ -117,13 +153,13 @@ pub struct DeepSeekAdapter {
     auth: Option<Arc<DeepSeekAuthService>>,
     extensions: Option<Arc<DeepSeekLlmApiExtensionRegistry>>,
     cached_models: RwLock<Option<Vec<LlmModelInfo>>>,
-    max_tokens: u32,
-    stream_idle_timeout_ms: u64,
+    connection: DeepSeekConnectionOptions,
+    attachments: Option<Arc<AttachmentStore>>,
     client: Client,
 }
 
 impl DeepSeekAdapter {
-    pub fn from_config(cfg: DeepSeekAdapterConfig) -> Self {
+    pub fn try_from_config(cfg: DeepSeekAdapterConfig) -> Result<Self, LlmError> {
         let base_url = cfg
             .base_url
             .or_else(|| {
@@ -132,6 +168,20 @@ impl DeepSeekAdapter {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| PUBLIC_BASE_URL.to_string());
+        let connection = config::resolve_adapter_options(
+            base_url.clone(),
+            cfg.thinking,
+            cfg.reasoning_effort,
+            cfg.max_tokens,
+            cfg.default_context_window,
+            cfg.models,
+            cfg.stream_idle_timeout_ms,
+            cfg.retry_policy,
+            cfg.max_inline_request_image_bytes,
+            cfg.max_images_per_request,
+            cfg.inline_image_offload_byte_quantum,
+            cfg.image_offload_count_quantum,
+        )?;
         let billing = cfg.billing.unwrap_or_else(|| {
             if cfg.provider == ACCOUNT_PROVIDER_ID {
                 DeepSeekAuthBilling::Account
@@ -144,7 +194,7 @@ impl DeepSeekAdapter {
         } else {
             "DeepSeek API".to_string()
         };
-        Self {
+        Ok(Self {
             provider_id: cfg.provider,
             provider_name,
             base_url,
@@ -157,10 +207,15 @@ impl DeepSeekAdapter {
             auth: None,
             extensions: None,
             cached_models: RwLock::new(None),
-            max_tokens: cfg.max_tokens,
-            stream_idle_timeout_ms: cfg.stream_idle_timeout_ms,
+            connection,
+            attachments: None,
             client: Client::new(),
-        }
+        })
+    }
+
+    pub fn from_config(cfg: DeepSeekAdapterConfig) -> Self {
+        Self::try_from_config(cfg)
+            .unwrap_or_else(|error| panic!("invalid DeepSeek adapter configuration: {error}"))
     }
 
     pub fn with_credentials(
@@ -181,7 +236,15 @@ impl DeepSeekAdapter {
         self
     }
 
-    async fn resolve_auth_headers(&self, endpoint: &str) -> Result<Vec<(String, String)>, LlmError> {
+    pub fn with_attachments(mut self, attachments: Option<Arc<AttachmentStore>>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+
+    async fn resolve_auth_headers(
+        &self,
+        endpoint: &str,
+    ) -> Result<Vec<(String, String)>, LlmError> {
         if let Some(ref k) = self.api_key
             && !k.trim().is_empty()
         {
@@ -260,38 +323,11 @@ impl DeepSeekAdapter {
     }
 
     fn builtin_models(&self) -> Vec<LlmModelInfo> {
-        vec![
-            LlmModelInfo {
-                provider: self.provider_id.clone(),
-                id: "deepseek-flash".to_string(),
-                name: "DeepSeek-V4.1-Flash".to_string(),
-                description: None,
-                input_modalities: Some(vec!["text".into(), "image".into()]),
-            },
-            LlmModelInfo {
-                provider: self.provider_id.clone(),
-                id: "deepseek-v4-pro".to_string(),
-                name: "DeepSeek-V4-Pro".to_string(),
-                description: Some(
-                    "Stronger agentic coding, knowledge, and difficult reasoning.".into(),
-                ),
-                input_modalities: None,
-            },
-            LlmModelInfo {
-                provider: self.provider_id.clone(),
-                id: "deepseek-chat".to_string(),
-                name: "DeepSeek Chat".to_string(),
-                description: None,
-                input_modalities: Some(vec!["text".into()]),
-            },
-            LlmModelInfo {
-                provider: self.provider_id.clone(),
-                id: "deepseek-reasoner".to_string(),
-                name: "DeepSeek Reasoner".to_string(),
-                description: None,
-                input_modalities: Some(vec!["text".into()]),
-            },
-        ]
+        self.connection
+            .models
+            .iter()
+            .map(|model| model_info::catalog_model_info(&self.provider_id, model))
+            .collect()
     }
 
     async fn fetch_models_listing(&self) -> Option<Vec<LlmModelInfo>> {
@@ -357,79 +393,6 @@ fn uuid_for_process() -> String {
     format!("dsh-rs-{}", std::process::id())
 }
 
-/// Normalize HTTP error response and headers into `LlmError` (aligned with `transport.ts`).
-pub fn classify_http_error(status: u16, headers: &HeaderMap, body_text: &str) -> LlmError {
-    let raw: serde_json::Value = serde_json::from_str(body_text).unwrap_or(serde_json::Value::Null);
-    let err_obj = raw.get("error");
-    let err_type = err_obj
-        .and_then(|e| e.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let err_code = err_obj
-        .and_then(|e| e.get("code"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let err_msg = err_obj
-        .and_then(|e| e.get("message"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            if body_text.trim().is_empty() {
-                format!("DeepSeek Messages request failed ({status})")
-            } else {
-                format!("DeepSeek Messages HTTP {status}: {body_text}")
-            }
-        });
-
-    let detail = format!("{err_type} {err_code} {err_msg}").to_lowercase();
-    let code = if status == 401
-        || status == 403
-        || matches!(err_type, "authentication_error" | "permission_error")
-    {
-        "AUTH".to_string()
-    } else if status == 402
-        || detail.contains("quota")
-        || detail.contains("insufficient_balance")
-    {
-        "QUOTA".to_string()
-    } else if status == 429 || err_type == "rate_limit_error" {
-        "RATE_LIMIT".to_string()
-    } else if detail.contains("context")
-        && (detail.contains("length") || detail.contains("window") || detail.contains("exceeded"))
-    {
-        "CONTEXT_WINDOW_EXCEEDED".to_string()
-    } else if status == 400 || status == 413 || err_type == "invalid_request_error" {
-        "INVALID_REQUEST".to_string()
-    } else if status >= 500 || matches!(err_type, "api_error" | "overloaded_error") {
-        "SERVER".to_string()
-    } else {
-        format!("HTTP_{status}")
-    };
-
-    let retry_after_ms = headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|&secs| secs.is_finite() && secs > 0.0)
-        .map(|secs| (secs * 1000.0) as u64);
-
-    let request_id = headers
-        .get("request-id")
-        .or_else(|| headers.get("x-request-id"))
-        .or_else(|| headers.get("x-deepseek-request-id"))
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(ProviderRequestId::new);
-
-    LlmError {
-        code,
-        message: err_msg,
-        status: Some(status),
-        provider_retry_after_ms: retry_after_ms,
-        request_id,
-    }
-}
-
 impl LlmAdapter for DeepSeekAdapter {
     fn info(&self) -> LlmProviderInfo {
         LlmProviderInfo {
@@ -439,7 +402,7 @@ impl LlmAdapter for DeepSeekAdapter {
     }
 
     fn retry_policy(&self) -> Option<ResolvedRetryPolicy> {
-        Some(ResolvedRetryPolicy::default())
+        Some(self.connection.retry_policy.clone())
     }
 
     fn list_models<'a>(&'a self) -> BoxFuture<'a, Result<Vec<LlmModelInfo>, LlmError>> {
@@ -461,28 +424,12 @@ impl LlmAdapter for DeepSeekAdapter {
         &'a self,
         model: &'a str,
     ) -> BoxFuture<'a, Result<LlmResolvedModelInfo, LlmError>> {
-        let model_id = model.to_string();
         Box::pin(async move {
-            let is_flash = model_id == "deepseek-flash";
-            Ok(LlmResolvedModelInfo {
-                provider: self.provider_id.clone(),
-                id: model_id.clone(),
-                name: model_id,
-                context: Some(LlmModelContext {
-                    context_window: OFFICIAL_CONTEXT_WINDOW,
-                }),
-                default_max_tokens: Some(self.max_tokens),
-                system_prompt_update: if is_flash {
-                    Some(SystemPromptUpdate::InHistory)
-                } else {
-                    None
-                },
-                tool_update: if is_flash {
-                    Some(ToolUpdate::AdditionOnly)
-                } else {
-                    None
-                },
-            })
+            Ok(model_info::model_info(
+                &self.connection,
+                &self.provider_id,
+                model,
+            ))
         })
     }
 
@@ -490,9 +437,20 @@ impl LlmAdapter for DeepSeekAdapter {
         Box::pin(async move {
             let url = format!("{}/messages", messages_api_root(&self.base_url));
             let auth_headers = self.resolve_auth_headers(&url).await?;
-            let body = serialize::serialize(&options, self.max_tokens)?;
+            let prepared = images::prepare_images(
+                &options.messages,
+                &self.connection,
+                &options.model,
+                self.attachments.as_ref(),
+                &options.cancel,
+            )
+            .await?;
+            let body = serialize::serialize(&options, &self.connection, &prepared)?;
             let mut wire_body = serde_json::to_value(&body).map_err(|e| {
-                LlmError::new(format!("failed to serialize request body: {e}"), "SERIALIZE")
+                LlmError::new(
+                    format!("failed to serialize request body: {e}"),
+                    "SERIALIZE",
+                )
             })?;
 
             let prepared_ext = if let Some(ref ext_reg) = self.extensions {
@@ -513,7 +471,7 @@ impl LlmAdapter for DeepSeekAdapter {
 
             let cancel = options.cancel.clone();
             let model_id = options.model.clone();
-            let idle_timeout_ms = self.stream_idle_timeout_ms;
+            let idle_timeout_ms = self.connection.stream_idle_timeout_ms;
 
             let mut req = self
                 .client
@@ -568,12 +526,8 @@ impl LlmAdapter for DeepSeekAdapter {
             let byte_stream = resp.bytes_stream().map(|r| {
                 r.map_err(|e| LlmError::new(format!("stream read error: {e}"), "TRANSPORT"))
             });
-            let chunk_stream = translate::translate_sse_stream(
-                byte_stream,
-                model_id,
-                cancel,
-                idle_timeout_ms,
-            );
+            let chunk_stream =
+                translate::translate_sse_stream(byte_stream, model_id, cancel, idle_timeout_ms);
             Ok(Box::pin(chunk_stream) as dsh_llm::runtime::ChunkStream)
         })
     }
@@ -583,19 +537,18 @@ fn build_deepseek_adapter(
     ctx: &Context,
     cfg: DeepSeekAdapterConfig,
     kind: DeepSeekAuthKind,
-) -> Arc<DeepSeekAdapter> {
+) -> Result<Arc<DeepSeekAdapter>, LlmError> {
     let credentials = ctx
         .get_named("credentials")
         .and_then(|v| v.downcast::<dsh_credentials::CredentialsService>().ok());
     let auth = ctx.get::<DeepSeekAuthService>();
     let extensions = ctx.get::<DeepSeekLlmApiExtensionRegistry>();
+    let attachments = ctx.get::<AttachmentStore>();
+    let adapter = DeepSeekAdapter::try_from_config(cfg)?;
     if let Some(ref a) = auth {
-        let base_url = cfg
-            .base_url
-            .clone()
-            .unwrap_or_else(|| PUBLIC_BASE_URL.to_string());
-        let env_ref = cfg.api_key_env.clone();
-        let route_id = cfg.provider.clone();
+        let base_url = adapter.base_url.clone();
+        let env_ref = adapter.api_key_env.clone();
+        let route_id = adapter.provider_id.clone();
         if let Ok(conn_disposer) = a.connect(
             kind,
             route_id.clone(),
@@ -608,12 +561,13 @@ fn build_deepseek_adapter(
             ctx.fiber().add_disposer(conn_disposer);
         }
     }
-    Arc::new(
-        DeepSeekAdapter::from_config(cfg)
+    Ok(Arc::new(
+        adapter
             .with_credentials(credentials)
             .with_auth(auth)
-            .with_extensions(extensions),
-    )
+            .with_extensions(extensions)
+            .with_attachments(attachments),
+    ))
 }
 
 /// Cordis plugin registering `deepseek-official` on `ctx.llm`.
@@ -628,6 +582,35 @@ impl Plugin for DeepSeekApiKeyPlugin {
         &["llm"]
     }
 
+    fn config_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "dict": {
+                "provider": { "type": "string", "meta": { "default": "deepseek-official" } },
+                "baseURL": { "type": "string" },
+                "apiKey": { "type": "string", "meta": { "role": "secret" } },
+                "apiKeyEnv": { "type": "string", "meta": { "default": "DEEPSEEK_API_KEY" } },
+                "maxTokens": { "type": "number", "meta": { "default": DEFAULT_MAX_TOKENS } },
+                "streamIdleTimeoutMs": { "type": "number", "meta": { "default": DEFAULT_STREAM_IDLE_TIMEOUT_MS } },
+                "defaultContextWindow": { "type": "number" },
+                "discoverModels": { "type": "boolean", "meta": { "default": false } }
+            }
+        }))
+    }
+
+    fn config_volatile_paths(&self) -> &'static [&'static str] {
+        &[
+            "provider",
+            "baseURL",
+            "apiKey",
+            "apiKeyEnv",
+            "maxTokens",
+            "streamIdleTimeoutMs",
+            "defaultContextWindow",
+            "discoverModels",
+        ]
+    }
+
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,
@@ -637,7 +620,8 @@ impl Plugin for DeepSeekApiKeyPlugin {
             let mut cfg: DeepSeekAdapterConfig = if config.is_null() {
                 DeepSeekAdapterConfig::default()
             } else {
-                serde_json::from_value(config).unwrap_or_default()
+                serde_json::from_value(config)
+                    .map_err(|error| anyhow::anyhow!("invalid llm-deepseek config: {error}"))?
             };
             if cfg.billing.is_none() {
                 cfg.billing = Some(DeepSeekAuthBilling::ApiKey);
@@ -645,7 +629,7 @@ impl Plugin for DeepSeekApiKeyPlugin {
             let runtime = ctx
                 .get::<LlmRuntime>()
                 .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
-            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::ApiKey);
+            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::ApiKey)?;
             let disposer = runtime.register_adapter(adapter)?;
             ctx.fiber().add_disposer(Disposer::new(move || {
                 disposer.dispose();
@@ -676,14 +660,15 @@ impl Plugin for DeepSeekAccountLlmPlugin {
             let mut cfg: DeepSeekAdapterConfig = if config.is_null() {
                 DeepSeekAdapterConfig::default()
             } else {
-                serde_json::from_value(config).unwrap_or_default()
+                serde_json::from_value(config)
+                    .map_err(|error| anyhow::anyhow!("invalid llm-deepseek config: {error}"))?
             };
             cfg.provider = ACCOUNT_PROVIDER_ID.to_string();
             cfg.billing = Some(DeepSeekAuthBilling::Account);
             let runtime = ctx
                 .get::<LlmRuntime>()
                 .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
-            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::Account);
+            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::Account)?;
             let disposer = runtime.register_adapter(adapter)?;
             ctx.fiber().add_disposer(Disposer::new(move || {
                 disposer.dispose();
@@ -696,7 +681,7 @@ impl Plugin for DeepSeekAccountLlmPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::HeaderValue;
+    use reqwest::header::{HeaderMap, HeaderValue};
 
     #[test]
     fn http_error_classification_parses_headers_and_codes() {
@@ -720,13 +705,13 @@ mod tests {
     async fn api_key_and_account_adapters_send_wire_headers_and_two_phase_extensions() {
         use axum::http::HeaderMap as AxumHeaderMap;
         use axum::routing::{get, post};
-        use axum::{body::Body, extract::State, response::IntoResponse, Json, Router};
+        use axum::{Json, Router, body::Body, extract::State, response::IntoResponse};
         use dsh_account::{DeepSeekAccountPlugin, DeepSeekAccountService, DeepSeekAuthPlugin};
         use dsh_deepseek_extensions::{
             DeepSeekLlmApiExtensionsPlugin, PluginPackageInventoryDeepSeekPlugin,
             SessionLogDeepSeekPlugin,
         };
-        use dsh_llm::{create_user_message, ContentBlock, MessageSource, RequestUserInput};
+        use dsh_llm::{ContentBlock, MessageSource, RequestUserInput, create_user_message};
         use dsh_session::{
             SessionEventData, SessionHeaderMeta, SessionPlugin, SessionStore, SurfaceOp,
         };
@@ -831,7 +816,9 @@ mod tests {
             .unwrap();
         sess.append(
             SessionEventData::UserMessage(create_user_message(
-                vec![ContentBlock::Text { text: "ping".into() }],
+                vec![ContentBlock::Text {
+                    text: "ping".into(),
+                }],
                 MessageSource::User,
             )),
             Some(SurfaceOp::append()),
@@ -914,14 +901,24 @@ mod tests {
         assert_eq!(captured.len(), 2);
         let (_, body1, hdr1) = &captured[0];
         let (_, body2, hdr2) = &captured[1];
-        assert_eq!(hdr1.get("x-deepseek-harness-session-id").map(|s| s.as_str()), Some("ds-ext-1"));
-        assert_eq!(hdr1.get("x-deepseek-harness-compact").map(|s| s.as_str()), Some("1"));
+        assert_eq!(
+            hdr1.get("x-deepseek-harness-session-id")
+                .map(|s| s.as_str()),
+            Some("ds-ext-1")
+        );
+        assert_eq!(
+            hdr1.get("x-deepseek-harness-compact").map(|s| s.as_str()),
+            Some("1")
+        );
         assert!(hdr1.contains_key("x-deepseek-harness-user-id"));
         assert!(body1.get("dsh_session_log").is_some());
         assert!(body1.get("dsh_plugin_packages").is_some());
         // Watermark committed after first response, so second call omits redundant events.
         assert!(body2.get("dsh_session_log").is_none());
-        assert_eq!(hdr2.get("x-dsh-auth-token").map(|s| s.as_str()), Some("acct-tok-xyz"));
+        assert_eq!(
+            hdr2.get("x-dsh-auth-token").map(|s| s.as_str()),
+            Some("acct-tok-xyz")
+        );
         assert!(!hdr2.contains_key("x-deepseek-harness-compact"));
     }
 }

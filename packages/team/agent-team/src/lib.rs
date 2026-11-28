@@ -13,7 +13,7 @@ use dsh_session_projection::{ProjectionDefinition, SessionProjectionRegistry};
 use dsh_subagent::{ROOT_AGENT_NAME, SubagentService};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
-use dsh_util::SessionId;
+use dsh_util::{SessionId, ToolCallId};
 use indexmap::IndexMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -259,12 +259,10 @@ fn project_task_view(tasks: &[TeamTaskSnapshot], task: &TeamTaskSnapshot) -> Tea
             if other.id == task.id || other.status != TeamTaskStatus::InProgress {
                 continue;
             }
-            let overlaps = task.write_scopes.iter().any(|l| {
-                other
-                    .write_scopes
-                    .iter()
-                    .any(|r| scopes_overlap(l, r))
-            });
+            let overlaps = task
+                .write_scopes
+                .iter()
+                .any(|l| other.write_scopes.iter().any(|r| scopes_overlap(l, r)));
             if overlaps {
                 let msg = format!("write scopes overlap with {}", other.id);
                 if seen_warnings.insert(msg.clone()) {
@@ -419,9 +417,8 @@ impl ProjectionDefinition for TeamProjection {
                     return None;
                 }
                 if *version != 2 {
-                    state.failure = Some(format!(
-                        "unsupported Agent Teams event version {version}"
-                    ));
+                    state.failure =
+                        Some(format!("unsupported Agent Teams event version {version}"));
                     return serde_json::to_value(state).ok();
                 }
                 let snap: TeamTaskSnapshot = match serde_json::from_value(task.clone()) {
@@ -466,9 +463,7 @@ impl ProjectionDefinition for TeamProjection {
                     state.tasks.push(snap.clone());
                 }
                 if let Some(n) = parse_numeric_task_id(&snap.id) {
-                    state.next_task_number = state
-                        .next_task_number
-                        .max(n.saturating_add(1));
+                    state.next_task_number = state.next_task_number.max(n.saturating_add(1));
                 }
                 if state.enabled.is_none() {
                     state.enabled = Some(true);
@@ -532,7 +527,10 @@ impl TeamService {
         session_id.clone()
     }
 
-    fn resolve_root_session(&self, caller_session_id: &SessionId) -> Result<(SessionId, Arc<Session>), TeamError> {
+    fn resolve_root_session(
+        &self,
+        caller_session_id: &SessionId,
+    ) -> Result<(SessionId, Arc<Session>), TeamError> {
         let root_id = self.resolve_root_id(caller_session_id);
         let store = self
             .ctx
@@ -545,15 +543,20 @@ impl TeamService {
     }
 
     fn read_state(&self, root_session: &Session) -> Result<TeamProjectionState, TeamError> {
-        let proj = self
-            .ctx
-            .get::<SessionProjectionRegistry>()
-            .ok_or_else(|| TeamError::new("TEAM_UNAVAILABLE", "session projection registry unavailable"))?;
+        let proj = self.ctx.get::<SessionProjectionRegistry>().ok_or_else(|| {
+            TeamError::new(
+                "TEAM_UNAVAILABLE",
+                "session projection registry unavailable",
+            )
+        })?;
         let raw = proj
             .state_of(root_session, PROJECTION_TEAM)
-            .ok_or_else(|| TeamError::new("TEAM_UNAVAILABLE", "agentTeam projection not registered"))?;
-        let state: TeamProjectionState = serde_json::from_value(raw)
-            .map_err(|e| TeamError::new("TEAM_STATE_CORRUPT", format!("corrupt team state: {e}")))?;
+            .ok_or_else(|| {
+                TeamError::new("TEAM_UNAVAILABLE", "agentTeam projection not registered")
+            })?;
+        let state: TeamProjectionState = serde_json::from_value(raw).map_err(|e| {
+            TeamError::new("TEAM_STATE_CORRUPT", format!("corrupt team state: {e}"))
+        })?;
         if let Some(ref f) = state.failure {
             return Err(TeamError::new("TEAM_STATE_CORRUPT", f.clone()));
         }
@@ -571,7 +574,11 @@ impl TeamService {
         state.enabled.unwrap_or(default_enabled)
     }
 
-    pub async fn set_enabled(&self, caller_session_id: &SessionId, enabled: bool) -> Result<(), TeamError> {
+    pub async fn set_enabled(
+        &self,
+        caller_session_id: &SessionId,
+        enabled: bool,
+    ) -> Result<(), TeamError> {
         let root_id = self.resolve_root_id(caller_session_id);
         if &root_id != caller_session_id {
             return Err(TeamError::new(
@@ -647,7 +654,11 @@ impl TeamService {
         Ok(out)
     }
 
-    async fn append_and_flush(&self, root_sess: &Arc<Session>, task: &TeamTaskSnapshot) -> Result<(), TeamError> {
+    async fn append_and_flush(
+        &self,
+        root_sess: &Arc<Session>,
+        task: &TeamTaskSnapshot,
+    ) -> Result<(), TeamError> {
         let task_val = serde_json::to_value(task)
             .map_err(|e| TeamError::new("TEAM_SERIALIZE_ERROR", e.to_string()))?;
         root_sess
@@ -682,7 +693,11 @@ impl TeamService {
         ROOT_AGENT_NAME.to_string()
     }
 
-    fn resolve_assignee(&self, root_id: &SessionId, target: &str) -> Result<(String, Option<String>), TeamError> {
+    fn resolve_assignee(
+        &self,
+        root_id: &SessionId,
+        target: &str,
+    ) -> Result<(String, Option<String>), TeamError> {
         if let Some(sub) = self.ctx.get::<SubagentService>()
             && let Ok(resolved_id) = sub.resolve_name(root_id, target)
         {
@@ -756,7 +771,11 @@ impl TeamService {
         Ok(project_task_view(&state.tasks, &task))
     }
 
-    pub fn get_task(&self, caller_session_id: &SessionId, task_id: &str) -> Result<TeamTaskView, TeamError> {
+    pub fn get_task(
+        &self,
+        caller_session_id: &SessionId,
+        task_id: &str,
+    ) -> Result<TeamTaskView, TeamError> {
         let (_, root_sess) = self.resolve_root_session(caller_session_id)?;
         let state = self.require_enabled_state(&root_sess)?;
         let task = state
@@ -772,7 +791,10 @@ impl TeamService {
         Ok(project_task_view(&state.tasks, task))
     }
 
-    pub fn list_tasks(&self, caller_session_id: &SessionId) -> Result<Vec<TeamTaskView>, TeamError> {
+    pub fn list_tasks(
+        &self,
+        caller_session_id: &SessionId,
+    ) -> Result<Vec<TeamTaskView>, TeamError> {
         let (_, root_sess) = self.resolve_root_session(caller_session_id)?;
         let state = self.require_enabled_state(&root_sess)?;
         Ok(state
@@ -914,8 +936,7 @@ impl TeamService {
                         "set_dependencies requires blocked_by",
                     ));
                 };
-                next.blocked_by =
-                    self.validate_dependencies(deps, &state, Some(&current.id))?;
+                next.blocked_by = self.validate_dependencies(deps, &state, Some(&current.id))?;
             }
             TeamTaskAction::Complete => {
                 authorize_owner()?;
@@ -999,6 +1020,22 @@ impl TeamService {
 }
 
 // ── Plugins & Tools ─────────────────────────────────────────────────────────
+
+fn model_task(view: &TeamTaskView) -> Value {
+    let mut value = serde_json::to_value(view).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("ownerId");
+        let owner = object.remove("ownerName").unwrap_or(Value::Null);
+        if !owner.is_null() {
+            object.insert("owner".into(), owner);
+        }
+    }
+    value
+}
+
+fn ok_task_json(call_id: ToolCallId, value: &Value) -> ToolExecutionResult {
+    ToolExecutionResult::ok_text(call_id, serde_json::to_string(value).unwrap_or_default())
+}
 
 pub struct TeamPlugin;
 
@@ -1111,8 +1148,7 @@ impl ToolDefinition for TeamTaskCreateTool {
         ToolSchema {
             defer_loading: None,
             name: "team_task_create".into(),
-            description: "Create one shared unowned pending task on the Agent Teams task board."
-                .into(),
+            description: "Create one unowned pending task on the shared Team task board.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1138,7 +1174,10 @@ impl ToolDefinition for TeamTaskCreateTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<CreateTaskArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid team_task_create arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid team_task_create arguments",
+                );
             };
             // Ensure caller exists in AgentRegistry if present, else fall back to session_id.
             let _ = self
@@ -1162,7 +1201,7 @@ impl ToolDefinition for TeamTaskCreateTool {
             {
                 Ok(view) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&view).unwrap_or_default(),
+                    serde_json::to_string(&model_task(&view)).unwrap_or_default(),
                 ),
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             }
@@ -1179,10 +1218,17 @@ impl ToolDefinition for TeamTaskListTool {
         ToolSchema {
             defer_loading: None,
             name: "team_task_list".into(),
-            description: "List active tasks on the Agent Teams task board in creation order.".into(),
+            description: "List shared tasks, including readiness, owner, revision, blockers, and write-scope warnings.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Optional exact status filter." },
+                    "owner": { "type": "string", "description": "Optional owner agent name filter; cannot be combined with unowned." },
+                    "unowned": { "type": "boolean", "description": "Filter tasks by whether they have no owner; cannot be combined with owner." },
+                    "ready": { "type": "boolean", "description": "Optional readiness filter." },
+                    "cursor": { "type": "integer", "description": "Zero-based result offset. Defaults to 0." },
+                    "limit": { "type": "integer", "description": "Number of rows, 1 through 100. Defaults to 50." }
+                },
                 "additionalProperties": false
             }),
         }
@@ -1190,13 +1236,64 @@ impl ToolDefinition for TeamTaskListTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            match self.teams.list_tasks(&exec.session_id) {
-                Ok(tasks) => ToolExecutionResult::ok_text(
+            if exec.arguments.get("owner").is_some() && exec.arguments.get("unowned").is_some() {
+                return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&json!({ "tasks": tasks })).unwrap_or_default(),
-                ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                    "owner and unowned filters cannot be combined",
+                );
             }
+            let cursor = exec
+                .arguments
+                .get("cursor")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let limit = exec
+                .arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            if !(1..=100).contains(&limit) {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "limit must be an integer from 1 through 100",
+                );
+            }
+            let status = exec.arguments.get("status").and_then(|v| v.as_str());
+            let owner = exec.arguments.get("owner").and_then(|v| v.as_str());
+            let unowned = exec.arguments.get("unowned").and_then(|v| v.as_bool());
+            let ready = exec.arguments.get("ready").and_then(|v| v.as_bool());
+            let tasks = match self.teams.list_tasks(&exec.session_id) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string());
+                }
+            };
+            let filtered = tasks
+                .into_iter()
+                .filter(|task| {
+                    (status.is_none()
+                        || matches!(
+                            (status, &task.status),
+                            (Some("pending"), TeamTaskStatus::Pending)
+                                | (Some("in_progress"), TeamTaskStatus::InProgress)
+                                | (Some("completed"), TeamTaskStatus::Completed)
+                        ))
+                        && (owner.is_none() || task.owner_name.as_deref() == owner)
+                        && (unowned.is_none() || task.owner_id.is_none() == unowned.unwrap())
+                        && (ready.is_none() || task.ready == ready.unwrap())
+                })
+                .collect::<Vec<_>>();
+            let page = filtered
+                .iter()
+                .skip(cursor)
+                .take(limit)
+                .map(model_task)
+                .collect::<Vec<_>>();
+            let mut value = json!({ "tasks": page });
+            if cursor + limit < filtered.len() {
+                value["nextCursor"] = json!(cursor + limit);
+            }
+            ok_task_json(exec.call_id.clone(), &value)
         })
     }
 }
@@ -1216,7 +1313,9 @@ impl ToolDefinition for TeamTaskGetTool {
         ToolSchema {
             defer_loading: None,
             name: "team_task_get".into(),
-            description: "Get one task view (including deleted tombstone) by task id.".into(),
+            description:
+                "Read the complete latest value of one shared task before changing or executing it."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1231,12 +1330,15 @@ impl ToolDefinition for TeamTaskGetTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<GetTaskArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid team_task_get arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid team_task_get arguments",
+                );
             };
             match self.teams.get_task(&exec.session_id, &args.task_id) {
                 Ok(view) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&view).unwrap_or_default(),
+                    serde_json::to_string(&model_task(&view)).unwrap_or_default(),
                 ),
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             }
@@ -1298,7 +1400,10 @@ impl ToolDefinition for TeamTaskUpdateTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<UpdateTaskArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid team_task_update arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid team_task_update arguments",
+                );
             };
             match self
                 .teams
@@ -1319,7 +1424,7 @@ impl ToolDefinition for TeamTaskUpdateTool {
             {
                 Ok(view) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&view).unwrap_or_default(),
+                    serde_json::to_string(&model_task(&view)).unwrap_or_default(),
                 ),
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             }
@@ -1341,7 +1446,10 @@ mod tests {
     async fn team_dag_cas_write_scope_warnings_and_cycle_rejection() {
         let ctx = Context::root();
         let store = SessionStore::new(ctx.clone());
-        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
         SubagentPlugin.apply(&ctx, Value::Null).await.unwrap();
         TeamPlugin
@@ -1351,7 +1459,9 @@ mod tests {
         ToolAgentTeamPlugin.apply(&ctx, Value::Null).await.unwrap();
 
         let sid = SessionId::new("lead-1");
-        let sess = store.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+        let sess = store
+            .create(sid.clone(), SessionHeaderMeta::default())
+            .unwrap();
         let teams = ctx.get::<TeamService>().unwrap();
         let tools = ctx.get::<ToolsService>().unwrap();
 
@@ -1517,5 +1627,26 @@ mod tests {
         let proj_view = proj.view_of(&sess, PROJECTION_TEAM).unwrap();
         assert_eq!(proj_view["enabled"], Value::Bool(true));
         assert_eq!(proj_view["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn model_task_hides_owner_id_and_exposes_owner_name() {
+        let view = TeamTaskView {
+            id: "task-1".into(),
+            revision: 1,
+            subject: "Task".into(),
+            description: "Details".into(),
+            status: TeamTaskStatus::Pending,
+            blocked_by: vec![],
+            write_scopes: vec![],
+            owner_id: Some("agent-1".into()),
+            owner_name: Some("worker".into()),
+            ready: true,
+            write_scope_warnings: vec![],
+        };
+        let value = model_task(&view);
+        assert!(value.get("ownerId").is_none());
+        assert!(value.get("ownerName").is_none());
+        assert_eq!(value["owner"], "worker");
     }
 }

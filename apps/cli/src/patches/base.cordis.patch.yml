@@ -9,6 +9,11 @@
       name: '@deepseek-ai/dsh-session-projection'
     - id: commands
       name: '@deepseek-ai/dsh-commands'
+    - id: config-editor
+      name: '@deepseek-ai/dsh-config-editor'
+    - id: settings
+      name: '@deepseek-ai/dsh-settings'
+      inject: [configEditor]
     - id: agent
       name: '@deepseek-ai/dsh-agent'
     - id: agent-default-model

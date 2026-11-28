@@ -496,11 +496,13 @@ dependencies = [
  "dsh-context",
  "dsh-cordis",
  "dsh-fs",
+ "dsh-interaction",
  "dsh-llm",
  "dsh-llm-deepseek",
  "dsh-sandbox",
  "dsh-session",
  "dsh-session-persistence-jsonl",
+ "dsh-session-projection",
  "dsh-subagent",
  "dsh-subprocess",
  "dsh-system-prompt",
@@ -549,6 +551,7 @@ dependencies = [
  "dsh-session-persistence-jsonl",
  "dsh-session-projection",
  "dsh-session-query",
+ "dsh-settings",
  "dsh-skill",
  "dsh-storage",
  "dsh-subprocess",
@@ -582,6 +585,7 @@ dependencies = [
  "dsh-llm",
  "dsh-util",
  "futures",
+ "imagesize",
  "parking_lot",
  "serde",
  "serde_json",
@@ -674,6 +678,7 @@ dependencies = [
  "dsh-session-projection",
  "dsh-session-query",
  "dsh-session-query-sqlite",
+ "dsh-settings",
  "dsh-skill",
  "dsh-speech",
  "dsh-ssh",
@@ -1059,8 +1064,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "dsh-account",
+ "dsh-attachment",
  "dsh-cordis",
  "dsh-credentials",
  "dsh-deepseek-extensions",
@@ -1072,6 +1079,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1125,10 +1133,12 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "dsh-connectors",
  "dsh-cordis",
  "dsh-credentials",
  "dsh-gateway",
  "dsh-llm",
+ "dsh-system-prompt",
  "dsh-tools",
  "dsh-util",
  "parking_lot",
@@ -1471,6 +1481,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-settings"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dsh-boot",
+ "dsh-cordis",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-skill"
 version = "0.1.0"
 dependencies = [
@@ -1625,6 +1649,9 @@ dependencies = [
  "anyhow",
  "dsh-cordis",
  "dsh-llm",
+ "dsh-scope",
+ "dsh-session",
+ "dsh-session-projection",
  "dsh-util",
  "parking_lot",
  "serde",

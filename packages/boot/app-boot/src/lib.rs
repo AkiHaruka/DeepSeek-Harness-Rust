@@ -16,9 +16,9 @@ use dsh_cordis::{Context, Plugin};
 use dsh_util::resolve_dsh_home;
 use serde_json::Value;
 
-pub use config_editor::{ConfigEditorPlugin, ConfigEditorService};
+pub use config_editor::{ConfigEditorPlugin, ConfigEditorService, ConfigEntry};
 pub use js_eval::eval_js_value;
-pub use patch::{apply_patches, normalize_js_tags, parse_patch_yaml, EntryOptions, PatchOptions};
+pub use patch::{EntryOptions, PatchOptions, apply_patches, normalize_js_tags, parse_patch_yaml};
 
 /// Registry of statically compiled built-in Cordis plugins.
 /// Shared readiness gate published on `Context` as `"loader"` so runtime
@@ -104,7 +104,6 @@ pub fn classify_unregistered_plugin(pkg_name: &str) -> UnregisteredPluginKind {
         | "@deepseek-ai/dsh-plugin-manager"
         | "@deepseek-ai/dsh-plugin-manager/tools"
         | "@deepseek-ai/dsh-plugin-recommendations"
-        | "@deepseek-ai/dsh-settings"
         | "@deepseek-ai/dsh-skill-office"
         | "@deepseek-ai/dsh-terminal-bash"
         | "@deepseek-ai/dsh-tool-office"
@@ -134,7 +133,8 @@ impl PluginRegistry {
     }
 
     pub fn register_alias(&mut self, package: &str, implementation: &str) {
-        self.aliases.insert(package.to_owned(), implementation.to_owned());
+        self.aliases
+            .insert(package.to_owned(), implementation.to_owned());
     }
 
     /// Resolve package name (e.g. `@deepseek-ai/dsh-agent-loop` -> `agent-loop`,
@@ -228,9 +228,18 @@ impl PluginRegistry {
                         .with_context(|| format!("resolve config for {id}"))?;
                     let child_ctx = ctx.child(id);
                     plugin
-                        .apply(&child_ctx, cfg)
+                        .apply(&child_ctx, cfg.clone())
                         .await
                         .with_context(|| format!("mount {id} ({})", plugin.name()))?;
+                    if let Some(editor) = ctx.get::<ConfigEditorService>() {
+                        editor.record_entry(
+                            id.to_string(),
+                            entry.name.clone(),
+                            cfg,
+                            plugin.config_schema(),
+                            plugin.config_volatile_paths(),
+                        );
+                    }
                     mounted.push(plugin.name().to_string());
                     progress = true;
                 } else {
@@ -395,10 +404,10 @@ fn load_patch_file(path: &Path) -> anyhow::Result<Vec<PatchOptions>> {
         }
     }
 
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read patch {}", path.display()))?;
-    let mut patches = parse_patch_yaml(&raw)
-        .with_context(|| format!("parse patch {}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read patch {}", path.display()))?;
+    let mut patches =
+        parse_patch_yaml(&raw).with_context(|| format!("parse patch {}", path.display()))?;
     let source = path.to_string_lossy();
     for patch in &mut patches {
         for value in patch.overrides.values_mut() {

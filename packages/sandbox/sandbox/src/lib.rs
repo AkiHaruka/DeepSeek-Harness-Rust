@@ -17,7 +17,7 @@ use dsh_system_prompt::SystemPromptService;
 use dsh_util::{SessionId, ToolCallId};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -54,6 +54,59 @@ pub struct SandboxExecutionPolicy {
     pub mode: SandboxMode,
     pub workspace_root: PathBuf,
     pub additional_writable_roots: Vec<PathBuf>,
+}
+
+/// Resolve a workspace root to the physical path used by every enforcement layer.
+pub(crate) fn canonical_workspace_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Validate one explicit writable directory and return its canonical path.
+pub(crate) fn validated_additional_root(path: &Path) -> anyhow::Result<PathBuf> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        anyhow::anyhow!(
+            "sandbox-policy: cannot read additional writable directory {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        anyhow::bail!(
+            "sandbox-policy: additional writable root must be an existing directory: {}",
+            path.display()
+        );
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        anyhow::anyhow!(
+            "sandbox-policy: cannot canonicalize additional writable directory {}: {error}",
+            path.display()
+        )
+    })?;
+    if strip_verbatim_prefix(&canonical) != strip_verbatim_prefix(&lexical_normalize(path)) {
+        anyhow::bail!(
+            "sandbox-policy: symlinked additional writable roots are not supported: {} (use {})",
+            path.display(),
+            canonical.display()
+        );
+    }
+    Ok(canonical)
+}
+
+/// Derive the canonical, deduplicated workspace-owned writable roots.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn workspace_writable_roots(
+    policy: &SandboxExecutionPolicy,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if policy.mode != SandboxMode::WorkspaceWrite {
+        return Ok(Vec::new());
+    }
+    let mut roots = vec![canonical_workspace_root(&policy.workspace_root)];
+    for root in &policy.additional_writable_roots {
+        let canonical = validated_additional_root(root)?;
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
+        }
+    }
+    Ok(roots)
 }
 
 /// Resolves session working directories and validates execution paths.
@@ -223,9 +276,11 @@ impl SandboxPolicyService {
                 if p.contains('\0') || !Path::new(p).is_absolute() {
                     anyhow::bail!("sandbox-policy: workspaceRoot must be an absolute path");
                 }
-                PathBuf::from(p)
+                canonical_workspace_root(Path::new(p))
             }
-            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            None => canonical_workspace_root(
+                &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            ),
         };
         let mut extra = Vec::new();
         if let Some(roots) = config.additional_writable_roots {
@@ -235,7 +290,7 @@ impl SandboxPolicyService {
                         "sandbox-policy: writable directories must be absolute paths without NUL bytes: {r:?}"
                     );
                 }
-                let pb = PathBuf::from(r);
+                let pb = validated_additional_root(Path::new(&r))?;
                 if !extra.contains(&pb) {
                     extra.push(pb);
                 }
@@ -1075,6 +1130,30 @@ impl Plugin for PermissionPresetsPlugin {
     fn name(&self) -> &'static str {
         "permission-presets"
     }
+
+    fn config_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "dict": {
+                "defaultPreset": { "type": "string" },
+                "presets": {
+                    "type": "array",
+                    "inner": {
+                        "type": "object",
+                        "dict": {
+                            "name": { "type": "string" },
+                            "description": { "type": "string" },
+                            "tools": { "type": "dict", "inner": { "type": "string" } }
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    fn config_volatile_paths(&self) -> &'static [&'static str] {
+        &["defaultPreset", "presets"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             ctx.provide_named("permission", Arc::new(config.clone()));
@@ -1175,6 +1254,42 @@ mod tests {
         assert!(check_write_access(&full, &outside.join("c.txt")).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_root_derivation_validates_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let extra = dir.path().join("extra");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let policy = SandboxExecutionPolicy {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_root: workspace.clone(),
+            additional_writable_roots: vec![extra.clone(), extra.clone()],
+        };
+        let roots = workspace_writable_roots(&policy).unwrap();
+        assert_eq!(
+            roots,
+            vec![
+                canonical_workspace_root(&workspace),
+                canonical_workspace_root(&extra)
+            ]
+        );
+
+        let missing = dir.path().join("missing");
+        assert!(validated_additional_root(&missing).is_err());
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validated_additional_root(&file).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("extra-link");
+            std::os::unix::fs::symlink(&extra, &link).unwrap();
+            assert!(validated_additional_root(&link).is_err());
+        }
     }
 
     #[test]

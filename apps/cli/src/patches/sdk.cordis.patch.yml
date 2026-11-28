@@ -11,3 +11,8 @@
       inject: [sdkAppStartup, loader]
       config:
         maxTokensAsSuccess: true
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+      inject: [sdkSessionActivation]
+    - id: tool-schedule
+      name: '@deepseek-ai/dsh-tool-schedule'

@@ -11,8 +11,9 @@ use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService
 use dsh_util::random_uuid;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +50,7 @@ pub struct UserQuestionAnswer {
 pub struct UserQuestionAskedEvent {
     pub question_id: String,
     pub session_id: String,
+    pub call_id: String,
     pub questions: Vec<UserQuestionItem>,
 }
 
@@ -58,9 +60,35 @@ pub struct UserQuestionWaterfallRequest {
     pub questions: Vec<UserQuestionItem>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserQuestionAnsweredEvent {
+    pub question_id: String,
+    pub session_id: String,
+    pub call_id: String,
+    pub questions: Vec<UserQuestionItem>,
+    pub answers: Vec<UserQuestionAnswer>,
+}
+
+struct PendingQuestion {
+    tx: oneshot::Sender<Vec<UserQuestionAnswer>>,
+    session_id: String,
+    call_id: String,
+    questions: Vec<UserQuestionItem>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AskOutcome {
+    Answered(Vec<UserQuestionAnswer>),
+    Pending {
+        call_id: String,
+        questions: Vec<UserQuestionItem>,
+    },
+}
+
 pub struct UserQuestionsService {
     ctx: Context,
-    pending: Mutex<HashMap<String, oneshot::Sender<Vec<UserQuestionAnswer>>>>,
+    pending: Mutex<HashMap<String, PendingQuestion>>,
 }
 
 impl UserQuestionsService {
@@ -79,6 +107,29 @@ impl UserQuestionsService {
         questions: Vec<UserQuestionItem>,
         timeout: Option<Duration>,
     ) -> anyhow::Result<Vec<UserQuestionAnswer>> {
+        match self
+            .ask_timed(
+                session_id,
+                questions,
+                timeout,
+                &CancellationToken::new(),
+                "",
+            )
+            .await?
+        {
+            AskOutcome::Answered(answers) => Ok(answers),
+            AskOutcome::Pending { .. } => Err(anyhow::anyhow!("question remained pending")),
+        }
+    }
+
+    pub async fn ask_timed(
+        &self,
+        session_id: &str,
+        questions: Vec<UserQuestionItem>,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+        call_id: &str,
+    ) -> anyhow::Result<AskOutcome> {
         let wf_req = UserQuestionWaterfallRequest {
             session_id: session_id.to_string(),
             questions: questions.clone(),
@@ -92,40 +143,88 @@ impl UserQuestionsService {
             )
             .await
         {
-            return Ok(answers);
+            return Ok(AskOutcome::Answered(answers));
         }
 
         let qid = format!("uq-{}", random_uuid());
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(qid.clone(), tx);
+        let (tx, mut rx) = oneshot::channel();
+        self.pending.lock().insert(
+            qid.clone(),
+            PendingQuestion {
+                tx,
+                session_id: session_id.to_string(),
+                call_id: call_id.to_string(),
+                questions: questions.clone(),
+            },
+        );
 
         self.ctx.emit(
             "user-question/asked",
             &UserQuestionAskedEvent {
                 question_id: qid.clone(),
                 session_id: session_id.to_string(),
+                call_id: call_id.to_string(),
                 questions,
             },
         );
 
-        let res = match timeout {
-            Some(dur) => match tokio::time::timeout(dur, rx).await {
-                Ok(Ok(ans)) => Ok(ans),
-                Ok(Err(_)) => Err(anyhow::anyhow!("question cancelled")),
-                Err(_) => Err(anyhow::anyhow!("user question timed out")),
-            },
-            None => rx.await.map_err(|_| anyhow::anyhow!("question cancelled")),
+        let wait = async {
+            match timeout {
+                Some(dur) => Ok(match tokio::time::timeout(dur, &mut rx).await {
+                    Ok(Ok(answers)) => AskOutcome::Answered(answers),
+                    Ok(Err(_)) => anyhow::bail!("question cancelled"),
+                    Err(_) => AskOutcome::Pending {
+                        call_id: call_id.to_string(),
+                        questions: Vec::new(),
+                    },
+                }),
+                None => rx
+                    .await
+                    .map(AskOutcome::Answered)
+                    .map_err(|_| anyhow::anyhow!("question cancelled")),
+            }
         };
-        self.pending.lock().remove(&qid);
-        res
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                self.pending.lock().remove(&qid);
+                Err(anyhow::anyhow!("ABORTED: ask_user_question cancelled"))
+            }
+            outcome = wait => {
+                match outcome {
+                    Ok(AskOutcome::Answered(answers)) => {
+                        self.pending.lock().remove(&qid);
+                        Ok(AskOutcome::Answered(answers))
+                    }
+                    Ok(AskOutcome::Pending { call_id, .. }) => {
+                        let questions = self.pending.lock().get(&qid).map(|p| p.questions.clone()).unwrap_or_default();
+                        Ok(AskOutcome::Pending { call_id, questions })
+                    }
+                    Err(e) => {
+                        self.pending.lock().remove(&qid);
+                        Err(e)
+                    }
+                }
+            }
+        }
     }
 
     pub fn answer(&self, question_id: &str, answers: Vec<UserQuestionAnswer>) -> bool {
-        if let Some(tx) = self.pending.lock().remove(question_id) {
-            tx.send(answers).is_ok()
-        } else {
-            false
-        }
+        let Some(pending) = self.pending.lock().remove(question_id) else {
+            return false;
+        };
+        let _ = pending.tx.send(answers.clone());
+        self.ctx.emit(
+            "user-question/answered",
+            &UserQuestionAnsweredEvent {
+                question_id: question_id.to_string(),
+                session_id: pending.session_id,
+                call_id: pending.call_id,
+                questions: pending.questions,
+                answers,
+            },
+        );
+        true
     }
 }
 
@@ -142,6 +241,16 @@ impl Plugin for UserQuestionsPlugin {
     }
 }
 
+const ASK_USER_DESCRIPTION: &str = "Ask brief, direct, self-contained questions about missing information, preferences, or decisions. Use user-facing terms; assume no knowledge of background work or internal names. Use distinct stable question IDs. An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission. A pending result instead means no answer batch arrived before the timeout and the user can still answer.";
+const PENDING_NOTICE: &str = "No answer batch arrived before the timeout. This is pending, not a skipped answer. Continue useful independent work. The user can still answer; their reply will be a user message identified as answer_to_pending_question with this callId and the original questions. Do not treat this as permission.";
+
+fn validate_timeout(timeout: i64) -> anyhow::Result<i64> {
+    if timeout != -1 && !(1..=2_147_483).contains(&timeout) {
+        anyhow::bail!("timeout must be -1 or a positive integer up to 2147483 seconds");
+    }
+    Ok(timeout)
+}
+
 struct AskUserTool {
     ctx: Context,
     timeout: Option<Duration>,
@@ -152,33 +261,39 @@ impl ToolDefinition for AskUserTool {
         ToolSchema {
             defer_loading: None,
             name: "ask_user_question".to_string(),
-            description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding.".to_string(),
+            description: ASK_USER_DESCRIPTION.to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "questions": {
                         "type": "array",
+                        "description": "Questions to ask the user.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string" },
-                                "question": { "type": "string" },
-                                "header": { "type": "string" },
+                                "id": { "type": "string", "description": "Stable id for this question; echoed in the answer." },
+                                "question": { "type": "string", "description": "The specific question to ask the user." },
+                                "header": { "type": "string", "description": "Optional short heading for the question, such as \"Confirm\" or \"Choose Mode\"." },
                                 "options": {
                                     "type": "array",
+                                    "description": "Optional choices to show the user. If you recommend one, put it first and append \"(Recommended)\" to that label.",
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "label": { "type": "string" },
-                                            "description": { "type": "string" }
+                                            "label": { "type": "string", "description": "Short user-facing option label." },
+                                            "description": { "type": "string", "description": "One sentence explaining the tradeoff or impact." }
                                         },
                                         "required": ["label"]
                                     }
                                 },
-                                "multi_select": { "type": "boolean" }
+                                "multi_select": { "type": "boolean", "description": "Whether the user may select more than one option. Defaults to false." }
                             },
                             "required": ["id", "question"]
                         }
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": format!("Wait seconds for the entire batch (default {}); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding.", self.timeout.map(|d| d.as_secs() as i64).unwrap_or(-1))
                     }
                 },
                 "required": ["questions"]
@@ -198,25 +313,77 @@ impl ToolDefinition for AskUserTool {
                     "userQuestions service is not available",
                 );
             };
-            let raw_q = exec.arguments.get("questions").cloned().unwrap_or(Value::Null);
+            let raw_q = exec
+                .arguments
+                .get("questions")
+                .cloned()
+                .unwrap_or(Value::Null);
             let Ok(questions) = serde_json::from_value::<Vec<UserQuestionItem>>(raw_q) else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
                     "invalid questions payload",
                 );
             };
-            let timeout = self.timeout;
-            tokio::select! {
-                _ = exec.cancel.cancelled() => {
-                    ToolExecutionResult::err_text(exec.call_id.clone(), "cancelled")
-                }
-                res = svc.ask(exec.session_id.as_str(), questions, timeout) => match res {
-                    Ok(answers) => ToolExecutionResult::ok_text(
+            let timeout_secs = match exec.arguments.get("timeout") {
+                Some(value) => match value.as_i64() {
+                    Some(timeout) => timeout,
+                    None => {
+                        return ToolExecutionResult::err_text(
+                            exec.call_id.clone(),
+                            "timeout must be -1 or a positive integer up to 2147483 seconds",
+                        );
+                    }
+                },
+                None => self.timeout.map(|d| d.as_secs() as i64).unwrap_or(-1),
+            };
+            if let Err(message) = validate_timeout(timeout_secs) {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), message.to_string());
+            }
+            let mut ids = std::collections::HashSet::new();
+            for question in &questions {
+                if !ids.insert(question.id.as_str()) {
+                    return ToolExecutionResult::err_text(
                         exec.call_id.clone(),
-                        serde_json::to_string(&json!({ "answers": answers })).unwrap_or_default(),
-                    ),
-                    Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                        format!(
+                            "question id {} must be unique within this call",
+                            serde_json::to_string(&question.id).unwrap_or_default()
+                        ),
+                    );
                 }
+            }
+            let timeout = (timeout_secs >= 0).then(|| Duration::from_secs(timeout_secs as u64));
+            match svc
+                .ask_timed(
+                    exec.session_id.as_str(),
+                    questions,
+                    timeout,
+                    &exec.cancel,
+                    exec.call_id.as_str(),
+                )
+                .await
+            {
+                Ok(AskOutcome::Answered(answers)) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string(&json!({ "answers": answers })).unwrap_or_default(),
+                ),
+                Ok(AskOutcome::Pending { call_id, .. }) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string(&json!({
+                        "pending": true,
+                        "callId": call_id,
+                        "message": PENDING_NOTICE,
+                    }))
+                    .unwrap_or_default(),
+                ),
+                Err(e) => ToolExecutionResult::err_structured(
+                    exec.call_id.clone(),
+                    if e.to_string().starts_with("ABORTED:") {
+                        "ABORTED"
+                    } else {
+                        "QUESTION_FAILED"
+                    },
+                    e.to_string(),
+                ),
             }
         })
     }
@@ -236,12 +403,13 @@ impl Plugin for ToolAskUserPlugin {
                 .get_named("tools")
                 .and_then(|a| a.downcast::<ToolsService>().ok())
                 .ok_or_else(|| anyhow::anyhow!("tools service not mounted"))?;
-            let timeout_secs = config.get("timeout").and_then(|v| v.as_i64()).unwrap_or(120);
-            let timeout = if timeout_secs > 0 {
-                Some(Duration::from_secs(timeout_secs as u64))
-            } else {
-                None
-            };
+            let timeout_secs = validate_timeout(
+                config
+                    .get("timeout")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(120),
+            )?;
+            let timeout = (timeout_secs >= 0).then(|| Duration::from_secs(timeout_secs as u64));
             let d = tools.register(Arc::new(AskUserTool {
                 ctx: ctx.clone(),
                 timeout,
@@ -269,7 +437,10 @@ mod tests {
         });
 
         let tools = ToolsService::new(ctx.clone());
-        ToolAskUserPlugin.apply(&ctx, json!({ "timeout": 10 })).await.unwrap();
+        ToolAskUserPlugin
+            .apply(&ctx, json!({ "timeout": 10 }))
+            .await
+            .unwrap();
 
         let exec = ToolExecution {
             call_id: ToolCallId::new("tc-1"),
@@ -303,5 +474,83 @@ mod tests {
         assert!(!out.is_error);
         let txt = format!("{:?}", out.content);
         assert!(txt.contains("Yes"));
+    }
+
+    #[tokio::test]
+    async fn timed_timeout_keeps_question_answerable() {
+        let ctx = Context::root();
+        let svc = UserQuestionsService::new(&ctx);
+        let asked = Arc::new(Mutex::new(String::new()));
+        let asked_cap = Arc::clone(&asked);
+        ctx.on_emit::<UserQuestionAskedEvent, _>("user-question/asked", move |ev| {
+            *asked_cap.lock() = ev.question_id.clone();
+        });
+        let answered = Arc::new(Mutex::new(false));
+        let answered_cap = Arc::clone(&answered);
+        ctx.on_emit::<UserQuestionAnsweredEvent, _>("user-question/answered", move |ev| {
+            *answered_cap.lock() = ev.call_id == "tc-timeout" && ev.answers.len() == 1;
+        });
+
+        let outcome = svc
+            .ask_timed(
+                "s-timeout",
+                vec![UserQuestionItem {
+                    id: "q1".into(),
+                    question: "Continue?".into(),
+                    header: None,
+                    options: None,
+                    multi_select: false,
+                }],
+                Some(Duration::from_millis(10)),
+                &CancellationToken::new(),
+                "tc-timeout",
+            )
+            .await
+            .unwrap();
+        match outcome {
+            AskOutcome::Pending { call_id, questions } => {
+                assert_eq!(call_id, "tc-timeout");
+                assert_eq!(questions.len(), 1);
+            }
+            _ => panic!("expected pending outcome"),
+        }
+        assert!(svc.answer(
+            &asked.lock(),
+            vec![UserQuestionAnswer {
+                id: "q1".into(),
+                selected: vec![],
+                custom: None
+            }],
+        ));
+        assert!(*answered.lock());
+    }
+
+    #[tokio::test]
+    async fn timed_tool_rejects_duplicate_question_ids() {
+        let ctx = Context::root();
+        UserQuestionsService::new(&ctx);
+        let tools = ToolsService::new(ctx.clone());
+        ToolAskUserPlugin
+            .apply(&ctx, json!({ "timeout": 1 }))
+            .await
+            .unwrap();
+        let out = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("tc-duplicate"),
+                name: "ask_user_question".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "questions": [
+                    { "id": "same", "question": "One?" },
+                    { "id": "same", "question": "Two?" }
+                ] }),
+                session_id: SessionId::new("s-duplicate"),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(out.is_error);
+        assert!(format!("{:?}", out.content).contains("must be unique"));
     }
 }

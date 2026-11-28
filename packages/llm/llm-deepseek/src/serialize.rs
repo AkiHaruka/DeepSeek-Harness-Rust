@@ -1,9 +1,17 @@
-//! Request serialization from Harness `GenerateOptions` to DeepSeek Messages API JSON,
-//! including native thinking `signature` replay validation (aligned with `replay.ts` and `serialize.ts`).
+//! Request serialization from Harness `GenerateOptions` to DeepSeek Messages API JSON.
 
-use dsh_llm::message::{extract_text_content, AssistantMessage};
-use dsh_llm::{ContentBlock, GenerateOptions, LlmError, MessageSource, RequestMessage};
-use serde_json::{json, Value};
+use std::collections::HashSet;
+
+use base64::Engine;
+use dsh_llm::message::{AssistantMessage, extract_text_content};
+use dsh_llm::{
+    ContentBlock, GenerateOptions, LlmError, Message, MessageSource, RequestMessage,
+    SystemPromptUpdate,
+};
+use serde_json::{Value, json};
+
+use crate::images::{PreparedImages, request_image_handle_text};
+use crate::types::{DeepSeekConnectionOptions, ThinkingMode};
 
 #[derive(Debug, Clone)]
 pub struct ReplayBlock {
@@ -11,8 +19,31 @@ pub struct ReplayBlock {
     pub signature: Option<String>,
 }
 
-/// Validate `replayState` against the message's source model and content block layout,
-/// returning index-aligned metadata only when target model matches source model.
+fn unsupported(detail: impl std::fmt::Display) -> LlmError {
+    LlmError::new(
+        format!("DeepSeek Messages cannot represent {detail}"),
+        "UNSUPPORTED_CONTENT",
+    )
+}
+
+fn block_type(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text { .. } => "text",
+        ContentBlock::Reasoning { .. } => "reasoning",
+        ContentBlock::ToolCall { .. } => "tool-call",
+        ContentBlock::ToolAddition { .. } => "tool-addition",
+        ContentBlock::ToolRemoval { .. } => "tool-removal",
+        ContentBlock::Image { .. } => "image",
+        ContentBlock::File { .. } => "file",
+        ContentBlock::Other(value) => value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown plugin content"),
+    }
+    .to_string()
+}
+
+/// Validate native replay metadata against durable assistant content.
 pub fn read_replay(message: &AssistantMessage, target_model: &str) -> Option<Vec<ReplayBlock>> {
     let MessageSource::Model(ref src) = message.source else {
         return None;
@@ -20,164 +51,377 @@ pub fn read_replay(message: &AssistantMessage, target_model: &str) -> Option<Vec
     let replay_val = src.replay_state.as_ref()?;
     let env = replay_val.as_object()?;
     let resp = env.get("response")?.as_object()?;
-    if resp.get("kind").and_then(|v| v.as_str()) != Some("deepseek-messages") {
-        return None;
-    }
-    if resp.get("version").and_then(|v| v.as_u64()) != Some(1) {
-        return None;
-    }
-    if resp.get("model").and_then(|v| v.as_str()) != Some(src.model.as_str()) {
+    if resp.get("kind").and_then(Value::as_str) != Some("deepseek-messages")
+        || resp.get("version").and_then(Value::as_u64) != Some(1)
+        || resp.get("model").and_then(Value::as_str) != Some(src.model.as_str())
+    {
         return None;
     }
     let raw_blocks = env.get("blocks")?.as_array()?;
     if raw_blocks.len() != message.content.len() {
         return None;
     }
-
     let mut out = Vec::with_capacity(raw_blocks.len());
-    for (idx, rb) in raw_blocks.iter().enumerate() {
-        let obj = rb.as_object()?;
-        let bt = obj.get("type").and_then(|v| v.as_str())?;
-        let expected_type = match &message.content[idx] {
+    for (index, raw) in raw_blocks.iter().enumerate() {
+        let obj = raw.as_object()?;
+        let kind = obj.get("type").and_then(Value::as_str)?;
+        let expected = match &message.content[index] {
             ContentBlock::Text { .. } => "text",
             ContentBlock::Reasoning { .. } => "reasoning",
             ContentBlock::ToolCall { .. } => "tool-call",
             _ => return None,
         };
-        if bt != expected_type {
+        if kind != expected {
             return None;
         }
-        let sig = match obj.get("signature") {
-            Some(v) => Some(v.as_str()?),
+        let signature = match obj.get("signature") {
+            Some(value) => Some(value.as_str()?.to_string()),
             None => None,
         };
-        if sig.is_some() && bt != "reasoning" {
+        if signature.is_some() && kind != "reasoning" {
             return None;
         }
         out.push(ReplayBlock {
-            kind: bt.to_string(),
-            signature: sig.map(|s| s.to_string()),
+            kind: kind.into(),
+            signature,
         });
     }
+    (src.model == target_model).then_some(out)
+}
 
-    if src.model == target_model {
-        Some(out)
-    } else {
-        None
+fn tool_input(raw: &str) -> Value {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn assistant_blocks(message: &AssistantMessage, model: &str) -> Result<Vec<Value>, LlmError> {
+    let replay = read_replay(message, model);
+    let mut blocks = Vec::with_capacity(message.content.len());
+    for (index, block) in message.content.iter().enumerate() {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ContentBlock::Text { .. } => {}
+            ContentBlock::Reasoning { text } => {
+                let mut wire = json!({ "type": "thinking", "thinking": text });
+                if let Some(signature) = replay
+                    .as_ref()
+                    .and_then(|blocks| blocks.get(index))
+                    .and_then(|block| block.signature.as_ref())
+                {
+                    wire["signature"] = json!(signature);
+                }
+                blocks.push(wire);
+            }
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                blocks.push(json!({
+                    "type": "tool_use",
+                    "id": id.as_str(),
+                    "name": name,
+                    "input": tool_input(arguments),
+                }));
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "assistant content {}",
+                    block_type(other)
+                )));
+            }
+        }
     }
+    Ok(blocks)
+}
+
+fn input_blocks(blocks: &[ContentBlock], images: &PreparedImages) -> Result<Vec<Value>, LlmError> {
+    let mut wire = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                wire.push(json!({ "type": "text", "text": text }));
+            }
+            ContentBlock::Text { .. }
+            | ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolCall { .. } => {}
+            ContentBlock::Image {
+                attachment,
+                offloaded,
+            } if *offloaded != Some(true) => {
+                let image_ref = dsh_attachment::AttachmentStore::parse_image_ref(attachment)
+                    .map_err(|error| LlmError::new(error.to_string(), "INVALID_REQUEST"))?;
+                let image = images.images.get(&image_ref.attachment_id).ok_or_else(|| {
+                    LlmError::new(
+                        format!(
+                            "DeepSeek Messages request image is missing for {}",
+                            image_ref.attachment_id
+                        ),
+                        "INVALID_REQUEST",
+                    )
+                })?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                wire.push(json!({
+                    "type": "text",
+                    "text": request_image_handle_text(&image.image_ref, image.image_ref.width, image.image_ref.height),
+                }));
+                wire.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.image_ref.media_type,
+                        "data": encoded,
+                    },
+                }));
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "user/tool-result content {}",
+                    block_type(other)
+                )));
+            }
+        }
+    }
+    Ok(wire)
+}
+
+fn push_merged(messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>) {
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(content) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        content.append(&mut blocks);
+        return;
+    }
+    messages.push(json!({ "role": role, "content": blocks }));
+}
+
+fn validate_tool_sequence(messages: &mut [Value]) -> Result<(), LlmError> {
+    let mut pending: HashSet<String> = HashSet::new();
+    for message in messages {
+        let Some(role) = message.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        if role == "assistant" {
+            let calls: Vec<String> = message
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|block| block.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect();
+            let mut next = HashSet::with_capacity(calls.len());
+            for id in calls {
+                if !next.insert(id.clone()) {
+                    return Err(LlmError::new(
+                        "DeepSeek Messages duplicate tool call id",
+                        "INVALID_REQUEST",
+                    ));
+                }
+            }
+            pending = next;
+        } else if role == "user" {
+            let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let mut results = Vec::new();
+            let mut ordinary = Vec::new();
+            for block in std::mem::take(content) {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    let id = block
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            LlmError::new(
+                                "DeepSeek Messages tool result has no matching call",
+                                "INVALID_REQUEST",
+                            )
+                        })?;
+                    if !pending.remove(id) {
+                        return Err(LlmError::new(
+                            "DeepSeek Messages tool result has no matching call",
+                            "INVALID_REQUEST",
+                        ));
+                    }
+                    results.push(block);
+                } else {
+                    ordinary.push(block);
+                }
+            }
+            if !pending.is_empty() {
+                return Err(LlmError::new(
+                    "DeepSeek Messages tool calls need immediate results",
+                    "INVALID_REQUEST",
+                ));
+            }
+            results.extend(ordinary);
+            *content = results;
+        }
+    }
+    if !pending.is_empty() {
+        return Err(LlmError::new(
+            "DeepSeek Messages history ends with unresolved tools",
+            "INVALID_REQUEST",
+        ));
+    }
+    Ok(())
 }
 
 pub fn has_tool_changes(body: &Value) -> bool {
-    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    msgs.iter().any(|m| {
-        m.get("content")
-            .and_then(|c| c.as_array())
-            .is_some_and(|blocks| {
-                blocks.iter().any(|b| {
-                    matches!(
-                        b.get("type").and_then(|t| t.as_str()),
-                        Some("tool_addition" | "tool_removal")
-                    )
-                })
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            matches!(
+                                block.get("type").and_then(Value::as_str),
+                                Some("tool_addition" | "tool_removal")
+                            )
+                        })
+                    })
             })
-    })
+        })
 }
 
-pub fn serialize(options: &GenerateOptions, default_max_tokens: u32) -> Result<Value, LlmError> {
+/// Serialize one complete DeepSeek Messages request.
+pub fn serialize(
+    options: &GenerateOptions,
+    connection: &DeepSeekConnectionOptions,
+    prepared: &PreparedImages,
+) -> Result<Value, LlmError> {
+    let model = connection
+        .models
+        .iter()
+        .find(|entry| entry.id == options.model);
+    let in_history =
+        model.and_then(|entry| entry.system_prompt_update) == Some(SystemPromptUpdate::InHistory);
     let mut messages: Vec<Value> = Vec::new();
     let mut system_parts: Vec<String> = Vec::new();
-    if let Some(ref sys) = options.system
-        && !sys.trim().is_empty() {
-            system_parts.push(sys.clone());
-        }
-
+    if let Some(system) = &options.system
+        && !system.is_empty()
+    {
+        system_parts.push(system.clone());
+    }
     let mut pending_system_updates: Vec<Value> = Vec::new();
-    let flush_system_updates = |msgs: &mut Vec<Value>, updates: &mut Vec<Value>| -> Result<(), LlmError> {
+    let flush_system_updates = |messages: &mut Vec<Value>, updates: &mut Vec<Value>| {
         if updates.is_empty() {
             return Ok(());
         }
-        if msgs.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) != Some("user") {
+        if messages
+            .last()
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            != Some("user")
+        {
             return Err(LlmError::new(
                 "DeepSeek Messages cannot represent system update without a preceding user or tool-result turn",
                 "UNSUPPORTED_CONTENT",
             ));
         }
-        msgs.append(updates);
+        messages.append(updates);
         Ok(())
     };
 
-    for msg in &options.messages {
-        match msg {
-            RequestMessage::Durable(m) => match m {
-                dsh_llm::Message::System(sm) => {
-                    let t = extract_text_content(&sm.content, "\n\n", true);
-                    if !t.is_empty() {
-                        if !messages.is_empty() && options.model == "deepseek-flash" {
-                            pending_system_updates.push(json!({
-                                "role": "system",
-                                "content": [{ "type": "text", "text": t }],
+    for request in &prepared.messages {
+        if request.content().iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
+            )
+        }) && !matches!(request, RequestMessage::Durable(Message::Developer(_)))
+        {
+            return Err(unsupported("tool-change blocks outside developer messages"));
+        }
+        match request {
+            RequestMessage::Durable(Message::System(message)) => {
+                if message
+                    .content
+                    .iter()
+                    .any(|block| !matches!(block, ContentBlock::Text { .. }))
+                {
+                    return Err(unsupported("non-text system message"));
+                }
+                let text = extract_text_content(&message.content, "\n\n", true);
+                if text.is_empty() {
+                    continue;
+                }
+                if in_history && !messages.is_empty() {
+                    pending_system_updates.push(json!({
+                        "role": "system",
+                        "content": [{ "type": "text", "text": text }],
+                    }));
+                } else {
+                    system_parts.push(text);
+                }
+            }
+            RequestMessage::Durable(Message::Developer(message)) => {
+                let mut blocks = Vec::new();
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::Text { .. } => {}
+                        ContentBlock::ToolAddition { tool_name } => {
+                            blocks.push(json!({
+                                "type": "tool_addition",
+                                "tool": { "type": "tool_reference", "name": tool_name },
                             }));
-                        } else {
-                            system_parts.push(t);
+                        }
+                        ContentBlock::ToolRemoval { tool_name } => {
+                            blocks.push(json!({
+                                "type": "tool_removal",
+                                "tool": { "type": "tool_reference", "name": tool_name },
+                            }));
+                        }
+                        other => {
+                            return Err(unsupported(format!(
+                                "developer content {}",
+                                block_type(other)
+                            )));
                         }
                     }
                 }
-                dsh_llm::Message::Developer(dm) => {
-                    let mut blocks = Vec::new();
-                    for b in &dm.content {
-                        match b {
-                            ContentBlock::Text { text } if !text.is_empty() => {
-                                blocks.push(json!({ "type": "text", "text": text }));
-                            }
-                            ContentBlock::ToolAddition { tool_name } => {
-                                blocks.push(json!({
-                                    "type": "tool_addition",
-                                    "tool": { "type": "tool_reference", "name": tool_name }
-                                }));
-                            }
-                            ContentBlock::ToolRemoval { tool_name } => {
-                                blocks.push(json!({
-                                    "type": "tool_removal",
-                                    "tool": { "type": "tool_reference", "name": tool_name }
-                                }));
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !blocks.is_empty() {
-                        pending_system_updates.push(json!({ "role": "system", "content": blocks }));
-                    }
+                if !blocks.is_empty() {
+                    pending_system_updates.push(json!({ "role": "system", "content": blocks }));
                 }
-                dsh_llm::Message::User(um) => {
-                    let blocks = serialize_user_blocks(&um.content);
-                    if !blocks.is_empty() {
-                        push_merged(&mut messages, "user", blocks);
-                    }
+            }
+            RequestMessage::Durable(Message::User(message)) => {
+                let blocks = input_blocks(&message.content, prepared)?;
+                if !blocks.is_empty() {
+                    push_merged(&mut messages, "user", blocks);
                 }
-                dsh_llm::Message::Assistant(am) => {
-                    let blocks = serialize_assistant_blocks(am, &options.model);
-                    if !blocks.is_empty() {
-                        flush_system_updates(&mut messages, &mut pending_system_updates)?;
-                        push_merged(&mut messages, "assistant", blocks);
-                    }
+            }
+            RequestMessage::Durable(Message::Assistant(message)) => {
+                let blocks = assistant_blocks(message, &options.model)?;
+                if !blocks.is_empty() {
+                    flush_system_updates(&mut messages, &mut pending_system_updates)?;
+                    push_merged(&mut messages, "assistant", blocks);
                 }
-                dsh_llm::Message::Tool(tm) => {
-                    let inner = serialize_user_blocks(&tm.content);
-                    let mut tr = json!({
-                        "type": "tool_result",
-                        "tool_use_id": tm.tool_call_id.as_str(),
-                        "content": inner,
-                    });
-                    if tm.is_error == Some(true) {
-                        tr["is_error"] = json!(true);
-                    }
-                    push_merged(&mut messages, "user", vec![tr]);
+            }
+            RequestMessage::Durable(Message::Tool(message)) => {
+                let mut result = json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.as_str(),
+                    "content": input_blocks(&message.content, prepared)?,
+                });
+                if let Some(is_error) = message.is_error {
+                    result["is_error"] = json!(is_error);
                 }
-            },
+                push_merged(&mut messages, "user", vec![result]);
+            }
             RequestMessage::Input(input) => {
-                let blocks = serialize_user_blocks(&input.content);
+                let blocks = input_blocks(&input.content, prepared)?;
                 if !blocks.is_empty() {
                     push_merged(&mut messages, "user", blocks);
                 }
@@ -185,170 +429,376 @@ pub fn serialize(options: &GenerateOptions, default_max_tokens: u32) -> Result<V
         }
     }
     flush_system_updates(&mut messages, &mut pending_system_updates)?;
+    validate_tool_sequence(&mut messages)?;
 
     let effort = options
         .reasoning_effort
-        .as_ref()
-        .map(|r| r.as_str())
-        .unwrap_or("off");
-
+        .clone()
+        .or_else(|| connection.defaults.reasoning_effort.clone())
+        .unwrap_or_else(|| {
+            if connection.defaults.thinking == Some(ThinkingMode::Disabled) {
+                "off".into()
+            } else {
+                "high".into()
+            }
+        });
+    if !matches!(effort.as_str(), "off" | "low" | "high" | "max")
+        || (connection.defaults.thinking == Some(ThinkingMode::Disabled)
+            && effort.as_str() != "off")
+    {
+        return Err(LlmError::new(
+            format!("DeepSeek Messages does not support reasoning effort {effort}"),
+            "UNSUPPORTED_REASONING_EFFORT",
+        ));
+    }
     let mut body = json!({
         "model": options.model,
         "stream": true,
-        "max_tokens": options.max_tokens.unwrap_or(default_max_tokens),
+        "max_tokens": options.max_tokens.or(model.and_then(|entry| entry.max_tokens)).unwrap_or(connection.max_tokens),
         "messages": messages,
+        "thinking": { "type": if effort.as_str() == "off" { "disabled" } else { "enabled" } },
     });
-
-    if effort == "off" {
-        body["thinking"] = json!({ "type": "disabled" });
-    } else {
-        body["thinking"] = json!({ "type": "enabled" });
-        body["output_config"] = json!({ "effort": effort });
+    if effort.as_str() != "off" {
+        body["output_config"] = json!({ "effort": effort.as_str() });
     }
-
     if !system_parts.is_empty() {
         body["system"] = json!(system_parts.join("\n\n"));
     }
-    if let Some(temp) = options.temperature {
-        body["temperature"] = json!(temp);
+    if let Some(temperature) = options.temperature {
+        body["temperature"] = json!(temperature);
     }
-    if let Some(ref stop) = options.stop {
+    if let Some(stop) = &options.stop {
         body["stop_sequences"] = json!(stop);
     }
-    if let Some(ref tools) = options.tools
-        && !tools.is_empty() {
-            let wire_tools: Vec<Value> = tools
+    if let Some(tools) = &options.tools {
+        body["tools"] = json!(
+            tools
                 .iter()
-                .map(|t| {
-                    let mut obj = json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.parameters,
+                .map(|tool| {
+                    let mut wire = json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.parameters,
                     });
-                    if t.defer_loading == Some(true) {
-                        obj["defer_loading"] = json!(true);
+                    if tool.defer_loading == Some(true) {
+                        wire["defer_loading"] = json!(true);
                     }
-                    obj
+                    wire
                 })
-                .collect();
-            body["tools"] = json!(wire_tools);
-        }
-
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(body)
-}
-
-fn push_merged(messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>) {
-    if let Some(last) = messages.last_mut()
-        && last.get("role").and_then(|r| r.as_str()) == Some(role)
-            && let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
-                arr.append(&mut blocks);
-                return;
-            }
-    messages.push(json!({ "role": role, "content": blocks }));
-}
-
-fn serialize_user_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
-    blocks
-        .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } if !text.is_empty() => {
-                Some(json!({ "type": "text", "text": text }))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn serialize_assistant_blocks(am: &AssistantMessage, target_model: &str) -> Vec<Value> {
-    let replay = read_replay(am, target_model);
-    am.content
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, b)| match b {
-            ContentBlock::Text { text } if !text.is_empty() => {
-                Some(json!({ "type": "text", "text": text }))
-            }
-            ContentBlock::Reasoning { text } => {
-                let mut obj = json!({ "type": "thinking", "thinking": text });
-                if let Some(sig) = replay
-                    .as_ref()
-                    .and_then(|r| r.get(idx))
-                    .and_then(|rb| rb.signature.as_ref())
-                {
-                    obj["signature"] = json!(sig);
-                }
-                Some(obj)
-            }
-            ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-            } => {
-                let input: Value = serde_json::from_str::<Value>(arguments)
-                    .ok()
-                    .filter(|v| v.is_object())
-                    .unwrap_or_else(|| json!({}));
-                Some(json!({
-                    "type": "tool_use",
-                    "id": id.as_str(),
-                    "name": name,
-                    "input": input,
-                }))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsh_llm::create_assistant_message;
-    use dsh_util::ReasoningEffortId;
+    use crate::config::resolve_adapter_options;
+    use dsh_llm::{
+        ToolSchema, create_assistant_message, create_developer_message, create_system_message,
+        create_tool_result_message, create_user_message,
+    };
+    use dsh_util::{ReasoningEffortId, ToolCallId};
+    use tokio_util::sync::CancellationToken;
 
-    #[test]
-    fn replay_signature_preserved_only_for_matching_model() {
-        let replay = json!({
-            "response": { "kind": "deepseek-messages", "version": 1, "model": "deepseek-flash" },
-            "blocks": [
-                { "type": "reasoning", "signature": "sig-abc" },
-                { "type": "text" }
-            ]
-        });
-        let am = create_assistant_message(
-            vec![
-                ContentBlock::Reasoning { text: "think".into() },
-                ContentBlock::Text { text: "ans".into() },
-            ],
-            "deepseek-official",
-            "deepseek-flash",
-            Some(replay),
-        );
+    fn connection() -> DeepSeekConnectionOptions {
+        resolve_adapter_options(
+            "https://api.deepseek.com/anthropic".into(),
+            None,
+            None,
+            256_000,
+            None,
+            None,
+            300_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
 
-        let opts = GenerateOptions {
+    fn prepared(messages: Vec<RequestMessage>) -> PreparedImages {
+        PreparedImages {
+            messages,
+            images: Default::default(),
+        }
+    }
+
+    fn body(messages: Vec<RequestMessage>) -> Result<Value, LlmError> {
+        serialize(
+            &options(messages.clone()),
+            &connection(),
+            &prepared(messages),
+        )
+    }
+
+    fn options(messages: Vec<RequestMessage>) -> GenerateOptions {
+        GenerateOptions {
             provider: "deepseek-official".into(),
             model: "deepseek-flash".into(),
-            reasoning_effort: Some(ReasoningEffortId::new("high")),
-            messages: vec![RequestMessage::Durable(dsh_llm::Message::Assistant(
-                am.clone(),
-            ))],
+            reasoning_effort: None,
+            messages,
             system: None,
             tools: None,
             tool_history: None,
             temperature: None,
             max_tokens: None,
             stop: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel: CancellationToken::new(),
             session_id: None,
             purpose: None,
-        };
-        let wire = serialize(&opts, 8192).unwrap();
-        assert_eq!(wire["messages"][0]["content"][0]["signature"], "sig-abc");
+        }
+    }
 
-        // Cross-model request drops native signature cleanly.
-        let mut cross = opts;
-        cross.model = "deepseek-v4-pro".into();
-        let wire2 = serialize(&cross, 8192).unwrap();
-        assert!(wire2["messages"][0]["content"][0].get("signature").is_none());
+    fn user(text: &str) -> RequestMessage {
+        RequestMessage::Durable(Message::User(create_user_message(
+            vec![ContentBlock::Text { text: text.into() }],
+            MessageSource::User,
+        )))
+    }
+
+    fn call(id: &str) -> ContentBlock {
+        ContentBlock::ToolCall {
+            id: ToolCallId::new(id),
+            name: "read".into(),
+            arguments: "{\"path\":\"a\"}".into(),
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> RequestMessage {
+        RequestMessage::Durable(Message::Assistant(create_assistant_message(
+            content,
+            "deepseek-official",
+            "deepseek-flash",
+            None,
+        )))
+    }
+
+    #[test]
+    fn defaults_to_high_thinking_and_preserves_empty_tools() {
+        let mut opts = options(vec![user("hello")]);
+        opts.tools = Some(vec![]);
+        let body = serialize(&opts, &connection(), &prepared(opts.messages.clone())).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["output_config"]["effort"], "high");
+        assert_eq!(body["tools"], json!([]));
+    }
+
+    #[test]
+    fn rejects_unknown_content_and_misplaced_tool_changes() {
+        let unknown = RequestMessage::Durable(Message::User(create_user_message(
+            vec![ContentBlock::Other(
+                json!({ "type": "plugin:note", "text": "x" }),
+            )],
+            MessageSource::User,
+        )));
+        assert_eq!(body(vec![unknown]).unwrap_err().code, "UNSUPPORTED_CONTENT");
+        let misplaced = assistant(vec![ContentBlock::ToolAddition {
+            tool_name: "search".into(),
+        }]);
+        assert_eq!(
+            body(vec![misplaced]).unwrap_err().code,
+            "UNSUPPORTED_CONTENT"
+        );
+    }
+
+    #[test]
+    fn validates_and_reorders_parallel_tool_results() {
+        let messages = vec![
+            user("hello"),
+            assistant(vec![call("a"), call("b")]),
+            user("follow-up"),
+            RequestMessage::Durable(Message::Tool(create_tool_result_message(
+                ToolCallId::new("a"),
+                vec![ContentBlock::Text { text: "one".into() }],
+                false,
+            ))),
+            RequestMessage::Durable(Message::Tool(create_tool_result_message(
+                ToolCallId::new("b"),
+                vec![ContentBlock::Text { text: "two".into() }],
+                true,
+            ))),
+        ];
+        let body = body(messages).unwrap();
+        let content = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "tool_result");
+        assert_eq!(content[0]["tool_use_id"], "a");
+        assert_eq!(content[0]["is_error"], false);
+        assert_eq!(content[1]["is_error"], true);
+        assert_eq!(content[2]["type"], "text");
+    }
+
+    #[test]
+    fn rejects_duplicate_calls_and_non_immediate_results() {
+        let duplicate = assistant(vec![call("a"), call("a")]);
+        assert_eq!(body(vec![duplicate]).unwrap_err().code, "INVALID_REQUEST");
+        let missing_result = vec![
+            assistant(vec![call("a"), call("b")]),
+            RequestMessage::Durable(Message::Tool(create_tool_result_message(
+                ToolCallId::new("a"),
+                vec![],
+                false,
+            ))),
+        ];
+        assert_eq!(body(missing_result).unwrap_err().code, "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn rejects_orphan_result_and_unresolved_call() {
+        let orphan = RequestMessage::Durable(Message::Tool(create_tool_result_message(
+            ToolCallId::new("missing"),
+            vec![],
+            false,
+        )));
+        assert_eq!(body(vec![orphan]).unwrap_err().code, "INVALID_REQUEST");
+        assert_eq!(
+            body(vec![assistant(vec![call("a")])]).unwrap_err().code,
+            "INVALID_REQUEST"
+        );
+    }
+
+    #[test]
+    fn native_system_updates_flush_before_assistant_not_empty_assistant() {
+        let messages = vec![
+            user("first"),
+            RequestMessage::Durable(Message::System(create_system_message("updated"))),
+            assistant(vec![ContentBlock::Text {
+                text: String::new(),
+            }]),
+            user("second"),
+            assistant(vec![ContentBlock::Text {
+                text: "answer".into(),
+            }]),
+        ];
+        let body = body(messages).unwrap();
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][1]["role"], "system");
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn explicit_off_and_invalid_effort_are_distinct() {
+        let mut opts = options(vec![user("hello")]);
+        opts.reasoning_effort = Some(ReasoningEffortId::new("off"));
+        let body = serialize(&opts, &connection(), &prepared(opts.messages.clone())).unwrap();
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("output_config").is_none());
+        opts.reasoning_effort = Some(ReasoningEffortId::new("medium"));
+        assert_eq!(
+            serialize(&opts, &connection(), &prepared(opts.messages.clone()))
+                .unwrap_err()
+                .code,
+            "UNSUPPORTED_REASONING_EFFORT"
+        );
+    }
+
+    #[test]
+    fn replay_signature_preserved_only_for_matching_model() {
+        let replay = json!({
+            "response": { "kind": "deepseek-messages", "version": 1, "model": "deepseek-flash" },
+            "blocks": [{ "type": "reasoning", "signature": "sig" }, { "type": "text" }],
+        });
+        let message = create_assistant_message(
+            vec![
+                ContentBlock::Reasoning {
+                    text: "think".into(),
+                },
+                ContentBlock::Text {
+                    text: "answer".into(),
+                },
+            ],
+            "deepseek-official",
+            "deepseek-flash",
+            Some(replay),
+        );
+        let body = body(vec![RequestMessage::Durable(Message::Assistant(
+            message.clone(),
+        ))])
+        .unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["signature"], "sig");
+        let mut opts = options(vec![RequestMessage::Durable(Message::Assistant(message))]);
+        opts.model = "deepseek-v4-pro".into();
+        assert!(
+            serialize(&opts, &connection(), &prepared(opts.messages.clone())).unwrap()["messages"]
+                [0]["content"][0]
+                .get("signature")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn model_specific_max_tokens_wins_over_connection_default() {
+        let mut models = crate::config::default_models();
+        models[0].max_tokens = Some(1234);
+        let connection = resolve_adapter_options(
+            "https://api.deepseek.com/anthropic".into(),
+            None,
+            None,
+            256_000,
+            None,
+            Some(models),
+            300_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let options = options(vec![user("hello")]);
+        let body = serialize(&options, &connection, &prepared(options.messages.clone())).unwrap();
+        assert_eq!(body["max_tokens"], 1234);
+    }
+
+    #[test]
+    fn developer_changes_map_after_preceding_user() {
+        let developer = create_developer_message(
+            vec![
+                ContentBlock::ToolAddition {
+                    tool_name: "search".into(),
+                },
+                ContentBlock::ToolRemoval {
+                    tool_name: "fetch".into(),
+                },
+                ContentBlock::Text {
+                    text: "switch".into(),
+                },
+            ],
+            MessageSource::Other(json!({ "kind": "tool-registry" })),
+        );
+        let body = body(vec![
+            user("hello"),
+            RequestMessage::Durable(Message::Developer(developer)),
+            assistant(vec![call("a")]),
+            RequestMessage::Durable(Message::Tool(create_tool_result_message(
+                ToolCallId::new("a"),
+                vec![],
+                false,
+            ))),
+        ])
+        .unwrap();
+        assert_eq!(body["messages"][1]["role"], "system");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_addition");
+        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_removal");
+    }
+
+    #[test]
+    fn tool_schema_keeps_defer_loading() {
+        let mut opts = options(vec![user("hello")]);
+        opts.tools = Some(vec![ToolSchema {
+            name: "search".into(),
+            description: "Search".into(),
+            parameters: json!({}),
+            defer_loading: Some(true),
+        }]);
+        assert_eq!(
+            serialize(&opts, &connection(), &prepared(opts.messages.clone())).unwrap()["tools"][0]
+                ["defer_loading"],
+            true
+        );
     }
 }

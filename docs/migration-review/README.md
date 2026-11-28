@@ -10,6 +10,7 @@
 | [03 会话与持久化计划](03-session-durability.md) | 会话并发、SQLite 写入确认、JSONL 迁移、检索与回滚 |
 | [04 启动配置与协议计划](04-profile-and-protocol-parity.md) | 官方 Profile、SDK、ACP 和 Web 客户端的对齐与分批交付 |
 | [05 验证、性能与发布计划](05-verification-and-release.md) | 工具链、差分验证、内存基线、PGO 与 WSL 发布门槛 |
+| [06 模型输入输出分布对齐复审](06-model-facing-parity-audit.md) | 工具结果、DeepSeek Wire、动态 Prompt、SDK/Web/插件与 Linux/WSL 的优先审计 |
 
 建议首批以 **Headless + SDK 的本地可验证版本** 为目标。先固定基线和会话数据契约，再做 SDK 进程互通。随后按实际需求选择 ACP 或 Web 作为下一个交付切片。若 Web 替换现有客户端是首要目标，应把 Web 附件与真实客户端流程移入首批，仍以会话写入和启动配置的门槛为前置。
 

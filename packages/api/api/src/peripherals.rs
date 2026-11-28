@@ -4,16 +4,13 @@
 //! and host boot-time helper namespaces).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use dsh_agent::{AgentDefaultModelService, AgentRegistry, ModelSelection};
 use dsh_boot::{ConfigEditorService, EntryOptions};
 use dsh_commands::CommandsService;
-use dsh_connectors::CliAccountsService;
+use dsh_connectors::ConnectorAccountsService;
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_gateway::{
-    RemoteAccessResource, RemoteAccessService, RpcFailure, TypertGatewayService,
-};
+use dsh_gateway::{RemoteAccessResource, RemoteAccessService, RpcFailure, TypertGatewayService};
 use dsh_goal::GoalService;
 use dsh_host::PluginInventoryService;
 use dsh_interaction::{UserQuestionAnswer, UserQuestionsService};
@@ -50,8 +47,16 @@ fn require_arg_str(params: &Value, idx: usize, keys: &[&str]) -> Result<String, 
         .and_then(|v| {
             v.as_str()
                 .map(|s| s.trim().to_string())
-                .or_else(|| v.get("id").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
-                .or_else(|| v.get("sessionId").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+                .or_else(|| {
+                    v.get("id")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .or_else(|| {
+                    v.get("sessionId")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                })
         })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -85,7 +90,10 @@ fn check_session_access(ctx: &Context, sid: &str, method: &str) -> Result<(), Rp
     Ok(())
 }
 
-async fn resolve_session_or_resume(ctx: &Context, sid_str: &str) -> Result<Arc<Session>, RpcFailure> {
+async fn resolve_session_or_resume(
+    ctx: &Context,
+    sid_str: &str,
+) -> Result<Arc<Session>, RpcFailure> {
     let store = get_service::<SessionStore>(ctx, "sessions")
         .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
     let sid = SessionId::new(sid_str.to_string());
@@ -121,11 +129,7 @@ impl Plugin for WebPeripheralsPlugin {
         "web-peripherals"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             register_peripherals(ctx, &gateway);
@@ -230,7 +234,8 @@ fn register_presets(ctx: &Context, gateway: &Arc<TypertGatewayService>) {
         gateway.register_rpc("permissionPresets/catalog", move |_| {
             let ctx_c = ctx_c.clone();
             Box::pin(async move {
-                let Some(svc) = get_service::<PermissionPresetsService>(&ctx_c, "permissionPresets")
+                let Some(svc) =
+                    get_service::<PermissionPresetsService>(&ctx_c, "permissionPresets")
                 else {
                     return Ok(json!({
                         "options": [],
@@ -416,7 +421,8 @@ fn register_commands_and_skills(ctx: &Context, gateway: &Arc<TypertGatewayServic
                 };
                 let target_ctx = if let Some(sid) =
                     arg_or_key(&params, 0, &["sessionId", "agent"]).and_then(|v| v.as_str())
-                    && let Some(presets) = get_service::<AgentPresetRegistry>(&ctx_c, "agentPresets")
+                    && let Some(presets) =
+                        get_service::<AgentPresetRegistry>(&ctx_c, "agentPresets")
                     && let Some(store) = get_service::<SessionStore>(&ctx_c, "sessions")
                     && let Some(sess) = store.get(&SessionId::new(sid.to_string()))
                 {
@@ -447,16 +453,14 @@ fn register_commands_and_skills(ctx: &Context, gateway: &Arc<TypertGatewayServic
                 let agent = match agents.get(&sid_typed) {
                     Some(a) => a,
                     None => {
-                        let selection = get_service::<AgentDefaultModelService>(
-                            &ctx_c,
-                            "agentDefaultModel",
-                        )
-                        .map(|d| d.selection.clone())
-                        .unwrap_or(ModelSelection {
-                            provider: "deepseek-official".to_string(),
-                            model: "deepseek-flash".to_string(),
-                            reasoning_effort: None,
-                        });
+                        let selection =
+                            get_service::<AgentDefaultModelService>(&ctx_c, "agentDefaultModel")
+                                .map(|d| d.selection.clone())
+                                .unwrap_or(ModelSelection {
+                                    provider: "deepseek-official".to_string(),
+                                    model: "deepseek-flash".to_string(),
+                                    reasoning_effort: None,
+                                });
                         agents
                             .create(session.clone(), selection)
                             .await
@@ -566,7 +570,9 @@ fn register_goals_and_questions(ctx: &Context, gateway: &Arc<TypertGatewayServic
                     .get("revision")
                     .or_else(|| params.get("revision"))
                     .and_then(|v| v.as_u64())
-                    .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing goal revision"))?;
+                    .ok_or_else(|| {
+                        RpcFailure::new("gateway/bad-request", "missing goal revision")
+                    })?;
                 let req = arg_or_key(&params, 2, &["request"]).unwrap_or(&params);
                 let objective = req.get("objective").and_then(|v| v.as_str());
                 let max_rounds = req.get("maxGoalRounds").and_then(|v| v.as_u64());
@@ -609,7 +615,9 @@ fn register_goals_and_questions(ctx: &Context, gateway: &Arc<TypertGatewayServic
                     .get("revision")
                     .or_else(|| params.get("revision"))
                     .and_then(|v| v.as_u64())
-                    .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing goal revision"))?;
+                    .ok_or_else(|| {
+                        RpcFailure::new("gateway/bad-request", "missing goal revision")
+                    })?;
                 let session = resolve_live_session(&ctx_c, &sid)?;
                 match op {
                     0 => {
@@ -621,7 +629,9 @@ fn register_goals_and_questions(ctx: &Context, gateway: &Arc<TypertGatewayServic
                         Ok(serde_json::to_value(goal).unwrap_or(Value::Null))
                     }
                     1 => {
-                        let goal = svc.resume(&session, goal_id, rev).map_err(goal_err_to_rpc)?;
+                        let goal = svc
+                            .resume(&session, goal_id, rev)
+                            .map_err(goal_err_to_rpc)?;
                         gw.emit_remote_event(
                             "goal/activation-changed",
                             json!({ "sessionId": sid, "goal": goal }),
@@ -659,9 +669,8 @@ fn register_goals_and_questions(ctx: &Context, gateway: &Arc<TypertGatewayServic
                 let uq = get_service::<UserQuestionsService>(&ctx_c, "userQuestions")
                     .ok_or_else(|| RpcFailure::new("unavailable", "userQuestions not mounted"))?;
                 let qid = require_arg_str(&params, 1, &["questionId", "callId"])?;
-                let ans_val = arg_or_key(&params, 2, &["answers", "answer"]).ok_or_else(|| {
-                    RpcFailure::new("gateway/bad-request", "missing answers")
-                })?;
+                let ans_val = arg_or_key(&params, 2, &["answers", "answer"])
+                    .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing answers"))?;
                 let answers: Vec<UserQuestionAnswer> = if ans_val.is_array() {
                     serde_json::from_value(ans_val.clone())
                         .map_err(|e| RpcFailure::new("gateway/bad-request", e.to_string()))?
@@ -700,7 +709,11 @@ fn build_bundle_list(ctx: &Context) -> Value {
         .into_iter()
         .map(|e| {
             let id = e.id.or(e.name.clone()).unwrap_or_default();
-            let is_disabled = e.disabled.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_disabled = e
+                .disabled
+                .as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             json!({
                 "id": id,
                 "name": e.name.unwrap_or_else(|| id.clone()),
@@ -712,6 +725,16 @@ fn build_bundle_list(ctx: &Context) -> Value {
     Value::Array(list)
 }
 
+fn connector_rpc_error(error: anyhow::Error) -> RpcFailure {
+    let message = error.to_string();
+    let code = if message.contains("not registered") || message.contains("no page operation") {
+        "gateway/bad-request"
+    } else {
+        "connectorAccounts/failed"
+    };
+    RpcFailure::new(code, message)
+}
+
 fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatewayService>) {
     {
         let ctx_c = ctx.clone();
@@ -719,43 +742,22 @@ fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatew
             let ctx_c = ctx_c.clone();
             Box::pin(async move {
                 ensure_owner_if_present(&ctx_c)?;
-                let snapshot = || -> Value {
-                    let items: Vec<Value> = get_service::<CliAccountsService>(&ctx_c, "cliAccounts")
-                        .map(|svc| {
-                            svc.list()
-                                .into_iter()
-                                .map(|a| {
-                                    json!({
-                                        "key": a.name,
-                                        "product": a.product,
-                                        "program": a.program,
-                                        "ready": a.ready,
-                                        "packageName": a.package_name,
-                                        "operations": [],
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({ "accounts": items })
-                };
-                let mut last = snapshot();
-                if out_tx.send(last.clone()).is_err() {
+                let Some(service) =
+                    get_service::<ConnectorAccountsService>(&ctx_c, "connectorAccounts")
+                else {
+                    let _ = out_tx.send(json!({ "accounts": [] }));
+                    cancel.cancelled().await;
                     return Ok(());
-                }
-                let mut interval = tokio::time::interval(Duration::from_secs(2));
+                };
+                let mut subscription = service.subscribe();
                 loop {
+                    let snapshot = subscription.receiver.borrow().clone();
+                    if out_tx.send(snapshot).is_err() {
+                        break;
+                    }
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            let next = snapshot();
-                            if next != last {
-                                last = next.clone();
-                                if out_tx.send(next).is_err() {
-                                    break;
-                                }
-                            }
-                        }
+                        _ = subscription.receiver.changed() => {}
                     }
                 }
                 Ok(())
@@ -769,19 +771,37 @@ fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatew
             let ctx_c = ctx_c.clone();
             Box::pin(async move {
                 ensure_owner_if_present(&ctx_c)?;
+                let service = get_service::<ConnectorAccountsService>(&ctx_c, "connectorAccounts")
+                    .ok_or_else(|| {
+                        RpcFailure::new("unavailable", "connectorAccounts not mounted")
+                    })?;
                 let key = require_arg_str(&params, 0, &["key"])?;
-                let _op = require_arg_str(&params, 1, &["operation"])?;
-                Ok(Value::String(format!("conn-op-{key}")))
+                let operation = require_arg_str(&params, 1, &["operation"])?;
+                let id = service
+                    .start(&key, &operation)
+                    .await
+                    .map_err(connector_rpc_error)?;
+                Ok(Value::String(id))
             })
         });
     }
 
     {
         let ctx_c = ctx.clone();
-        gateway.register_rpc("connectorAccounts/cancel", move |_params| {
+        gateway.register_rpc("connectorAccounts/cancel", move |params| {
             let ctx_c = ctx_c.clone();
             Box::pin(async move {
                 ensure_owner_if_present(&ctx_c)?;
+                let service = get_service::<ConnectorAccountsService>(&ctx_c, "connectorAccounts")
+                    .ok_or_else(|| {
+                        RpcFailure::new("unavailable", "connectorAccounts not mounted")
+                    })?;
+                let key = require_arg_str(&params, 0, &["key"])?;
+                let id = require_arg_str(&params, 1, &["id", "operationId"])?;
+                service
+                    .cancel(&key, &id)
+                    .await
+                    .map_err(connector_rpc_error)?;
                 Ok(Value::Null)
             })
         });
@@ -822,7 +842,8 @@ fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatew
             let ctx_c = ctx_c.clone();
             Box::pin(async move {
                 ensure_owner_if_present(&ctx_c)?;
-                if let Some(inv) = get_service::<PluginInventoryService>(&ctx_c, "pluginInventory") {
+                if let Some(inv) = get_service::<PluginInventoryService>(&ctx_c, "pluginInventory")
+                {
                     return Ok(json!(inv.snapshot().runtime_entries));
                 }
                 if let Some(rt) = get_service::<PluginRuntimeService>(&ctx_c, "pluginRuntime") {
@@ -846,7 +867,9 @@ fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatew
                 let enabled = arg_or_key(&params, 1, &["enabled"])
                     .and_then(|v| v.as_bool())
                     .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing enabled"))?;
-                if !is_bundle && let Some(rt) = get_service::<PluginRuntimeService>(&ctx_c, "pluginRuntime") {
+                if !is_bundle
+                    && let Some(rt) = get_service::<PluginRuntimeService>(&ctx_c, "pluginRuntime")
+                {
                     let exists = rt.list_plugins().iter().any(|p| p.id == id);
                     if exists {
                         if enabled {
@@ -902,12 +925,15 @@ fn register_connectors_plugins_and_host(ctx: &Context, gateway: &Arc<TypertGatew
         gateway.register_rpc("productAnalytics/report", move |_| {
             Box::pin(async move { Ok(Value::Null) })
         });
-        gateway.register_stream("productAnalytics/watchPolicy", move |_params, out, cancel| {
-            Box::pin(async move {
-                let _ = out.send(Value::Bool(false));
-                cancel.cancelled().await;
-                Ok(())
-            })
-        });
+        gateway.register_stream(
+            "productAnalytics/watchPolicy",
+            move |_params, out, cancel| {
+                Box::pin(async move {
+                    let _ = out.send(Value::Bool(false));
+                    cancel.cancelled().await;
+                    Ok(())
+                })
+            },
+        );
     }
 }

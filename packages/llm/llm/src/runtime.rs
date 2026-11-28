@@ -8,6 +8,7 @@ use dsh_cordis::{BoxFuture, Context, Disposer};
 use futures::Stream;
 use parking_lot::RwLock;
 
+use crate::content::project_tool_updates;
 use crate::types::{
     GenerateOptions, LlmError, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo,
     ResolvedRetryPolicy, StreamChunk,
@@ -107,8 +108,19 @@ impl LlmRuntime {
             )
         })?;
         self.ctx
-            .waterfall("llm/stream", options, move |opts| {
-                Box::pin(async move { adapter.stream(opts).await })
+            .waterfall("llm/stream", options, move |mut opts| {
+                Box::pin(async move {
+                    let model = adapter.resolve_model(&opts.model).await?;
+                    let projected = project_tool_updates(
+                        &opts.messages,
+                        opts.tools.as_deref(),
+                        model.tool_update,
+                        opts.tool_history.as_ref(),
+                    );
+                    opts.messages = projected.messages;
+                    opts.tools = projected.tools;
+                    adapter.stream(opts).await
+                })
             })
             .await
     }

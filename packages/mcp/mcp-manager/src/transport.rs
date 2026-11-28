@@ -61,6 +61,7 @@ pub struct McpClient {
     inner: TransportInner,
     tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     server_name: String,
+    instructions: Mutex<Option<String>>,
 }
 
 impl McpClient {
@@ -149,15 +150,13 @@ impl McpClient {
             },
             tools_changed_tx,
             server_name: server_name.to_string(),
+            instructions: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
     }
 
-    pub async fn connect_http(
-        url: &str,
-        headers: HashMap<String, String>,
-    ) -> anyhow::Result<Self> {
+    pub async fn connect_http(url: &str, headers: HashMap<String, String>) -> anyhow::Result<Self> {
         Self::connect_http_named("", url, headers, None).await
     }
 
@@ -177,13 +176,14 @@ impl McpClient {
             },
             tools_changed_tx,
             server_name: server_name.to_string(),
+            instructions: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
     }
 
     async fn initialize(&self) -> anyhow::Result<()> {
-        let _ = self
+        let result = self
             .request(
                 "initialize",
                 json!({
@@ -196,8 +196,19 @@ impl McpClient {
                 }),
             )
             .await?;
+        let instructions = result
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim_end)
+            .filter(|text| !text.is_empty())
+            .map(ToString::to_string);
+        *self.instructions.lock().await = instructions;
         let _ = self.notify("notifications/initialized", json!({})).await;
         Ok(())
+    }
+
+    pub async fn instructions(&self) -> String {
+        self.instructions.lock().await.clone().unwrap_or_default()
     }
 
     pub async fn list_tools(&self) -> anyhow::Result<Vec<McpRemoteTool>> {
@@ -239,7 +250,10 @@ impl McpClient {
         .await
     }
 
-    pub async fn list_resources(&self, cursor: Option<&str>) -> anyhow::Result<(Vec<McpResource>, Option<String>)> {
+    pub async fn list_resources(
+        &self,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<(Vec<McpResource>, Option<String>)> {
         let params = match cursor {
             Some(c) if !c.is_empty() => json!({ "cursor": c }),
             _ => json!({}),

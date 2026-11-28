@@ -1,7 +1,10 @@
 //! Subprocess execution with process-tree termination, managed `DSH_*` shell
 //! environment (`ctx.shellEnv`), and background job registry (`ctx.jobs` + `tool-jobs`).
 
+pub mod capture;
 pub mod job;
+#[cfg(target_os = "linux")]
+pub mod process_tree;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -58,7 +61,11 @@ pub async fn kill_process_tree(pid: u32) {
             .status()
             .await;
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        process_tree::terminate_process_tree(pid, Duration::from_millis(250)).await;
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let _ = Command::new("kill")
             .args(["-KILL", &format!("-{pid}")])
@@ -356,6 +363,10 @@ impl JobsService {
         }
     }
 
+    pub fn remove(&self, id: &str) -> bool {
+        self.jobs.write().remove(id).is_some()
+    }
+
     pub fn list(&self) -> Vec<JobSummary> {
         self.jobs
             .read()
@@ -456,7 +467,9 @@ impl ToolDefinition for JobOutputTool {
         ToolSchema {
             defer_loading: None,
             name: "job_output".into(),
-            description: "Read incremental output from a background job, optionally waiting up to wait_ms.".into(),
+            description:
+                "Read incremental output from a background job, optionally waiting up to wait_ms."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -584,10 +597,7 @@ mod tests {
         let cwd = std::env::temp_dir();
 
         #[cfg(target_os = "windows")]
-        let (prog, args) = (
-            "cmd",
-            vec!["/C".into(), "echo hello_from_job".into()],
-        );
+        let (prog, args) = ("cmd", vec!["/C".into(), "echo hello_from_job".into()]);
         #[cfg(not(target_os = "windows"))]
         let (prog, args) = ("sh", vec!["-c".into(), "echo hello_from_job".into()]);
 

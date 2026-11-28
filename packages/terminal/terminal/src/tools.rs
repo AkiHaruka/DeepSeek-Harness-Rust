@@ -11,13 +11,18 @@ use dsh_session::SessionStore;
 use dsh_subprocess::JobsService;
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
-use dsh_util::SessionId;
+use dsh_util::{SessionId, ToolCallId};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncRead;
 
-use crate::{TerminalSendOutcome, TerminalSessionService};
+use crate::{TerminalInfo, TerminalSendOutcome, TerminalSessionService};
+
+#[path = "render.rs"]
+mod render;
+
+use render::{RenderSession, RenderStatus};
 
 const DEFAULT_SEND_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_MAX_RESULT_BYTES: usize = 256 * 1024;
@@ -125,17 +130,23 @@ impl Plugin for ToolTerminalPlugin {
     }
 }
 
-fn bound_text(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
+fn terminal_err_text(call_id: ToolCallId, message: impl Into<String>) -> ToolExecutionResult {
+    let message = message.into();
+    ToolExecutionResult::err_text(
+        call_id,
+        render::bound_terminal_text(&message, DEFAULT_MAX_RESULT_BYTES),
+    )
+}
+
+fn status_for_info(info: &TerminalInfo) -> RenderStatus {
+    if info.exited {
+        RenderStatus::Exited {
+            exit_code: info.exit_code,
+            signal: info.signal.clone(),
+        }
+    } else {
+        RenderStatus::Running
     }
-    let start = text.len().saturating_sub(max_bytes);
-    let safe_start = text
-        .char_indices()
-        .find(|(idx, _)| *idx >= start)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len());
-    format!("...[truncated]\n{}", &text[safe_start..])
 }
 
 struct TerminalOpenTool {
@@ -169,7 +180,7 @@ impl ToolDefinition for TerminalOpenTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("shell");
             if kind != "shell" && kind != "pwsh" && kind != "bash" {
-                return ToolExecutionResult::err_text(
+                return terminal_err_text(
                     exec.call_id.clone(),
                     format!("Unknown terminal backend type {kind:?}; expected \"shell\""),
                 );
@@ -189,7 +200,7 @@ impl ToolDefinition for TerminalOpenTool {
                         match wd.resolve_path(&base_cwd, raw) {
                             Ok(p) => p,
                             Err(e) => {
-                                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                                return terminal_err_text(exec.call_id.clone(), e.to_string());
                             }
                         }
                     } else {
@@ -202,7 +213,7 @@ impl ToolDefinition for TerminalOpenTool {
             if let Some(sp) = self.ctx.get::<SandboxPolicyService>() {
                 let policy = sp.resolve(session.as_deref(), None);
                 if policy.mode == SandboxMode::ReadOnly {
-                    return ToolExecutionResult::err_text(
+                    return terminal_err_text(
                         exec.call_id.clone(),
                         "terminal_open denied under read-only sandbox mode; escalate permission or use read tools",
                     );
@@ -227,31 +238,32 @@ impl ToolDefinition for TerminalOpenTool {
                 shell: shell_arg,
             }) {
                 Ok(info) => {
+                    #[cfg(target_os = "linux")]
+                    if matches!(kind, "shell" | "bash")
+                        && let Err(error) = self.terminals.wait_ready(&info.id, 10_000).await
+                    {
+                        let _ = self.terminals.close(&info.id).await;
+                        return terminal_err_text(exec.call_id.clone(), error.to_string());
+                    }
                     self.ownership.register(
                         info.id.clone(),
                         exec.session_id.clone(),
                         name.clone(),
                         kind.to_string(),
                     );
-                    let snap = json!({
-                        "sessionId": info.id,
-                        "name": name,
-                        "type": kind,
-                        "pid": info.pid,
-                        "cwd": info.cwd,
-                        "status": if info.exited {
-                            json!({ "kind": "exited", "exitCode": info.exit_code, "signal": Value::Null })
-                        } else {
-                            json!({ "kind": "running" })
-                        },
-                        "motd": ""
-                    });
+                    let session = RenderSession {
+                        session_id: info.id.clone(),
+                        name: name.clone(),
+                        kind: kind.to_string(),
+                        pid: info.pid,
+                        status: status_for_info(&info),
+                    };
                     ToolExecutionResult::ok_text(
                         exec.call_id.clone(),
-                        serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                        render::render_spawn(&session, "", DEFAULT_MAX_RESULT_BYTES),
                     )
                 }
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
@@ -286,13 +298,13 @@ impl ToolDefinition for TerminalSendTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Some(tid) = exec.arguments.get("sessionId").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "sessionId is required");
+                return terminal_err_text(exec.call_id.clone(), "sessionId is required");
             };
             let Some(text) = exec.arguments.get("text").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "text is required");
+                return terminal_err_text(exec.call_id.clone(), "text is required");
             };
             if let Err(e) = self.ownership.verify_owner(tid, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                return terminal_err_text(exec.call_id.clone(), e.to_string());
             }
             let submit = exec
                 .arguments
@@ -312,7 +324,7 @@ impl ToolDefinition for TerminalSendTool {
 
             if run_in_bg {
                 let Some(jobs) = self.ctx.get::<JobsService>() else {
-                    return ToolExecutionResult::err_text(
+                    return terminal_err_text(
                         exec.call_id.clone(),
                         "background terminal sends require jobs service",
                     );
@@ -329,12 +341,21 @@ impl ToolDefinition for TerminalSendTool {
                     use tokio::io::AsyncWriteExt;
                     match res {
                         Ok(out) => {
-                            let _ = tx.write_all(out.viewport.as_bytes()).await;
+                            let rendered = render::render_send_read(
+                                &out.viewport,
+                                out.viewport.len() > DEFAULT_MAX_RESULT_BYTES,
+                                DEFAULT_MAX_RESULT_BYTES,
+                            );
+                            let _ = tx.write_all(rendered.as_bytes()).await;
                             let _ = tx.shutdown().await;
                             out.exit_code.or(Some(0))
                         }
                         Err(e) => {
-                            let _ = tx.write_all(e.to_string().as_bytes()).await;
+                            let rendered = render::bound_terminal_text(
+                                &e.to_string(),
+                                DEFAULT_MAX_RESULT_BYTES,
+                            );
+                            let _ = tx.write_all(rendered.as_bytes()).await;
                             let _ = tx.shutdown().await;
                             Some(1)
                         }
@@ -353,36 +374,41 @@ impl ToolDefinition for TerminalSendTool {
                 );
                 return ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    json!({ "kind": "background", "jobId": job_id }).to_string(),
+                    render::bound_terminal_text(
+                        &format!("started background job {job_id}"),
+                        DEFAULT_MAX_RESULT_BYTES,
+                    ),
                 );
             }
 
             let res: anyhow::Result<TerminalSendOutcome> = tokio::select! {
                 _ = exec.cancel.cancelled() => {
-                    return ToolExecutionResult::err_text(exec.call_id.clone(), "terminal send aborted");
+                    return terminal_err_text(exec.call_id.clone(), "terminal send aborted");
                 }
                 r = self.terminals.send_and_wait(tid, text, submit, timeout_ms) => r,
             };
             match res {
                 Ok(out) => {
                     let status = if out.exited {
-                        json!({ "kind": "exited", "exitCode": out.exit_code, "signal": Value::Null })
+                        RenderStatus::Exited {
+                            exit_code: out.exit_code,
+                            signal: out.signal,
+                        }
                     } else {
-                        json!({ "kind": "running" })
+                        RenderStatus::Running
                     };
-                    let val = json!({
-                        "kind": "foreground",
-                        "viewport": bound_text(&out.viewport, DEFAULT_MAX_RESULT_BYTES),
-                        "waitReason": out.wait_reason,
-                        "sessionStatus": status,
-                        "truncated": out.viewport.len() > DEFAULT_MAX_RESULT_BYTES
-                    });
                     ToolExecutionResult::ok_text(
                         exec.call_id.clone(),
-                        serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        render::render_send(
+                            &out.viewport,
+                            &out.wait_reason,
+                            &status,
+                            out.viewport.len() > DEFAULT_MAX_RESULT_BYTES,
+                            DEFAULT_MAX_RESULT_BYTES,
+                        ),
                     )
                 }
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
@@ -414,10 +440,10 @@ impl ToolDefinition for TerminalReadTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Some(tid) = exec.arguments.get("sessionId").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "sessionId is required");
+                return terminal_err_text(exec.call_id.clone(), "sessionId is required");
             };
             if let Err(e) = self.ownership.verify_owner(tid, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                return terminal_err_text(exec.call_id.clone(), e.to_string());
             }
             let offset = exec
                 .arguments
@@ -432,9 +458,16 @@ impl ToolDefinition for TerminalReadTool {
             match self.terminals.read_page(tid, offset, count) {
                 Ok(page) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&page).unwrap_or_default(),
+                    render::render_read(
+                        &page.text,
+                        page.total_lines,
+                        page.line_begin,
+                        page.line_end,
+                        page.truncated,
+                        DEFAULT_MAX_RESULT_BYTES,
+                    ),
                 ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
@@ -465,20 +498,24 @@ impl ToolDefinition for TerminalSignalTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Some(tid) = exec.arguments.get("sessionId").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "sessionId is required");
+                return terminal_err_text(exec.call_id.clone(), "sessionId is required");
             };
             let Some(sig) = exec.arguments.get("signal").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "signal is required");
+                return terminal_err_text(exec.call_id.clone(), "signal is required");
             };
             if let Err(e) = self.ownership.verify_owner(tid, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                return terminal_err_text(exec.call_id.clone(), e.to_string());
             }
             match self.terminals.send_signal(tid, sig) {
                 Ok(val) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&val).unwrap_or_default(),
+                    render::render_signal(
+                        sig,
+                        val["targetPgid"].as_i64().unwrap_or_default(),
+                        DEFAULT_MAX_RESULT_BYTES,
+                    ),
                 ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
@@ -494,7 +531,8 @@ impl ToolDefinition for TerminalCloseTool {
         ToolSchema {
             defer_loading: None,
             name: "terminal_close".into(),
-            description: "Close a persistent terminal session and terminate its process tree.".into(),
+            description: "Close a persistent terminal session and terminate its process tree."
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "sessionId": { "type": "string" } },
@@ -506,24 +544,18 @@ impl ToolDefinition for TerminalCloseTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Some(tid) = exec.arguments.get("sessionId").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "sessionId is required");
+                return terminal_err_text(exec.call_id.clone(), "sessionId is required");
             };
             if let Err(e) = self.ownership.verify_owner(tid, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                return terminal_err_text(exec.call_id.clone(), e.to_string());
             }
             self.ownership.remove(tid);
-            match self.terminals.close(tid) {
-                Ok(closed) => {
-                    let val = json!({
-                        "sessionId": tid,
-                        "outcome": if closed { "closed" } else { "already-closing" }
-                    });
-                    ToolExecutionResult::ok_text(
-                        exec.call_id.clone(),
-                        serde_json::to_string_pretty(&val).unwrap_or_default(),
-                    )
-                }
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            match self.terminals.close(tid).await {
+                Ok(closed) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    render::render_close(tid, closed, DEFAULT_MAX_RESULT_BYTES),
+                ),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
@@ -539,36 +571,32 @@ impl ToolDefinition for TerminalListTool {
         ToolSchema {
             defer_loading: None,
             name: "terminal_list".into(),
-            description: "List persistent terminal sessions owned by the current agent session.".into(),
+            description: "List persistent terminal sessions owned by the current agent session."
+                .into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let items: Vec<Value> = self
+            let sessions: Vec<RenderSession> = self
                 .terminals
                 .list(Some(exec.session_id.as_str()))
                 .into_iter()
                 .map(|info| {
                     let (name, kind) = self.ownership.meta(&info.id);
-                    json!({
-                        "sessionId": info.id,
-                        "name": name,
-                        "type": kind,
-                        "pid": info.pid,
-                        "cwd": info.cwd,
-                        "status": if info.exited {
-                            json!({ "kind": "exited", "exitCode": info.exit_code, "signal": Value::Null })
-                        } else {
-                            json!({ "kind": "running" })
-                        }
-                    })
+                    RenderSession {
+                        session_id: info.id.clone(),
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        pid: info.pid,
+                        status: status_for_info(&info),
+                    }
                 })
                 .collect();
             ToolExecutionResult::ok_text(
                 exec.call_id.clone(),
-                serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into()),
+                render::render_list(&sessions, DEFAULT_MAX_RESULT_BYTES),
             )
         })
     }
@@ -685,7 +713,9 @@ impl ToolDefinition for UserTerminalListTool {
         ToolSchema {
             defer_loading: None,
             name: "user_terminal_list".into(),
-            description: "List the terminals the user controls in the side panel beside this conversation.".into(),
+            description:
+                "List the terminals the user controls in the side panel beside this conversation."
+                    .into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }
@@ -693,7 +723,7 @@ impl ToolDefinition for UserTerminalListTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             if let Err(msg) = ensure_not_subagent(&self.ctx, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
+                return terminal_err_text(exec.call_id.clone(), msg);
             }
             let items: Vec<Value> = self
                 .registry
@@ -742,13 +772,13 @@ impl ToolDefinition for UserTerminalReadTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             if let Err(msg) = ensure_not_subagent(&self.ctx, &exec.session_id) {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
+                return terminal_err_text(exec.call_id.clone(), msg);
             }
             let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
+                return terminal_err_text(exec.call_id.clone(), "id is required");
             };
             let Some(rec) = self.registry.get_for_session(&exec.session_id, id) else {
-                return ToolExecutionResult::err_text(
+                return terminal_err_text(
                     exec.call_id.clone(),
                     format!("Unknown user terminal {id:?}"),
                 );
@@ -763,7 +793,7 @@ impl ToolDefinition for UserTerminalReadTool {
                     exec.call_id.clone(),
                     serde_json::to_string_pretty(&page).unwrap_or_default(),
                 ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => terminal_err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }

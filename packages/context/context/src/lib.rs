@@ -37,6 +37,7 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message};
 use dsh_sandbox::WorkingDirectoryService;
 use dsh_session::{SessionEventData, SessionStore};
+use dsh_system_prompt::{PromptSectionProvider, SystemPromptService, section_orders};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::SessionId;
 use parking_lot::Mutex;
@@ -528,40 +529,112 @@ impl Default for PlanModeConfig {
 pub struct PlanModeController {
     ctx: Context,
     cfg: PlanModeConfig,
-    entered_sessions: Mutex<HashSet<SessionId>>,
 }
 
 impl PlanModeController {
-    pub fn is_active(&self, session_id: &SessionId) -> bool {
+    fn state(&self, session_id: &SessionId) -> (bool, bool) {
         let Some(session) = self
             .ctx
             .get::<SessionStore>()
-            .and_then(|s| s.get(session_id))
+            .and_then(|store| store.get(session_id))
         else {
-            return false;
+            return (false, false);
         };
         let mut active = false;
-        for ev in session.snapshot_events() {
-            if let SessionEventData::PlanMode { active: a } = &ev.payload {
-                active = *a;
+        let mut entered = false;
+        for event in session.snapshot_events() {
+            if let SessionEventData::PlanMode { active: selected } = &event.payload {
+                active = *selected;
+                entered |= *selected;
             }
         }
-        active
+        (active, entered)
+    }
+
+    pub fn is_active(&self, session_id: &SessionId) -> bool {
+        self.state(session_id).0
+    }
+
+    pub fn has_entered(&self, session_id: &SessionId) -> bool {
+        self.state(session_id).1
     }
 
     pub fn set_active(&self, session_id: &SessionId, active: bool) -> anyhow::Result<()> {
         let session = self
             .ctx
             .get::<SessionStore>()
-            .and_then(|s| s.get(session_id))
+            .and_then(|store| store.get(session_id))
             .ok_or_else(|| anyhow::anyhow!("session not found: {}", session_id.as_str()))?;
-        session.append(
-            SessionEventData::PlanMode { active },
-            None,
-            None,
-        )?;
+        session.append(SessionEventData::PlanMode { active }, None, None)?;
         Ok(())
     }
+}
+
+fn register_plan_sections(
+    ctx: &Context,
+    ctrl: &Arc<PlanModeController>,
+) -> anyhow::Result<()> {
+    let Some(system_prompt) = ctx.get::<SystemPromptService>() else {
+        return Ok(());
+    };
+    let policy_ctrl = Arc::clone(ctrl);
+    let policy = system_prompt.add_dynamic_section(
+        ctx,
+        PromptSectionProvider {
+            name: "plan:policy".into(),
+            order: section_orders::PLAN_POLICY as f64,
+            text: Arc::new(move |context| {
+                let Some(session) = context.session.as_ref() else {
+                    return String::new();
+                };
+                if !policy_ctrl.has_entered(session.id()) {
+                    return String::new();
+                }
+                format!(
+                    "The following instructions apply only while plan mode is active.\n\n{}",
+                    policy_ctrl.cfg.section
+                )
+            }),
+            interpolate: Some(true),
+            complete: None,
+            replacement: None,
+            retirement: Some(
+                "Plan mode is no longer available. Its instructions no longer apply."
+                    .into(),
+            ),
+        },
+    )?;
+    ctx.fiber().add_disposer(policy);
+
+    let status_ctrl = Arc::clone(ctrl);
+    let status = system_prompt.add_dynamic_section(
+        ctx,
+        PromptSectionProvider {
+            name: "plan:status".into(),
+            order: section_orders::PLAN_POLICY as f64 + 1.0,
+            text: Arc::new(move |context| {
+                let Some(session) = context.session.as_ref() else {
+                    return String::new();
+                };
+                let (active, entered) = status_ctrl.state(session.id());
+                if !entered && !active {
+                    return String::new();
+                }
+                if active {
+                    "Plan mode is active. Follow the plan-mode instructions.".into()
+                } else {
+                    "Plan mode is inactive. The plan-mode instructions no longer apply."
+                        .into()
+                }
+            }),
+            interpolate: Some(false),
+            complete: None,
+            replacement: Some(String::new()),
+            retirement: Some("Plan mode is inactive.".into()),
+        },
+    )?;
+    ctx.fiber().add_disposer(status);
+    Ok(())
 }
 
 pub struct PlanModePlugin;
@@ -581,51 +654,44 @@ impl Plugin for PlanModePlugin {
             let ctrl = Arc::new(PlanModeController {
                 ctx: ctx.clone(),
                 cfg: cfg.clone(),
-                entered_sessions: Mutex::new(HashSet::new()),
             });
             ctx.provide_named("planMode", Arc::clone(&ctrl));
 
+            // The upstream bundle mounts plan-mode before system-prompt, so bind the
+            // dynamic sections now when possible and otherwise on the first step.
+            let sections_bound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if ctx.get::<SystemPromptService>().is_some() {
+                register_plan_sections(ctx, &ctrl)?;
+                sections_bound.store(true, std::sync::atomic::Ordering::Release);
+            }
+
             let ctrl_pre = Arc::clone(&ctrl);
             let ctx_pre = ctx.clone();
+            let bound_pre = Arc::clone(&sections_bound);
             let d = ctx.on_waterfall::<PreStepInput, PreStepDecision, _>(
                 "agent/pre-step",
                 dsh_cordis::EventOptions::default(),
                 move |input, next| {
                     let ctrl_i = Arc::clone(&ctrl_pre);
                     let ctx_i = ctx_pre.clone();
+                    let bound_i = Arc::clone(&bound_pre);
                     Box::pin(async move {
-                        let active = ctrl_i.is_active(&input.session_id);
-                        if active {
-                            let mut entered = ctrl_i.entered_sessions.lock();
-                            if entered.insert(input.session_id.clone())
-                                && let Some(tools) = ctx_i.get::<ToolsService>()
-                                && tools.get("exit_plan_mode").is_none()
-                            {
-                                let d_tool = tools.register(Arc::new(ExitPlanModeTool {
-                                    ctrl: Arc::clone(&ctrl_i),
-                                }));
-                                ctx_i.fiber().add_disposer(d_tool);
-                            }
-                        }
-                        let decision = next(input).await;
-                        if active
-                            && let PreStepDecision::Enter {
-                                mut messages,
-                                starts_request_series,
-                            } = decision
+                        if !bound_i.load(std::sync::atomic::Ordering::Acquire)
+                            && ctx_i.get::<SystemPromptService>().is_some()
+                            && register_plan_sections(&ctx_i, &ctrl_i).is_ok()
                         {
-                            messages.push(create_user_message(
-                                vec![ContentBlock::Text {
-                                    text: ctrl_i.cfg.section.clone(),
-                                }],
-                                MessageSource::Other("plan-mode".into()),
-                            ));
-                            return PreStepDecision::Enter {
-                                messages,
-                                starts_request_series,
-                            };
+                            bound_i.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        decision
+                        if ctrl_i.is_active(&input.session_id)
+                            && let Some(tools) = ctx_i.get::<ToolsService>()
+                            && tools.get("exit_plan_mode").is_none()
+                        {
+                            let d_tool = tools.register(Arc::new(ExitPlanModeTool {
+                                ctrl: Arc::clone(&ctrl_i),
+                            }));
+                            ctx_i.fiber().add_disposer(d_tool);
+                        }
+                        next(input).await
                     })
                 },
             );
@@ -690,6 +756,8 @@ mod tests {
     use super::*;
     use dsh_agent::ModelSelection;
     use dsh_session::{SessionHeaderMeta, SessionPlugin};
+    use dsh_session_projection::SessionProjectionPlugin;
+    use dsh_system_prompt::{AssembleContext, SystemPromptPlugin};
     use dsh_tools::ToolsPlugin;
     use dsh_util::ToolCallId;
     use tokio_util::sync::CancellationToken;
@@ -707,6 +775,11 @@ mod tests {
 
         let ctx = Context::root();
         SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolTodoPlugin.apply(&ctx, Value::Null).await.unwrap();
         AgentInstructionsPlugin
@@ -728,9 +801,28 @@ mod tests {
             )
             .unwrap();
 
-        // Verify plan mode activates, injects guidance + exit_plan_mode, and exits cleanly.
+        // Verify plan mode publishes dynamic guidance and keeps the exit tool.
         let pm = ctx.get::<PlanModeController>().unwrap();
         pm.set_active(&sid, true).unwrap();
+        let prompt = ctx.get::<SystemPromptService>().unwrap();
+        let active_assembly = prompt
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(Arc::clone(&sess)),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert!(active_assembly.render_prompt().contains(&pm.cfg.section));
+        assert!(
+            active_assembly
+                .sections
+                .iter()
+                .any(|section| section.name == "plan:status"
+                    && section.text == "Plan mode is active. Follow the plan-mode instructions.")
+        );
 
         let decision = ctx
             .waterfall::<PreStepInput, PreStepDecision, _>(
@@ -760,7 +852,7 @@ mod tests {
             PreStepDecision::Enter { messages, .. } => {
                 let txt = format!("{messages:?}");
                 assert!(txt.contains("Always write tests."));
-                assert!(txt.contains("plan mode"));
+                assert!(!txt.contains("plan mode"));
             }
             PreStepDecision::Reject => panic!("unexpected reject"),
         }
@@ -782,6 +874,25 @@ mod tests {
             .await;
         assert!(!exit_res.is_error);
         assert!(!pm.is_active(&sid));
+        let inactive_assembly = prompt
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(Arc::clone(&sess)),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert!(inactive_assembly.render_prompt().contains(&pm.cfg.section));
+        assert!(
+            inactive_assembly
+                .sections
+                .iter()
+                .any(|section| section.name == "plan:status"
+                    && section.text
+                        == "Plan mode is inactive. The plan-mode instructions no longer apply.")
+        );
 
         let res = tools
             .execute_one(ToolExecution {
@@ -806,6 +917,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    async fn plan_fixture() -> (
+        Context,
+        Arc<dsh_session::Session>,
+        Arc<SystemPromptService>,
+        Arc<PlanModeController>,
+    ) {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        PlanModePlugin
+            .apply(&ctx, json!({ "section": "TEST PLAN POLICY" }))
+            .await
+            .unwrap();
+        let session = ctx
+            .get::<SessionStore>()
+            .unwrap()
+            .create(
+                SessionId::new("plan-sections"),
+                SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        let prompt = ctx.get::<SystemPromptService>().unwrap();
+        let controller = ctx.get::<PlanModeController>().unwrap();
+        (ctx, session, prompt, controller)
+    }
+
+    fn plan_assembly(
+        ctx: &Context,
+        session: &Arc<dsh_session::Session>,
+        prompt: &SystemPromptService,
+    ) -> dsh_system_prompt::PromptAssembly {
+        prompt
+            .assemble_for(
+                ctx,
+                &AssembleContext {
+                    session: Some(Arc::clone(session)),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plan_sections_follow_enter_exit_and_reentry() {
+        let (ctx, session, prompt, controller) = plan_fixture().await;
+        let initial = plan_assembly(&ctx, &session, &prompt);
+        for name in ["plan:policy", "plan:status"] {
+            assert_eq!(
+                initial
+                    .sections
+                    .iter()
+                    .find(|section| section.name == name)
+                    .map(|section| section.text.as_str()),
+                Some("")
+            );
+        }
+
+        controller.set_active(session.id(), true).unwrap();
+        let active = plan_assembly(&ctx, &session, &prompt);
+        assert_eq!(
+            active
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:policy")
+                .map(|section| section.text.as_str()),
+            Some(
+                "The following instructions apply only while plan mode is active.\n\nTEST PLAN POLICY"
+            )
+        );
+        assert_eq!(
+            active
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:status")
+                .map(|section| section.text.as_str()),
+            Some("Plan mode is active. Follow the plan-mode instructions.")
+        );
+
+        controller.set_active(session.id(), false).unwrap();
+        let inactive = plan_assembly(&ctx, &session, &prompt);
+        assert_eq!(
+            inactive
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:policy")
+                .map(|section| section.text.as_str()),
+            Some(
+                "The following instructions apply only while plan mode is active.\n\nTEST PLAN POLICY"
+            )
+        );
+        assert_eq!(
+            inactive
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:status")
+                .map(|section| section.text.as_str()),
+            Some("Plan mode is inactive. The plan-mode instructions no longer apply.")
+        );
+
+        controller.set_active(session.id(), true).unwrap();
+        let reentered = plan_assembly(&ctx, &session, &prompt);
+        assert_eq!(
+            reentered
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:status")
+                .map(|section| section.text.as_str()),
+            Some("Plan mode is active. Follow the plan-mode instructions.")
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_sections_retire_when_plugin_fiber_is_disposed() {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let session = ctx
+            .get::<SessionStore>()
+            .unwrap()
+            .create(
+                SessionId::new("plan-disposal"),
+                SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        session
+            .append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+        session
+            .append(SessionEventData::StepStart { turn: 1, step: 1 }, None, None)
+            .unwrap();
+
+        let plugin_ctx = ctx.child("plan-mode");
+        PlanModePlugin
+            .apply(&plugin_ctx, json!({ "section": "TEST PLAN POLICY" }))
+            .await
+            .unwrap();
+        let controller = plugin_ctx.get::<PlanModeController>().unwrap();
+        controller.set_active(session.id(), true).unwrap();
+        let prompt = ctx.get::<SystemPromptService>().unwrap();
+        let assembly = plan_assembly(&ctx, &session, &prompt);
+        for update in assembly.system_updates(false).unwrap() {
+            session
+                .append(
+                    SessionEventData::SystemMessage {
+                        turn: 1,
+                        step: 1,
+                        message: update.message,
+                    },
+                    Some(update.surface_op),
+                    update.source_event_seqs,
+                )
+                .unwrap();
+        }
+
+        plugin_ctx.fiber().dispose();
+        let retired = plan_assembly(&ctx, &session, &prompt);
+        assert_eq!(
+            retired
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:policy")
+                .map(|section| (section.retire, section.text.as_str())),
+            Some((
+                true,
+                "Plan mode is no longer available. Its instructions no longer apply."
+            ))
+        );
+        assert_eq!(
+            retired
+                .sections
+                .iter()
+                .find(|section| section.name == "plan:status")
+                .map(|section| (section.retire, section.text.as_str())),
+            Some((true, "Plan mode is inactive."))
+        );
+        let updates = retired.system_updates(false).unwrap();
+        let text = updates
+            .iter()
+            .map(|update| dsh_llm::extract_text_content(&update.message.content, "\n", true))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Plan mode is no longer available. Its instructions no longer apply.")
+        );
+        assert!(text.contains("Plan mode is inactive."));
+    }
+
     #[tokio::test]
     async fn wave6c_context_references_time_titles_stats_and_session_control() {
         use dsh_agent::{
@@ -817,7 +1126,6 @@ mod tests {
         use dsh_llm::{create_assistant_message, create_tool_result_message, StreamChunk, TokenUsage};
         use dsh_session::{AgentCancelCause, TurnEndReason};
         use dsh_session_projection::{SessionProjectionPlugin, SessionProjectionRegistry};
-        use dsh_system_prompt::SystemPromptPlugin;
 
         struct StubAgent {
             id: SessionId,

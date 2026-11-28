@@ -1,5 +1,5 @@
 //! Cross-platform OS-level process confinement:
-//! - Linux: `bwrap` (when present) with automatic fallback to in-process Landlock ABI v1-v5 (`exit(125)` on setup failure).
+//! - Linux: functionally probed `bwrap` with automatic fallback to in-process Landlock ABI v1-v5 (`exit(125)` on setup failure).
 //! - macOS: `/usr/bin/sandbox-exec` SBPL write-confinement profile.
 //! - Windows: `CreateRestrictedToken(WRITE_RESTRICTED)` + explicit file/dir ACEs + Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 
@@ -154,18 +154,17 @@ pub fn probe_os_confinement(mode: SandboxMode) -> ConfinementProbe {
 
     #[cfg(target_os = "linux")]
     {
-        if which_exists("bwrap") {
-            ConfinementProbe {
+        match linux_imp::select_runner() {
+            Ok(selection) => ConfinementProbe {
                 supported: true,
-                kind: ConfinementKind::LinuxBwrap,
-                detail: "bubblewrap (bwrap) namespace confinement".into(),
-            }
-        } else {
-            ConfinementProbe {
-                supported: true,
-                kind: ConfinementKind::LinuxLandlock,
-                detail: "Linux Landlock ABI v1-v5 pre_exec confinement".into(),
-            }
+                kind: selection.kind(),
+                detail: selection.detail(),
+            },
+            Err(error) => ConfinementProbe {
+                supported: false,
+                kind: ConfinementKind::None,
+                detail: error.to_string(),
+            },
         }
     }
 
@@ -255,35 +254,182 @@ fn spawn_unconfined(
     Ok(SpawnedConfinedChild::from_tokio(ConfinementKind::None, child))
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[allow(dead_code)]
-fn which_exists(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return true;
-        }
-        #[cfg(target_os = "windows")]
-        for ext in [".exe", ".cmd", ".bat"] {
-            if dir.join(format!("{bin}{ext}")).is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(target_os = "linux")]
 mod linux_imp {
     use super::*;
-    use landlock::{
-        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-        RulesetStatus,
+    use crate::{
+        SandboxExecutionPolicy, canonical_workspace_root, validated_additional_root,
+        workspace_writable_roots,
     };
-    use std::process::Stdio;
+    use landlock::{
+        ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
+        RulesetCreatedAttr, RulesetStatus,
+    };
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    const LANDLOCK_ABI: ABI = ABI::V5;
+    const LANDLOCK_FATAL: &[u8] = b"landlock-run: confinement setup failed\n";
+    const LANDLOCK_PARTIAL: &[u8] = b"landlock-run: partial enforcement (older Landlock ABI)\n";
+
+    unsafe extern "C" {
+        fn write(fd: i32, buffer: *const std::ffi::c_void, count: usize) -> isize;
+        fn _exit(status: i32) -> !;
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LinuxRunner {
+        Bwrap,
+        Landlock,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct LinuxSelection {
+        runner: LinuxRunner,
+    }
+
+    impl LinuxSelection {
+        pub(super) fn kind(self) -> ConfinementKind {
+            match self.runner {
+                LinuxRunner::Bwrap => ConfinementKind::LinuxBwrap,
+                LinuxRunner::Landlock => ConfinementKind::LinuxLandlock,
+            }
+        }
+
+        pub(super) fn detail(self) -> String {
+            match self.runner {
+                LinuxRunner::Bwrap => "bubblewrap (bwrap) namespace confinement".into(),
+                LinuxRunner::Landlock => {
+                    "Linux Landlock ABI v1-v5 with kernel compatibility negotiation".into()
+                }
+            }
+        }
+    }
+
+    static DEFAULT_SELECTION: OnceLock<std::result::Result<LinuxSelection, String>> =
+        OnceLock::new();
+
+    pub fn select_runner() -> anyhow::Result<LinuxSelection> {
+        DEFAULT_SELECTION
+            .get_or_init(|| {
+                select_runner_with(probe_bwrap, probe_landlock).map_err(|error| error.to_string())
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn select_runner_with(
+        probe_bwrap: impl FnOnce() -> bool,
+        probe_landlock: impl FnOnce() -> bool,
+    ) -> anyhow::Result<LinuxSelection> {
+        if probe_bwrap() {
+            return Ok(LinuxSelection {
+                runner: LinuxRunner::Bwrap,
+            });
+        }
+        if probe_landlock() {
+            return Ok(LinuxSelection {
+                runner: LinuxRunner::Landlock,
+            });
+        }
+        anyhow::bail!("sandbox-local: no usable Linux confinement runner (bwrap and Landlock)")
+    }
+
+    fn bwrap_profile_args(mode: SandboxMode, writable_roots: &[PathBuf]) -> Vec<String> {
+        let mut args = vec![
+            "--ro-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--unshare-pid".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--die-with-parent".into(),
+        ];
+        if mode == SandboxMode::WorkspaceWrite {
+            args.extend(["--tmpfs".into(), "/tmp".into()]);
+            for root in writable_roots {
+                let root = root.to_string_lossy().into_owned();
+                args.extend(["--bind".into(), root.clone(), root]);
+            }
+        }
+        args
+    }
+
+    fn probe_bwrap() -> bool {
+        let mut command = Command::new("bwrap");
+        command
+            .args(bwrap_profile_args(SandboxMode::ReadOnly, &[]))
+            .arg("--")
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        run_probe(command)
+    }
+
+    fn probe_landlock() -> bool {
+        let mut command = Command::new("/bin/true");
+        // SAFETY: the child only builds/enforces Landlock and exits directly.
+        unsafe {
+            command.pre_exec(|| match apply_landlock(&[]) {
+                Ok(_) => _exit(0),
+                Err(_) => {
+                    write_stderr(LANDLOCK_FATAL);
+                    _exit(125)
+                }
+            });
+        }
+        run_probe(command)
+    }
+
+    fn run_probe(mut command: Command) -> bool {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn write_stderr(message: &'static [u8]) {
+        // SAFETY: message is a static byte slice and fd 2 is inherited stderr.
+        unsafe {
+            write(2, message.as_ptr().cast(), message.len());
+        }
+    }
+
+    fn resolved_writable_roots(spec: &OsConfinementSpec) -> anyhow::Result<Vec<PathBuf>> {
+        let policy = SandboxExecutionPolicy {
+            mode: spec.mode,
+            workspace_root: spec.workspace_root.clone(),
+            additional_writable_roots: if spec.mode == SandboxMode::WorkspaceWrite {
+                spec.additional_writable_roots
+                    .iter()
+                    .map(|root| validated_additional_root(root))
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            },
+        };
+        workspace_writable_roots(&policy)
+    }
 
     pub fn spawn_linux_confined(
         spec: &OsConfinementSpec,
@@ -292,116 +438,192 @@ mod linux_imp {
         cwd: &Path,
         env_overrides: &HashMap<String, String>,
     ) -> anyhow::Result<SpawnedConfinedChild> {
-        if which_exists("bwrap") {
-            let mut bwrap_args = vec![
-                "--ro-bind".into(),
-                "/".into(),
-                "/".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--proc".into(),
-                "/proc".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-            ];
-            if spec.mode == SandboxMode::WorkspaceWrite {
-                let mut roots = vec![spec.workspace_root.clone()];
-                roots.extend(spec.additional_writable_roots.iter().cloned());
-                if let Some(ref tr) = spec.temp_root {
-                    roots.push(tr.clone());
+        let writable_roots = resolved_writable_roots(spec)?;
+        let selection = select_runner()?;
+        match selection.runner {
+            LinuxRunner::Bwrap => {
+                let mut bwrap_args = bwrap_profile_args(spec.mode, &writable_roots);
+                bwrap_args.push("--".into());
+                bwrap_args.push(program.to_string());
+                bwrap_args.extend(args.iter().cloned());
+
+                let mut command = tokio::process::Command::new("bwrap");
+                command
+                    .args(&bwrap_args)
+                    .current_dir(cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .process_group(0);
+                for (key, value) in env_overrides {
+                    command.env(key, value);
                 }
-                for root in roots {
-                    if root.exists() {
-                        let s = root.to_string_lossy().into_owned();
-                        bwrap_args.extend(["--bind".into(), s.clone(), s]);
+                let child = command.spawn()?;
+                Ok(SpawnedConfinedChild::from_tokio(
+                    ConfinementKind::LinuxBwrap,
+                    child,
+                ))
+            }
+            LinuxRunner::Landlock => {
+                let mut landlock_roots = writable_roots;
+                if spec.mode == SandboxMode::WorkspaceWrite {
+                    let tmp = canonical_workspace_root(Path::new("/tmp"));
+                    if !landlock_roots.contains(&tmp) {
+                        landlock_roots.push(tmp);
                     }
                 }
-            }
-            bwrap_args.push("--".into());
-            bwrap_args.push(program.to_string());
-            bwrap_args.extend(args.iter().cloned());
 
-            let mut cmd = tokio::process::Command::new("bwrap");
-            cmd.args(&bwrap_args)
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .process_group(0);
-            for (k, v) in env_overrides {
-                cmd.env(k, v);
-            }
-            let child = cmd.spawn()?;
-            return Ok(SpawnedConfinedChild::from_tokio(
-                ConfinementKind::LinuxBwrap,
-                child,
-            ));
-        }
-
-        let writable_roots = if spec.mode == SandboxMode::WorkspaceWrite {
-            let mut roots = vec![spec.workspace_root.clone()];
-            roots.extend(spec.additional_writable_roots.iter().cloned());
-            if let Some(ref tr) = spec.temp_root {
-                roots.push(tr.clone());
-            } else {
-                roots.push(PathBuf::from("/tmp"));
-            }
-            roots
-        } else {
-            Vec::new()
-        };
-
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0);
-        for (k, v) in env_overrides {
-            cmd.env(k, v);
-        }
-
-        // SAFETY: `apply_landlock` performs only Landlock syscalls & direct `_exit(125)` on error.
-        unsafe {
-            cmd.pre_exec(move || {
-                if apply_landlock(&writable_roots).is_err() {
-                    std::process::exit(125);
+                let mut command = tokio::process::Command::new(program);
+                command
+                    .args(args)
+                    .current_dir(cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .process_group(0);
+                for (key, value) in env_overrides {
+                    command.env(key, value);
                 }
-                Ok(())
-            });
-        }
 
-        let child = cmd.spawn()?;
-        Ok(SpawnedConfinedChild::from_tokio(
-            ConfinementKind::LinuxLandlock,
-            child,
-        ))
+                // SAFETY: the child only builds/enforces Landlock and exits directly on failure.
+                unsafe {
+                    command.pre_exec(move || match apply_landlock(&landlock_roots) {
+                        Ok(status) => {
+                            if status.ruleset == RulesetStatus::PartiallyEnforced {
+                                write_stderr(LANDLOCK_PARTIAL);
+                            }
+                            Ok(())
+                        }
+                        Err(_) => {
+                            write_stderr(LANDLOCK_FATAL);
+                            _exit(125)
+                        }
+                    });
+                }
+
+                let child = command.spawn()?;
+                Ok(SpawnedConfinedChild::from_tokio(
+                    ConfinementKind::LinuxLandlock,
+                    child,
+                ))
+            }
+        }
     }
 
-    fn apply_landlock(writable_roots: &[PathBuf]) -> anyhow::Result<()> {
-        let abi = ABI::V5;
-        let all_fs = AccessFs::from_all(abi);
-        let read_fs = AccessFs::from_read(abi);
-        let mut created = Ruleset::default()
-            .handle_access(all_fs)?
-            .create()?;
+    fn create_landlock_ruleset(writable_roots: &[PathBuf]) -> anyhow::Result<RulesetCreated> {
+        let all_fs = AccessFs::from_all(LANDLOCK_ABI);
+        let read_fs = AccessFs::from_read(LANDLOCK_ABI);
+        let file_fs = AccessFs::from_file(LANDLOCK_ABI);
+        let mut created = Ruleset::default().handle_access(all_fs)?.create()?;
 
-        if let Ok(root_fd) = PathFd::new("/") {
-            created = created.add_rule(PathBeneath::new(root_fd, read_fs))?;
-        }
+        let root_fd = PathFd::new("/")?;
+        created = created.add_rule(PathBeneath::new(root_fd, read_fs))?;
+        let null_fd = PathFd::new("/dev/null")?;
+        created = created.add_rule(PathBeneath::new(null_fd, file_fs))?;
         for root in writable_roots {
-            if let Ok(fd) = PathFd::new(root) {
-                created = created.add_rule(PathBeneath::new(fd, all_fs))?;
-            }
+            let fd = PathFd::new(root)?;
+            created = created.add_rule(PathBeneath::new(fd, all_fs))?;
         }
-        let status = created.restrict_self()?;
-        if status.ruleset == RulesetStatus::NotEnforced {
+        Ok(created)
+    }
+
+    fn apply_landlock(writable_roots: &[PathBuf]) -> anyhow::Result<landlock::RestrictionStatus> {
+        let status = create_landlock_ruleset(writable_roots)?.restrict_self()?;
+        if status.ruleset == RulesetStatus::NotEnforced || !status.no_new_privs {
             anyhow::bail!("landlock ruleset not enforced by kernel");
         }
-        Ok(())
+        Ok(status)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bwrap_profile_matches_upstream() {
+            let read_only = bwrap_profile_args(SandboxMode::ReadOnly, &[]);
+            assert_eq!(
+                read_only,
+                vec![
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--unshare-pid",
+                    "--proc",
+                    "/proc",
+                    "--die-with-parent"
+                ]
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = canonical_workspace_root(&dir.path().join("workspace"));
+            let extra = canonical_workspace_root(&dir.path().join("extra"));
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&extra).unwrap();
+            let workspace = workspace.to_string_lossy().into_owned();
+            let extra = extra.to_string_lossy().into_owned();
+            let writable = bwrap_profile_args(
+                SandboxMode::WorkspaceWrite,
+                &[PathBuf::from(&workspace), PathBuf::from(&extra)],
+            );
+            assert_eq!(
+                writable,
+                vec![
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--unshare-pid",
+                    "--proc",
+                    "/proc",
+                    "--die-with-parent",
+                    "--tmpfs",
+                    "/tmp",
+                    "--bind",
+                    &workspace,
+                    &workspace,
+                    "--bind",
+                    &extra,
+                    &extra
+                ]
+            );
+        }
+
+        #[test]
+        fn runner_selection_probes_bwrap_first() {
+            let selected =
+                select_runner_with(|| true, || panic!("Landlock probe must not run")).unwrap();
+            assert_eq!(selected.runner, LinuxRunner::Bwrap);
+        }
+
+        #[test]
+        fn runner_selection_falls_back_to_landlock() {
+            let selected = select_runner_with(|| false, || true).unwrap();
+            assert_eq!(selected.runner, LinuxRunner::Landlock);
+        }
+
+        #[test]
+        fn runner_selection_fails_closed_when_both_probes_fail() {
+            let error = select_runner_with(|| false, || false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("no usable Linux confinement runner")
+            );
+        }
+
+        #[test]
+        fn landlock_missing_root_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("missing");
+            let error = create_landlock_ruleset(&[missing]).unwrap_err();
+            assert!(error.to_string().contains("No such file or directory"));
+        }
     }
 }
 
@@ -1113,28 +1335,23 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    async fn run_probe_cmd(
-        spec: &OsConfinementSpec,
-        target: &Path,
-    ) -> anyhow::Result<(Option<i32>, String)> {
-        #[cfg(target_os = "windows")]
-        let (prog, args) = (
-            "cmd".to_string(),
-            vec![
-                "/C".into(),
-                format!("echo sandbox_probe > \"{}\"", target.display()),
-            ],
-        );
-        #[cfg(not(target_os = "windows"))]
-        let (prog, args) = (
-            "sh".to_string(),
-            vec![
-                "-c".into(),
-                format!("echo sandbox_probe > \"{}\"", target.display()),
-            ],
-        );
+    fn sandbox_test_tempdir() -> tempfile::TempDir {
+        #[cfg(target_os = "linux")]
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(dir) = tempfile::tempdir_in(home)
+        {
+            return dir;
+        }
+        tempfile::tempdir().unwrap()
+    }
 
-        let child = spawn_confined_command(spec, &prog, &args, &spec.workspace_root, &HashMap::new())?;
+    async fn run_confined(
+        spec: &OsConfinementSpec,
+        program: &str,
+        args: &[String],
+    ) -> anyhow::Result<(Option<i32>, String)> {
+        let child =
+            spawn_confined_command(spec, program, args, &spec.workspace_root, &HashMap::new())?;
         let (_, mut out_opt, mut err_opt, wait_fut, _ctrl) = child.into_parts();
         let mut combined = String::new();
         let t1 = tokio::spawn(async move {
@@ -1157,9 +1374,32 @@ mod tests {
         Ok((status.code(), combined))
     }
 
+    async fn run_probe_cmd(
+        spec: &OsConfinementSpec,
+        target: &Path,
+    ) -> anyhow::Result<(Option<i32>, String)> {
+        #[cfg(target_os = "windows")]
+        let (program, args) = (
+            "cmd".to_string(),
+            vec![
+                "/C".into(),
+                format!("echo sandbox_probe > \"{}\"", target.display()),
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (program, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".into(),
+                format!("echo sandbox_probe > \"{}\"", target.display()),
+            ],
+        );
+        run_confined(spec, &program, &args).await
+    }
+
     #[tokio::test]
     async fn os_confinement_enforces_read_only_and_workspace_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = sandbox_test_tempdir();
         let ws = dir.path().join("ws");
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&ws).unwrap();
@@ -1190,7 +1430,10 @@ mod tests {
         };
         let (ww_in_code, ww_in_msg) = run_probe_cmd(&ww_spec, &ws_file).await.unwrap();
         assert_eq!(ww_in_code, Some(0), "workspace write failed: {ww_in_msg}");
-        assert!(ws_file.exists(), "workspace write should create {ws_file:?}");
+        assert!(
+            ws_file.exists(),
+            "workspace write should create {ws_file:?}"
+        );
 
         let (ww_out_code, ww_out_msg) = run_probe_cmd(&ww_spec, &out_file).await.unwrap();
         assert_ne!(
@@ -1199,12 +1442,30 @@ mod tests {
             "workspace-write must block outside write: {ww_out_msg}"
         );
         assert!(
-            !ww_out_msg.to_ascii_lowercase().contains("syntax is incorrect"),
+            !ww_out_msg
+                .to_ascii_lowercase()
+                .contains("syntax is incorrect"),
             "unexpected syntax failure on blocked outside write: {ww_out_msg}"
         );
         assert!(
             !out_file.exists(),
             "outside file must not be created: {out_file:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_confinement_keeps_dev_null_writable() {
+        let dir = sandbox_test_tempdir();
+        let spec = OsConfinementSpec {
+            mode: SandboxMode::ReadOnly,
+            workspace_root: dir.path().to_path_buf(),
+            additional_writable_roots: vec![],
+            temp_root: None,
+        };
+        let args = vec!["-c".into(), "echo dev-ok > /dev/null && echo dev-ok".into()];
+        let (code, output) = run_confined(&spec, "sh", &args).await.unwrap();
+        assert_eq!(code, Some(0), "dev/null write failed: {output}");
+        assert!(output.contains("dev-ok"), "output: {output}");
     }
 }

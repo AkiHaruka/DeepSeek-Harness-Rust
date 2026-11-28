@@ -13,6 +13,7 @@ use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
 use dsh_boot::ConfigEditorPlugin;
 use dsh_commands::{CommandDefinition, CommandResult, CommandsPlugin, CommandsService};
 use dsh_connectors::CliAccountsPlugin;
+use dsh_settings::SettingsFormsPlugin;
 use dsh_context::FileReferenceLocalPlugin;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_credentials::{CredentialsLocalPlugin, CredentialsPlugin};
@@ -85,7 +86,10 @@ impl LlmAdapter for StubAdapter {
         })
     }
 
-    fn stream<'a>(&'a self, _options: GenerateOptions) -> BoxFuture<'a, Result<ChunkStream, LlmError>> {
+    fn stream<'a>(
+        &'a self,
+        _options: GenerateOptions,
+    ) -> BoxFuture<'a, Result<ChunkStream, LlmError>> {
         Box::pin(async move {
             let chunks = vec![
                 Ok(StreamChunk::TextDelta {
@@ -157,11 +161,7 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     let creds_file = root.join("credentials.json");
     let skills_dir = ws_dir.join("skills");
     std::fs::create_dir_all(&skills_dir).unwrap();
-    std::fs::write(
-        ws_dir.join("hello.rs"),
-        "fn main() {}\n",
-    )
-    .unwrap();
+    std::fs::write(ws_dir.join("hello.rs"), "fn main() {}\n").unwrap();
     std::fs::create_dir_all(ws_dir.join("sub")).unwrap();
     std::fs::write(ws_dir.join("sub/helper.ts"), "export const x = 1;\n").unwrap();
     std::fs::write(ws_dir.join(".hidden.txt"), "hidden\n").unwrap();
@@ -178,7 +178,10 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
 
     ScopePlugin.apply(&ctx, json!({})).await.unwrap();
     SessionPlugin.apply(&ctx, json!({})).await.unwrap();
-    SessionProjectionPlugin.apply(&ctx, json!({})).await.unwrap();
+    SessionProjectionPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     CommandsPlugin.apply(&ctx, json!({})).await.unwrap();
     ToolsPlugin.apply(&ctx, json!({})).await.unwrap();
     AgentPlugin.apply(&ctx, json!({})).await.unwrap();
@@ -196,14 +199,23 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .await
         .unwrap();
     WorkspacePlugin.apply(&ctx, json!({})).await.unwrap();
-    SessionProjectionCachePlugin.apply(&ctx, json!({})).await.unwrap();
+    SessionProjectionCachePlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     WorkingDirectoryPlugin
         .apply(&ctx, json!({ "fallbackRoot": ws_dir.to_string_lossy() }))
         .await
         .unwrap();
     SandboxPolicyPlugin.apply(&ctx, json!({})).await.unwrap();
-    PermissionPresetsPlugin.apply(&ctx, json!({})).await.unwrap();
-    AgentPresetRegistryPlugin.apply(&ctx, json!({})).await.unwrap();
+    PermissionPresetsPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
+    AgentPresetRegistryPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     GoalPlugin.apply(&ctx, json!({})).await.unwrap();
     UserQuestionsPlugin.apply(&ctx, json!({})).await.unwrap();
     CredentialsPlugin
@@ -218,7 +230,10 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .unwrap();
     CredentialsLocalPlugin.apply(&ctx, json!({})).await.unwrap();
     AttachmentLocalPlugin
-        .apply(&ctx, json!({ "root": root.join("attachments").to_string_lossy() }))
+        .apply(
+            &ctx,
+            json!({ "root": root.join("attachments").to_string_lossy() }),
+        )
         .await
         .unwrap();
     FileUploadPlugin.apply(&ctx, json!({})).await.unwrap();
@@ -240,7 +255,10 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .await
         .unwrap();
     TerminalPlugin.apply(&ctx, json!({})).await.unwrap();
-    McpManagerPlugin.apply(&ctx, json!({ "servers": {} })).await.unwrap();
+    McpManagerPlugin
+        .apply(&ctx, json!({ "servers": {} }))
+        .await
+        .unwrap();
     CliAccountsPlugin.apply(&ctx, json!({})).await.unwrap();
     ConfigEditorPlugin
         .apply(
@@ -249,6 +267,29 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         )
         .await
         .unwrap();
+    // Record two schema-bearing entries so Settings forms have real namespaces.
+    let editor = ctx.get::<dsh_boot::ConfigEditorService>().unwrap();
+    editor.record_entry(
+        "llm-deepseek".into(),
+        Some("@deepseek-ai/dsh-llm-deepseek".into()),
+        json!({ "model": "deepseek-flash" }),
+        Some(json!({
+            "type": "object",
+            "dict": { "model": { "type": "string" } }
+        })),
+        &["model"],
+    );
+    editor.record_entry(
+        "agent-preset-registry".into(),
+        Some("@deepseek-ai/dsh-agent-preset-registry".into()),
+        json!({ "default": "standard" }),
+        Some(json!({
+            "type": "object",
+            "dict": { "selectedDefault": { "type": "string" } }
+        })),
+        &["selectedDefault"],
+    );
+    SettingsFormsPlugin.apply(&ctx, json!({})).await.unwrap();
     AgentLoopPlugin.apply(&ctx, json!({})).await.unwrap();
 
     ApiGatewayPlugin.apply(&ctx, json!({})).await.unwrap();
@@ -258,20 +299,41 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .unwrap();
     ApiRemotesPlugin.apply(&ctx, json!({})).await.unwrap();
     WebPeripheralsPlugin.apply(&ctx, json!({})).await.unwrap();
-    SessionControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-    WorkspaceControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-    SettingsControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-    CredentialsControllerPlugin.apply(&ctx, json!({})).await.unwrap();
+    SessionControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
+    WorkspaceControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
+    SettingsControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
+    CredentialsControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     WorkspaceFilesPlugin.apply(&ctx, json!({})).await.unwrap();
-    TerminalControllerPlugin.apply(&ctx, json!({})).await.unwrap();
+    TerminalControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     McpControllerPlugin.apply(&ctx, json!({})).await.unwrap();
-    ScheduleControllerPlugin.apply(&ctx, json!({})).await.unwrap();
+    ScheduleControllerPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     UploadControllerPlugin.apply(&ctx, json!({})).await.unwrap();
     DirectoryPickerPlugin.apply(&ctx, json!({})).await.unwrap();
     OpenInAppPlugin.apply(&ctx, json!({})).await.unwrap();
     PluginInventoryPlugin.apply(&ctx, json!({})).await.unwrap();
     PluginRuntimePlugin.apply(&ctx, json!({})).await.unwrap();
-    FileReferenceLocalPlugin.apply(&ctx, json!({})).await.unwrap();
+    FileReferenceLocalPlugin
+        .apply(&ctx, json!({}))
+        .await
+        .unwrap();
     CommandFeedbackPlugin.apply(&ctx, json!({})).await.unwrap();
     let _ = DeepSeekAccountConfig::default();
     DeepSeekAccountPlugin
@@ -320,10 +382,9 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     // Connect WS mux & subscribe to $events + all peripheral streams
     let ws_url = format!("ws://{}/api/remote.mux", handle.bound_addr());
     let mut ws_req = ws_url.into_client_request().unwrap();
-    ws_req.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {bearer}").parse().unwrap(),
-    );
+    ws_req
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {bearer}").parse().unwrap());
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
 
     ws.send(WsMsg::Text(
@@ -342,7 +403,13 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(sd["result"]["ok"], true);
     assert_eq!(sd["result"]["value"]["writable"], true);
     assert_eq!(sd["result"]["value"]["hasDocument"], true);
-    assert!(sd["result"]["value"]["namespaces"].as_array().unwrap().len() >= 8);
+    assert!(
+        sd["result"]["value"]["namespaces"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    );
 
     let sm = rpc(
         &http,
@@ -353,13 +420,13 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         json!({
             "args": [
                 "llm-deepseek",
-                [{ "kind": "set", "path": ["model"], "value": "deepseek-reasoner" }],
-                0
+                [{ "op": "set", "path": ["model"], "value": "deepseek-reasoner" }],
+                1
             ]
         }),
     )
     .await;
-    assert_eq!(sm["result"]["ok"], true);
+    assert_eq!(sm["result"]["ok"], true, "settings/mutate failed: {sm}");
     assert_eq!(sm["result"]["value"]["value"]["model"], "deepseek-reasoner");
 
     let sm_conflict = rpc(
@@ -371,7 +438,7 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         json!({
             "args": [
                 "llm-deepseek",
-                [{ "kind": "set", "path": ["model"], "value": "other" }],
+                [{ "op": "set", "path": ["model"], "value": "other" }],
                 0
             ]
         }),
@@ -380,7 +447,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(sm_conflict["result"]["ok"], false);
     assert_eq!(sm_conflict["result"]["error"]["code"], "settings/conflict");
 
-    let open_doc = rpc(&http, &base, &bearer, "s4", "settings/openSettingsDocument", json!({})).await;
+    let open_doc = rpc(
+        &http,
+        &base,
+        &bearer,
+        "s4",
+        "settings/openSettingsDocument",
+        json!({}),
+    )
+    .await;
     assert_eq!(open_doc["result"]["value"]["opened"], true);
 
     // 2. Credentials batched describe + set/unset
@@ -413,7 +488,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     let ap = rpc(&http, &base, &bearer, "a2", "account/getProfile", json!({})).await;
     assert_eq!(ap["result"]["ok"], true);
     assert_eq!(ap["result"]["value"], Value::Null);
-    let ah = rpc(&http, &base, &bearer, "a3", "account/hasRunningAccountTasks", json!({})).await;
+    let ah = rpc(
+        &http,
+        &base,
+        &bearer,
+        "a3",
+        "account/hasRunningAccountTasks",
+        json!({}),
+    )
+    .await;
     assert_eq!(ah["result"]["value"], false);
 
     ws.send(WsMsg::Text(
@@ -439,7 +522,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
 
     let lp = rpc(&http, &base, &bearer, "l1", "llm/listProviders", json!({})).await;
     assert_eq!(lp["result"]["value"].as_array().unwrap()[0]["id"], "stub");
-    let lcp = rpc(&http, &base, &bearer, "l2", "llm/listConfigurableProviders", json!({})).await;
+    let lcp = rpc(
+        &http,
+        &base,
+        &bearer,
+        "l2",
+        "llm/listConfigurableProviders",
+        json!({}),
+    )
+    .await;
     assert_eq!(lcp["result"]["ok"], true);
     let ldm = rpc(
         &http,
@@ -452,7 +543,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     .await;
     assert_eq!(ldm["result"]["value"][0]["id"], "stub-flash");
 
-    let ws_init = rpc(&http, &base, &bearer, "ws0", "workspace/initializeDefault", json!({})).await;
+    let ws_init = rpc(
+        &http,
+        &base,
+        &bearer,
+        "ws0",
+        "workspace/initializeDefault",
+        json!({}),
+    )
+    .await;
     assert_eq!(ws_init["result"]["ok"], true);
     let ws_cr = rpc(
         &http,
@@ -468,10 +567,32 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .unwrap()
         .to_string();
 
-    let c1 = rpc(&http, &base, &bearer, "sc1", "session/create", json!({ "cwd": ws_dir.to_string_lossy() })).await;
-    let s1 = c1["result"]["value"]["sessionId"].as_str().unwrap().to_string();
-    let c2 = rpc(&http, &base, &bearer, "sc2", "session/create", json!({ "cwd": ws_dir.to_string_lossy() })).await;
-    let s2 = c2["result"]["value"]["sessionId"].as_str().unwrap().to_string();
+    let c1 = rpc(
+        &http,
+        &base,
+        &bearer,
+        "sc1",
+        "session/create",
+        json!({ "cwd": ws_dir.to_string_lossy() }),
+    )
+    .await;
+    let s1 = c1["result"]["value"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c2 = rpc(
+        &http,
+        &base,
+        &bearer,
+        "sc2",
+        "session/create",
+        json!({ "cwd": ws_dir.to_string_lossy() }),
+    )
+    .await;
+    let s2 = c2["result"]["value"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let isb = rpc(
         &http,
@@ -486,8 +607,21 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(isb["result"]["value"]["sessionOrder"], json!([s2, s1]));
 
     // Permission presets & Agent presets
-    let pcat = rpc(&http, &base, &bearer, "p1", "permissionPresets/catalog", json!({})).await;
-    assert!(!pcat["result"]["value"]["options"].as_array().unwrap().is_empty());
+    let pcat = rpc(
+        &http,
+        &base,
+        &bearer,
+        "p1",
+        "permissionPresets/catalog",
+        json!({}),
+    )
+    .await;
+    assert!(
+        !pcat["result"]["value"]["options"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let pset = rpc(
         &http,
         &base,
@@ -500,7 +634,12 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(pset["result"]["value"]["currentValue"], "read-only");
 
     let alist = rpc(&http, &base, &bearer, "ap1", "agentPresets/list", json!({})).await;
-    assert!(!alist["result"]["value"]["presets"].as_array().unwrap().is_empty());
+    assert!(
+        !alist["result"]["value"]["presets"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let aread = rpc(
         &http,
         &base,
@@ -523,8 +662,22 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(asel["result"]["value"], "standard");
 
     // 5. Commands, Skills, FileReferences alias, SessionFeedback alias, Goals
-    let clist = rpc(&http, &base, &bearer, "cmd1", "commands/list", json!({ "sessionId": s1 })).await;
-    assert!(clist["result"]["value"].as_array().unwrap().iter().any(|c| c["name"] == "ping"));
+    let clist = rpc(
+        &http,
+        &base,
+        &bearer,
+        "cmd1",
+        "commands/list",
+        json!({ "sessionId": s1 }),
+    )
+    .await;
+    assert!(
+        clist["result"]["value"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "ping")
+    );
     let cexec = rpc(
         &http,
         &base,
@@ -538,11 +691,30 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     assert_eq!(cexec["result"]["value"]["result"]["text"], "pong");
 
     let sk = rpc(&http, &base, &bearer, "sk1", "skills/list", json!({})).await;
-    assert!(sk["result"]["value"]["skills"].as_array().unwrap().iter().any(|x| x["name"] == "demo-skill"));
+    assert!(
+        sk["result"]["value"]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["name"] == "demo-skill")
+    );
 
-    let fr = rpc(&http, &base, &bearer, "fr1", "fileReferences/list", json!({ "query": "helper", "sessionId": s1 })).await;
+    let fr = rpc(
+        &http,
+        &base,
+        &bearer,
+        "fr1",
+        "fileReferences/list",
+        json!({ "query": "helper", "sessionId": s1 }),
+    )
+    .await;
     assert_eq!(fr["result"]["ok"], true);
-    assert!(!fr["result"]["value"]["candidates"].as_array().unwrap().is_empty());
+    assert!(
+        !fr["result"]["value"]["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let fb = rpc(
         &http,
@@ -566,12 +738,37 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     .await;
     assert_eq!(gc["result"]["ok"], true);
     let gref = gc["result"]["value"]["ref"].clone();
-    let gg = rpc(&http, &base, &bearer, "g2", "goals/get", json!({ "sessionId": s1 })).await;
+    let gg = rpc(
+        &http,
+        &base,
+        &bearer,
+        "g2",
+        "goals/get",
+        json!({ "sessionId": s1 }),
+    )
+    .await;
     assert_eq!(gg["result"]["value"]["objective"], "Ship parity");
-    let gp = rpc(&http, &base, &bearer, "g3", "goals/pause", json!({ "args": [s1, gref] })).await;
+    let gp = rpc(
+        &http,
+        &base,
+        &bearer,
+        "g3",
+        "goals/pause",
+        json!({ "args": [s1, gref] }),
+    )
+    .await;
     assert_eq!(gp["result"]["value"]["phase"], "paused");
-    let gp_ref = json!({ "id": gp["result"]["value"]["id"], "revision": gp["result"]["value"]["revision"] });
-    let gclr = rpc(&http, &base, &bearer, "g4", "goals/clear", json!({ "args": [s1, gp_ref] })).await;
+    let gp_ref =
+        json!({ "id": gp["result"]["value"]["id"], "revision": gp["result"]["value"]["revision"] });
+    let gclr = rpc(
+        &http,
+        &base,
+        &bearer,
+        "g4",
+        "goals/clear",
+        json!({ "args": [s1, gp_ref] }),
+    )
+    .await;
     assert_eq!(gclr["result"]["ok"], true);
 
     // 6. workspaceFiles/search & directoryPicker/{list, createDirectory}
@@ -591,7 +788,13 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     )
     .await;
     assert_eq!(wf["result"]["ok"], true);
-    assert!(wf["result"]["value"]["matches"].as_array().unwrap().iter().any(|m| m["path"] == "sub/helper.ts"));
+    assert!(
+        wf["result"]["value"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["path"] == "sub/helper.ts")
+    );
 
     let dp_list = rpc(
         &http,
@@ -603,7 +806,12 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     )
     .await;
     assert_eq!(dp_list["result"]["ok"], true);
-    assert!(!dp_list["result"]["value"]["entries"].as_array().unwrap().is_empty());
+    assert!(
+        !dp_list["result"]["value"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let dp_mk = rpc(
         &http,
@@ -632,9 +840,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         }),
     )
     .await;
-    let sch_id = sch_cr["result"]["value"]["schedule"]["id"].as_str().unwrap().to_string();
+    let sch_id = sch_cr["result"]["value"]["schedule"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let sch_cat = rpc(&http, &base, &bearer, "sch2", "schedule/catalog", json!({})).await;
-    assert_eq!(sch_cat["result"]["value"].as_array().unwrap()[0]["status"], "active");
+    assert_eq!(
+        sch_cat["result"]["value"].as_array().unwrap()[0]["status"],
+        "active"
+    );
     let sch_ed = rpc(
         &http,
         &base,
@@ -645,9 +859,25 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     )
     .await;
     assert_eq!(sch_ed["result"]["value"]["status"], "paused");
-    let sch_lim = rpc(&http, &base, &bearer, "sch4", "schedule/deliveryLimits", json!({})).await;
+    let sch_lim = rpc(
+        &http,
+        &base,
+        &bearer,
+        "sch4",
+        "schedule/deliveryLimits",
+        json!({}),
+    )
+    .await;
     assert_eq!(sch_lim["result"]["value"]["newSessionIntervalSeconds"], 60);
-    let sch_del = rpc(&http, &base, &bearer, "sch5", "schedule/deleteInactive", json!({})).await;
+    let sch_del = rpc(
+        &http,
+        &base,
+        &bearer,
+        "sch5",
+        "schedule/deleteInactive",
+        json!({}),
+    )
+    .await;
     assert_eq!(sch_del["result"]["value"]["deleted"], 1);
 
     // 8. session/control, sessionStatus/{follow,mark}, session/wait, terminal/{shells,environment,watch}, mcpManager/watch, pluginEvents/follow, boot helpers
@@ -737,7 +967,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
             None,
         )
         .unwrap();
-    let wait_res = rpc(&http, &base, &bearer, "sw1", "session/wait", json!({ "sessionId": s1, "timeoutMs": 500 })).await;
+    let wait_res = rpc(
+        &http,
+        &base,
+        &bearer,
+        "sw1",
+        "session/wait",
+        json!({ "sessionId": s1, "timeoutMs": 500 }),
+    )
+    .await;
     assert_eq!(wait_res["result"]["value"]["reason"], "idle");
 
     // Terminal create -> rename -> retain -> close & observeEvent/observeProjections/observeState & schedule view/history/run
@@ -822,10 +1060,22 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
     for (method, payload) in [
         ("session/initializeDefaultModel", json!({})),
         ("session/canOpenWorkspacePath", json!({})),
-        ("session/workspacePathApplications", json!({ "path": ws_dir.to_string_lossy() })),
-        ("session/updateQueue", json!({ "sessionId": s1, "itemId": "q1", "action": "cancel" })),
-        ("sessionReferenceResolver/candidates", json!({ "query": "" })),
-        ("userQuestions/answer", json!({ "args": [s1, "missing-q", []] })),
+        (
+            "session/workspacePathApplications",
+            json!({ "path": ws_dir.to_string_lossy() }),
+        ),
+        (
+            "session/updateQueue",
+            json!({ "sessionId": s1, "itemId": "q1", "action": "cancel" }),
+        ),
+        (
+            "sessionReferenceResolver/candidates",
+            json!({ "query": "" }),
+        ),
+        (
+            "userQuestions/answer",
+            json!({ "args": [s1, "missing-q", []] }),
+        ),
         ("schedule/view", json!({ "id": "missing-sch" })),
         ("schedule/history", json!({ "id": "missing-sch" })),
         ("schedule/run", json!({ "id": "missing-sch" })),

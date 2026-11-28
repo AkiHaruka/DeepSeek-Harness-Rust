@@ -630,6 +630,20 @@ impl Plugin for AgentPresetRegistryPlugin {
         "agent-preset-registry"
     }
 
+    fn config_schema(&self) -> Option<Value> {
+        Some(json!({
+            "type": "object",
+            "dict": {
+                "default": { "type": "string", "meta": { "default": "standard" } },
+                "selectedDefault": { "type": "string" }
+            }
+        }))
+    }
+
+    fn config_volatile_paths(&self) -> &'static [&'static str] {
+        &["selectedDefault"]
+    }
+
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: AgentPresetRegistryConfig = if config.is_null() {

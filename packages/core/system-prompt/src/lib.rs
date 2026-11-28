@@ -1,12 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_llm::ToolSchema;
+use dsh_scope::{AnonymousEntries, ScopeKey, ScopedLayers, scope_of};
+use dsh_session::{Session, SessionDisposedEvent};
+use dsh_session_projection::SessionProjectionRegistry;
 use dsh_util::SessionId;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::Value;
+
+mod admission;
+mod projection;
+mod surface;
+
+pub use admission::{
+    RenderedSection, SystemAdmission, SystemUpdate, assemble_system_admission,
+    assert_distinct_sections, compare_names, compare_sections,
+};
+pub use projection::{
+    CommittedSection, SectionAdmissions, SectionAdmissionsProjection, apply_section_admission,
+};
 
 pub const HARNESS_IDENTITY_SECTION: &str = "harness:identity";
 pub const HARNESS_IDENTITY_TEXT: &str = "You are an AI agent powered by DeepSeek Harness.";
@@ -95,6 +111,7 @@ impl Default for SystemPromptConfig {
     }
 }
 
+/// Compatibility input for a static prompt section.
 #[derive(Debug, Clone)]
 pub struct PromptSection {
     pub name: String,
@@ -102,6 +119,7 @@ pub struct PromptSection {
     pub text: String,
 }
 
+/// Compatibility input for a static section with transition metadata.
 #[derive(Debug, Clone)]
 pub struct PromptSectionSpec {
     pub name: String,
@@ -114,11 +132,11 @@ pub struct PromptSectionSpec {
 }
 
 impl From<PromptSection> for PromptSectionSpec {
-    fn from(s: PromptSection) -> Self {
+    fn from(section: PromptSection) -> Self {
         Self {
-            name: s.name,
-            order: s.order,
-            text: s.text,
+            name: section.name,
+            order: section.order,
+            text: section.text,
             interpolate: true,
             complete: false,
             replacement: None,
@@ -127,14 +145,194 @@ impl From<PromptSection> for PromptSectionSpec {
     }
 }
 
+/// Context supplied to one prompt assembly.
+#[derive(Clone)]
+pub struct AssembleContext {
+    pub session: Option<Arc<Session>>,
+    pub scope: Option<ScopeKey>,
+    pub model: String,
+}
+
+/// Dynamic section registration input.
+#[derive(Clone)]
+pub struct PromptSectionProvider {
+    pub name: String,
+    pub order: f64,
+    pub text: Arc<dyn Fn(&AssembleContext) -> String + Send + Sync>,
+    pub interpolate: Option<bool>,
+    pub complete: Option<bool>,
+    pub replacement: Option<String>,
+    pub retirement: Option<String>,
+}
+
+impl PromptSectionProvider {
+    pub fn new<F>(name: impl Into<String>, order: f64, text: F) -> Self
+    where
+        F: Fn(&AssembleContext) -> String + Send + Sync + 'static,
+    {
+        Self {
+            name: name.into(),
+            order,
+            text: Arc::new(text),
+            interpolate: None,
+            complete: None,
+            replacement: None,
+            retirement: None,
+        }
+    }
+}
+
+/// Tool schemas contributed by one provider for a specific assembly.
+#[derive(Debug, Clone)]
+pub struct ToolProviderResult {
+    pub schemas: Vec<ToolSchema>,
+    /// Pre-restriction tool universe used to validate configured ordering.
+    pub known_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssembledSection {
+    pub name: String,
+    pub order: f64,
+    pub text: String,
+    pub interpolate: bool,
+    pub complete: bool,
+    pub replacement: Option<String>,
+    pub retire: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssembledContext {
+    pub name: String,
+    pub text: String,
+    pub interpolate: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextSnapshotSection {
     pub name: String,
     pub text: String,
 }
 
+/// Captured model inputs plus the session-bound admission closure.
+pub struct PromptAssembly {
+    pub sections: Vec<AssembledSection>,
+    pub contexts: Vec<AssembledContext>,
+    pub variables: HashMap<String, Option<String>>,
+    pub tools: Vec<ToolSchema>,
+    captured_sections: Vec<RenderedSection>,
+    session: Option<Arc<Session>>,
+    admission: Option<Arc<SessionProjectionRegistry>>,
+}
+
+impl PromptAssembly {
+    /// Render the current presentation for diagnostics and compatibility callers.
+    pub fn render_prompt(&self) -> String {
+        let vars: HashMap<String, String> = self
+            .variables
+            .iter()
+            .filter_map(|(name, value)| value.as_ref().map(|value| (name.clone(), value.clone())))
+            .collect();
+        self.sections
+            .iter()
+            .filter(|section| !section.retire)
+            .map(|section| {
+                if section.interpolate {
+                    interpolate_lenient(&section.text, &vars)
+                } else {
+                    section.text.clone()
+                }
+            })
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Return the durable writes for one attempt. Retries write only a pending rebuild.
+    pub fn system_updates(&self, retry: bool) -> anyhow::Result<Vec<SystemUpdate>> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let admission = self
+            .admission
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("systemSections projection is not registered"))?;
+        let raw = admission
+            .state_of(session, "systemSections")
+            .ok_or_else(|| anyhow::anyhow!("systemSections projection is not registered"))?;
+        let state: SectionAdmissions = serde_json::from_value(raw)
+            .map_err(|error| anyhow::anyhow!("invalid systemSections state: {error}"))?;
+        if retry && !state.needs_rebuild {
+            return Ok(Vec::new());
+        }
+
+        match assemble_system_admission(&state, &self.captured_sections) {
+            SystemAdmission::Append { messages } => {
+                if messages.is_empty()
+                    && surface::fold_surface(&session.snapshot_events()).is_empty()
+                {
+                    return Ok(vec![SystemUpdate::append_empty()]);
+                }
+                Ok(messages.into_iter().map(SystemUpdate::append).collect())
+            }
+            SystemAdmission::Rebuild { message } => {
+                let nodes = surface::system_nodes(&session.snapshot_events());
+                let Some((head, additions)) = nodes.split_first() else {
+                    return Ok(vec![SystemUpdate::append(message)]);
+                };
+                let mut updates = Vec::new();
+                for addition in additions {
+                    if !addition.is_empty {
+                        updates.push(SystemUpdate::clear(addition.seq));
+                    }
+                }
+                updates.push(SystemUpdate::replace(message, head.seq));
+                Ok(updates)
+            }
+        }
+    }
+}
+
+type SectionText = Arc<dyn Fn(&AssembleContext) -> String + Send + Sync>;
+type ToolProvider = Arc<dyn Fn(&AssembleContext) -> ToolProviderResult + Send + Sync>;
+type VariableProvider = Arc<dyn Fn(&AssembleContext) -> Option<String> + Send + Sync>;
 type ContextRenderer = Arc<dyn Fn(&SessionId) -> Option<String> + Send + Sync>;
-type VariableProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
+struct SectionDefinition {
+    name: String,
+    order: f64,
+    text: SectionText,
+    interpolate: bool,
+    complete: bool,
+    replacement: Option<String>,
+    retirement: Option<String>,
+}
+
+#[derive(Clone)]
+struct SectionRegistration {
+    id: u64,
+    definition: SectionDefinition,
+    /// Zero means live; otherwise the service-local disposal order.
+    disposed_at: Arc<AtomicU64>,
+}
+
+impl SectionRegistration {
+    fn is_live(&self) -> bool {
+        self.disposed_at.load(Ordering::Acquire) == 0
+    }
+
+    fn disposal_order(&self) -> u64 {
+        self.disposed_at.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone)]
+struct NamedRegistration<T> {
+    id: u64,
+    value: T,
+}
 
 #[derive(Clone)]
 struct ContextEntry {
@@ -145,10 +343,47 @@ struct ContextEntry {
     renderer: ContextRenderer,
 }
 
+#[derive(Default)]
+struct PromptLayer {
+    sections: RwLock<HashMap<String, Vec<SectionRegistration>>>,
+    contexts: RwLock<HashMap<String, Vec<NamedRegistration<ContextEntry>>>>,
+    runtime_context_suppressors: AnonymousEntries<()>,
+    tool_providers: AnonymousEntries<ToolProvider>,
+    variables: RwLock<HashMap<String, Vec<NamedRegistration<VariableProvider>>>>,
+}
+
+struct PromptRegistry {
+    layers: ScopedLayers<PromptLayer>,
+    next_registration_id: AtomicU64,
+    retirement_order: AtomicU64,
+}
+
+impl PromptRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            layers: ScopedLayers::new(PromptLayer::default()),
+            next_registration_id: AtomicU64::new(1),
+            retirement_order: AtomicU64::new(1),
+        })
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_registration_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn next_disposal_order(&self) -> u64 {
+        self.retirement_order.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+type CapturedSources = HashMap<String, Vec<SectionRegistration>>;
+
+/// Registry and assembly service for system sections, runtime context, tools, and variables.
 pub struct SystemPromptService {
-    sections: RwLock<Vec<PromptSectionSpec>>,
-    contexts: RwLock<Vec<ContextEntry>>,
-    variables: RwLock<HashMap<String, VariableProvider>>,
+    ctx: Context,
+    scope: Option<ScopeKey>,
+    registry: Arc<PromptRegistry>,
+    session_sources: RwLock<HashMap<SessionId, CapturedSources>>,
     complete_prompt: RwLock<Option<String>>,
     suppress_runtime_context: RwLock<bool>,
     tool_order: RwLock<Option<Vec<String>>>,
@@ -157,9 +392,10 @@ pub struct SystemPromptService {
 impl SystemPromptService {
     pub fn standalone() -> Self {
         Self {
-            sections: RwLock::new(Vec::new()),
-            contexts: RwLock::new(Vec::new()),
-            variables: RwLock::new(HashMap::new()),
+            ctx: Context::root(),
+            scope: None,
+            registry: PromptRegistry::new(),
+            session_sources: RwLock::new(HashMap::new()),
             complete_prompt: RwLock::new(None),
             suppress_runtime_context: RwLock::new(false),
             tool_order: RwLock::new(None),
@@ -167,9 +403,20 @@ impl SystemPromptService {
     }
 
     pub fn new(ctx: Context, cfg: SystemPromptConfig) -> Arc<Self> {
-        let svc = Arc::new(Self::standalone());
-        if let Some(ref order) = cfg.tool_order {
-            let _ = svc.set_tool_order(Some(order.clone()));
+        let scope = scope_of(&ctx);
+        let svc = Arc::new(Self {
+            ctx: ctx.clone(),
+            scope,
+            registry: PromptRegistry::new(),
+            session_sources: RwLock::new(HashMap::new()),
+            complete_prompt: RwLock::new(None),
+            suppress_runtime_context: RwLock::new(false),
+            tool_order: RwLock::new(None),
+        });
+
+        if let Some(order) = cfg.tool_order {
+            svc.set_tool_order(Some(order))
+                .expect("valid default tool order");
         }
         if !cfg.include_runtime_context {
             svc.set_suppress_runtime_context(true);
@@ -186,7 +433,8 @@ impl SystemPromptService {
                     replacement: None,
                     retirement: None,
                 },
-            );
+            )
+            .expect("valid default identity section");
         }
         if !cfg.persona_prefix.is_empty() {
             svc.add_section(
@@ -208,16 +456,26 @@ impl SystemPromptService {
                 },
             );
         }
+
+        let weak = Arc::downgrade(&svc);
+        let disposed = ctx.on_emit::<SessionDisposedEvent, _>("session/disposed", move |event| {
+            if let Some(service) = weak.upgrade() {
+                service.session_sources.write().remove(&event.session_id);
+            }
+        });
+        ctx.fiber().add_disposer(disposed);
         ctx.provide_named("systemPrompt", Arc::clone(&svc));
         svc
     }
 
     pub fn set_complete_prompt(&self, prompt: Option<String>) {
         *self.complete_prompt.write() = prompt;
+        self.ctx.emit("system-prompt/change", &());
     }
 
     pub fn set_suppress_runtime_context(&self, suppress: bool) {
         *self.suppress_runtime_context.write() = suppress;
+        self.ctx.emit("system-prompt/change", &());
     }
 
     pub fn is_runtime_context_suppressed(&self) -> bool {
@@ -225,56 +483,192 @@ impl SystemPromptService {
     }
 
     pub fn set_tool_order(&self, order: Option<Vec<String>>) -> anyhow::Result<()> {
-        if let Some(ref list) = order {
-            validate_tool_order(list)?;
+        if let Some(order) = order.as_ref() {
+            validate_tool_order(order)?;
         }
         *self.tool_order.write() = order;
+        self.ctx.emit("system-prompt/change", &());
         Ok(())
     }
 
-    pub fn add_variable(
-        &self,
-        ctx: &Context,
-        name: impl Into<String>,
-        provider: impl Fn() -> Option<String> + Send + Sync + 'static,
-    ) -> Disposer {
-        let name = name.into();
-        let name_c = name.clone();
-        self.variables.write().insert(name, Arc::new(provider));
-        let ctx_c = ctx.clone();
-        let d = Disposer::new(move || {
-            if let Some(svc) = ctx_c.get::<SystemPromptService>() {
-                svc.variables.write().remove(&name_c);
+    fn register_section(&self, ctx: &Context, definition: SectionDefinition) -> Disposer {
+        let layer = self.registry.layers.layer_for(ctx);
+        let id = self.registry.next_id();
+        let registration = SectionRegistration {
+            id,
+            definition,
+            disposed_at: Arc::new(AtomicU64::new(0)),
+        };
+        layer
+            .sections
+            .write()
+            .entry(registration.definition.name.clone())
+            .or_default()
+            .push(registration.clone());
+
+        let registry = Arc::clone(&self.registry);
+        let layer_for_cleanup = Arc::clone(&layer);
+        let name = registration.definition.name.clone();
+        let registration_for_cleanup = registration.clone();
+        let ctx_for_cleanup = ctx.clone();
+        let disposer = Disposer::new(move || {
+            registration_for_cleanup
+                .disposed_at
+                .store(registry.next_disposal_order(), Ordering::Release);
+            let mut sections = layer_for_cleanup.sections.write();
+            if let Some(registrations) = sections.get_mut(&name) {
+                registrations.retain(|item| item.id != id);
+                if registrations.is_empty() {
+                    sections.remove(&name);
+                }
             }
+            drop(sections);
+            ctx_for_cleanup.emit("system-prompt/change", &());
         });
-        ctx.fiber().add_disposer(d.clone());
-        d
+        ctx.fiber().add_disposer(disposer.clone());
+        ctx.emit("system-prompt/change", &());
+        disposer
     }
 
     pub fn add_section(&self, ctx: &Context, section: PromptSection) -> Disposer {
         self.add_section_spec(ctx, section.into())
+            .expect("static prompt section is valid")
     }
 
-    pub fn add_section_spec(&self, ctx: &Context, section: PromptSectionSpec) -> Disposer {
-        let name = section.name.clone();
+    pub fn add_section_spec(
+        &self,
+        ctx: &Context,
+        section: PromptSectionSpec,
+    ) -> anyhow::Result<Disposer> {
+        if section
+            .retirement
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
         {
-            let mut guard = self.sections.write();
-            guard.retain(|s| s.name != name);
-            guard.push(section);
+            anyhow::bail!(
+                "retirement for prompt section \"{}\" requires nonempty literal text",
+                section.name
+            );
         }
-        let ctx_c = ctx.clone();
-        let d = Disposer::new(move || {
-            if let Some(svc) = ctx_c.get::<SystemPromptService>() {
-                svc.sections.write().retain(|s| s.name != name);
+        let text = section.text.clone();
+        self.register_section(
+            ctx,
+            SectionDefinition {
+                name: section.name,
+                order: section.order as f64,
+                text: Arc::new(move |_| text.clone()),
+                interpolate: section.interpolate,
+                complete: section.complete,
+                replacement: section.replacement,
+                retirement: section.retirement,
+            },
+        )
+        .pipe(Ok)
+    }
+
+    pub fn add_dynamic_section(
+        &self,
+        ctx: &Context,
+        section: PromptSectionProvider,
+    ) -> anyhow::Result<Disposer> {
+        if section.name.is_empty() {
+            anyhow::bail!("prompt section name must be nonempty");
+        }
+        if !section.order.is_finite() {
+            anyhow::bail!(
+                "prompt section \"{}\" order must be a finite number",
+                section.name
+            );
+        }
+        if section
+            .retirement
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            anyhow::bail!(
+                "retirement for prompt section \"{}\" requires nonempty literal text",
+                section.name
+            );
+        }
+        self.register_section(
+            ctx,
+            SectionDefinition {
+                name: section.name,
+                order: section.order,
+                text: section.text,
+                interpolate: section.interpolate.unwrap_or(true),
+                complete: section.complete.unwrap_or(false),
+                replacement: section.replacement,
+                retirement: section.retirement,
+            },
+        )
+        .pipe(Ok)
+    }
+
+    fn register_variable(
+        &self,
+        ctx: &Context,
+        name: String,
+        provider: VariableProvider,
+    ) -> Disposer {
+        let layer = self.registry.layers.layer_for(ctx);
+        let id = self.registry.next_id();
+        layer
+            .variables
+            .write()
+            .entry(name.clone())
+            .or_default()
+            .push(NamedRegistration {
+                id,
+                value: provider,
+            });
+        let layer_for_cleanup = Arc::clone(&layer);
+        let inner = Disposer::new(move || {
+            let mut variables = layer_for_cleanup.variables.write();
+            if let Some(registrations) = variables.get_mut(&name) {
+                registrations.retain(|item| item.id != id);
+                if registrations.is_empty() {
+                    variables.remove(&name);
+                }
             }
         });
-        ctx.fiber().add_disposer(d.clone());
-        d
+        let disposer = track_change(ctx, inner);
+        ctx.emit("system-prompt/change", &());
+        disposer
     }
 
-    /// Register a per-request dynamic context provider (e.g. `sandbox:policy`)
-    /// rendered into `<system-reminder>` runtime-context snapshots without mutating
-    /// the stable system prompt.
+    pub fn add_variable<F>(&self, ctx: &Context, name: impl Into<String>, provider: F) -> Disposer
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.register_variable(ctx, name.into(), Arc::new(move |_| provider()))
+    }
+
+    fn register_context(&self, ctx: &Context, entry: ContextEntry) -> Disposer {
+        let layer = self.registry.layers.layer_for(ctx);
+        let id = self.registry.next_id();
+        let name = entry.name.clone();
+        layer
+            .contexts
+            .write()
+            .entry(name.clone())
+            .or_default()
+            .push(NamedRegistration { id, value: entry });
+        let layer_for_cleanup = Arc::clone(&layer);
+        let inner = Disposer::new(move || {
+            let mut contexts = layer_for_cleanup.contexts.write();
+            if let Some(registrations) = contexts.get_mut(&name) {
+                registrations.retain(|item| item.id != id);
+                if registrations.is_empty() {
+                    contexts.remove(&name);
+                }
+            }
+        });
+        let disposer = track_change(ctx, inner);
+        ctx.emit("system-prompt/change", &());
+        disposer
+    }
+
     pub fn add_context(
         &self,
         ctx: &Context,
@@ -305,50 +699,151 @@ impl SystemPromptService {
         renderer: impl Fn(&SessionId) -> Option<String> + Send + Sync + 'static,
     ) -> Disposer {
         let name = name.into();
-        let name_c = name.clone();
-        {
-            let mut guard = self.contexts.write();
-            guard.retain(|c| c.name != name);
-            guard.push(ContextEntry {
-                name,
+        self.register_context(
+            ctx,
+            ContextEntry {
+                name: name.clone(),
                 order,
                 required,
                 interpolate,
                 renderer: Arc::new(renderer),
-            });
-        }
-        let ctx_c = ctx.clone();
-        let d = Disposer::new(move || {
-            if let Some(svc) = ctx_c.get::<SystemPromptService>() {
-                svc.contexts.write().retain(|c| c.name != name_c);
+            },
+        )
+    }
+
+    pub fn add_tool_provider<F>(&self, ctx: &Context, provider: F) -> Disposer
+    where
+        F: Fn(&AssembleContext) -> ToolProviderResult + Send + Sync + 'static,
+    {
+        let layer = self.registry.layers.layer_for(ctx);
+        let inner = layer.tool_providers.insert(Arc::new(provider));
+        let disposer = track_change(ctx, inner);
+        ctx.emit("system-prompt/change", &());
+        disposer
+    }
+
+    pub fn suppress_runtime_context(&self, ctx: &Context) -> Disposer {
+        let layer = self.registry.layers.layer_for(ctx);
+        let inner = layer.runtime_context_suppressors.insert(());
+        let disposer = track_change(ctx, inner);
+        ctx.emit("system-prompt/change", &());
+        disposer
+    }
+
+    fn effective_sections(
+        &self,
+        ctx: &Context,
+        scope: Option<ScopeKey>,
+    ) -> (
+        HashMap<String, SectionDefinition>,
+        HashMap<String, Vec<SectionRegistration>>,
+    ) {
+        let mut definitions = HashMap::new();
+        let mut visible = HashMap::new();
+        for layer in self.registry.layers.visible_layers(ctx, scope) {
+            let sections = layer.sections.read();
+            for (name, registrations) in sections.iter() {
+                let mut all: Vec<SectionRegistration> = visible.remove(name).unwrap_or_default();
+                all.extend(registrations.iter().cloned());
+                visible.insert(name.clone(), all);
+                for registration in registrations {
+                    definitions.insert(name.clone(), registration.definition.clone());
+                }
             }
+        }
+        (definitions, visible)
+    }
+
+    fn effective_contexts(&self, ctx: &Context, scope: Option<ScopeKey>) -> Vec<ContextEntry> {
+        let mut by_name: HashMap<String, ContextEntry> = HashMap::new();
+        for layer in self.registry.layers.visible_layers(ctx, scope) {
+            for registrations in layer.contexts.read().values() {
+                if let Some(registration) = registrations.last() {
+                    by_name.insert(registration.value.name.clone(), registration.value.clone());
+                }
+            }
+        }
+        let mut entries: Vec<ContextEntry> = by_name.into_values().collect();
+        entries.sort_by(|left, right| {
+            left.order
+                .cmp(&right.order)
+                .then_with(|| compare_names(&left.name, &right.name))
         });
-        ctx.fiber().add_disposer(d.clone());
-        d
+        entries
+    }
+
+    fn effective_variables(
+        &self,
+        ctx: &Context,
+        scope: Option<ScopeKey>,
+    ) -> HashMap<String, VariableProvider> {
+        let mut providers = HashMap::new();
+        for layer in self.registry.layers.visible_layers(ctx, scope) {
+            for (name, registrations) in layer.variables.read().iter() {
+                if let Some(registration) = registrations.last() {
+                    providers.insert(name.clone(), registration.value.clone());
+                }
+            }
+        }
+        providers
+    }
+
+    fn effective_tool_providers(
+        &self,
+        ctx: &Context,
+        scope: Option<ScopeKey>,
+    ) -> Vec<ToolProvider> {
+        self.registry
+            .layers
+            .visible_layers(ctx, scope)
+            .into_iter()
+            .flat_map(|layer| layer.tool_providers.snapshot_cloned())
+            .collect()
+    }
+
+    fn runtime_context_suppressed(&self, ctx: &Context, scope: Option<ScopeKey>) -> bool {
+        *self.suppress_runtime_context.read()
+            || self
+                .registry
+                .layers
+                .visible_layers(ctx, scope)
+                .iter()
+                .any(|layer| !layer.runtime_context_suppressors.is_empty())
     }
 
     pub fn render_context_sections(&self, session_id: &SessionId) -> Vec<ContextSnapshotSection> {
-        let suppressed = *self.suppress_runtime_context.read();
-        let mut entries = self.contexts.read().clone();
-        entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
-        let vars = self.resolve_variables(None);
+        let entries = self.effective_contexts(&self.ctx, self.scope);
+        let vars = self
+            .effective_variables(&self.ctx, self.scope)
+            .into_iter()
+            .filter_map(|(name, provider)| {
+                provider(&AssembleContext {
+                    session: None,
+                    scope: self.scope,
+                    model: String::new(),
+                })
+                .map(|value| (name, value))
+            })
+            .collect();
+        let suppressed = self.runtime_context_suppressed(&self.ctx, self.scope);
         let mut out = Vec::new();
         for entry in entries {
             if suppressed && !entry.required {
                 continue;
             }
-            if let Some(raw) = (entry.renderer)(session_id) {
-                let text = if entry.interpolate {
-                    interpolate_lenient(&raw, &vars)
-                } else {
-                    raw
-                };
-                if !text.is_empty() {
-                    out.push(ContextSnapshotSection {
-                        name: entry.name,
-                        text,
-                    });
-                }
+            let Some(raw) = (entry.renderer)(session_id) else {
+                continue;
+            };
+            let text = if entry.interpolate {
+                interpolate_lenient(&raw, &vars)
+            } else {
+                raw
+            };
+            if !text.is_empty() {
+                out.push(ContextSnapshotSection {
+                    name: entry.name,
+                    text,
+                });
             }
         }
         out
@@ -356,7 +851,10 @@ impl SystemPromptService {
 
     pub fn assemble_context(&self, session_id: &SessionId) -> String {
         let sections = self.render_context_sections(session_id);
-        let body: Vec<&str> = sections.iter().map(|s| s.text.as_str()).collect();
+        let body: Vec<&str> = sections
+            .iter()
+            .map(|section| section.text.as_str())
+            .collect();
         let joined = body.join("\n\n");
         if joined.is_empty() {
             String::new()
@@ -367,84 +865,353 @@ impl SystemPromptService {
         }
     }
 
+    /// Legacy string assembly used by callers that do not yet pass a Session.
     pub fn assemble(&self, model: &str) -> String {
-        let vars = self.resolve_variables(Some(model));
-        if let Some(ref complete) = *self.complete_prompt.read() {
+        if let Some(complete) = self.complete_prompt.read().as_ref() {
+            let vars = self.resolve_variables(Some(model));
             return interpolate_lenient(complete, &vars).trim().to_string();
         }
-        let mut sections = self.sections.read().clone();
-        sections.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
-
-        if let Some(complete_sec) = sections.iter().find(|s| s.complete) {
-            let text = if complete_sec.interpolate {
-                interpolate_lenient(&complete_sec.text, &vars)
+        let context = AssembleContext {
+            session: None,
+            scope: self.scope,
+            model: model.to_string(),
+        };
+        let (mut definitions, _) = self.effective_sections(&self.ctx, self.scope);
+        let mut sections: Vec<SectionDefinition> =
+            definitions.drain().map(|(_, value)| value).collect();
+        sections.sort_by(|left, right| {
+            compare_sections(&left.name, left.order, &right.name, right.order)
+        });
+        if let Some(complete) = sections.iter().find(|section| section.complete) {
+            let text = (complete.text)(&context);
+            return if complete.interpolate {
+                interpolate_lenient(&text, &self.resolve_variables(Some(model)))
             } else {
-                complete_sec.text.clone()
-            };
-            return text.trim().to_string();
-        }
-
-        let mut parts = Vec::new();
-        for s in sections {
-            let text = if s.interpolate {
-                interpolate_lenient(&s.text, &vars)
-            } else {
-                s.text
-            };
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_string());
+                text
             }
+            .trim()
+            .to_string();
         }
-        parts.join("\n\n")
+        let vars = self.resolve_variables(Some(model));
+        sections
+            .into_iter()
+            .map(|section| {
+                let text = (section.text)(&context);
+                if section.interpolate {
+                    interpolate_lenient(&text, &vars)
+                } else {
+                    text
+                }
+            })
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
-    /// Order tool schemas canonically: by configured `toolOrder` (inserting unlisted
-    /// tools lexicographically at `<unlisted-tools>`), or lexicographically by name
-    /// when `toolOrder` is omitted.
-    pub fn order_tools(&self, mut tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
-        let order_opt = self.tool_order.read().clone();
-        let Some(tool_order) = order_opt else {
-            tools.sort_by(|a, b| a.name.cmp(&b.name));
-            return tools;
+    /// Assemble and capture all model inputs for one Session/scope.
+    pub fn assemble_for(
+        &self,
+        ctx: &Context,
+        context: &AssembleContext,
+    ) -> anyhow::Result<PromptAssembly> {
+        let scope = context.scope.or(self.scope);
+        let (definitions, visible) = self.effective_sections(ctx, scope);
+        let admission =
+            if context.session.is_some() {
+                Some(ctx.get::<SessionProjectionRegistry>().ok_or_else(|| {
+                    anyhow::anyhow!("sessionProjections service is not available")
+                })?)
+            } else {
+                None
+            };
+        let committed = if let (Some(session), Some(admission)) =
+            (context.session.as_ref(), admission.as_ref())
+        {
+            let raw = admission
+                .state_of(session, "systemSections")
+                .ok_or_else(|| anyhow::anyhow!("systemSections projection is not registered"))?;
+            serde_json::from_value::<SectionAdmissions>(raw)
+                .map_err(|error| anyhow::anyhow!("invalid systemSections state: {error}"))?
+        } else {
+            SectionAdmissions::empty()
         };
-        let listed: HashSet<&str> = tool_order.iter().map(String::as_str).collect();
-        let mut rest: Vec<ToolSchema> = tools
-            .iter()
-            .filter(|t| !listed.contains(t.name.as_str()))
-            .cloned()
-            .collect();
-        rest.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut by_name: HashMap<String, Vec<ToolSchema>> = HashMap::new();
-        for t in tools {
-            if listed.contains(t.name.as_str()) {
-                by_name.entry(t.name.clone()).or_default().push(t);
+        let variable_providers = self.effective_variables(ctx, scope);
+        let mut variables = HashMap::from([("model".to_string(), Some(context.model.clone()))]);
+        for (name, provider) in variable_providers {
+            variables.insert(name, provider(context));
+        }
+        let vars: HashMap<String, String> = variables
+            .iter()
+            .filter_map(|(name, value)| value.as_ref().map(|value| (name.clone(), value.clone())))
+            .collect();
+
+        let mut assembled = Vec::new();
+        let mut captured = Vec::new();
+        let mut complete_sections = Vec::new();
+        for definition in definitions.values().cloned() {
+            let raw_text = (definition.text)(context);
+            let rendered_text = if definition.interpolate {
+                interpolate_lenient(&raw_text, &vars)
+            } else {
+                raw_text.clone()
+            };
+            let section = AssembledSection {
+                name: definition.name.clone(),
+                order: definition.order,
+                text: raw_text,
+                interpolate: definition.interpolate,
+                complete: definition.complete,
+                replacement: definition.replacement.clone(),
+                retire: false,
+            };
+            if definition.complete {
+                complete_sections.push(section.clone());
+            }
+            captured.push(RenderedSection::Active {
+                name: definition.name,
+                order: definition.order,
+                text: rendered_text.trim().to_string(),
+                replacement: definition.replacement,
+                complete: definition.complete,
+            });
+            assembled.push(section);
+        }
+
+        if let Some(session) = context.session.as_ref() {
+            let mut all_sources = self.session_sources.write();
+            let sources = all_sources.entry(session.id().clone()).or_default();
+            for (name, registrations) in visible {
+                sources.insert(name, registrations);
+            }
+            let mut stale = Vec::new();
+            for (name, registrations) in sources.iter() {
+                if definitions.contains_key(name) {
+                    continue;
+                }
+                let last_disposed = registrations
+                    .iter()
+                    .filter(|registration| !registration.is_live())
+                    .max_by_key(|registration| registration.disposal_order());
+                let Some(registration) = last_disposed else {
+                    continue;
+                };
+                if !committed.contains(name) {
+                    stale.push(name.clone());
+                    continue;
+                }
+                let definition = &registration.definition;
+                let notice = definition.retirement.clone().unwrap_or_else(|| {
+                    format!("The earlier instructions from {name} no longer apply.")
+                });
+                assembled.push(AssembledSection {
+                    name: name.clone(),
+                    order: definition.order,
+                    text: notice.clone(),
+                    interpolate: false,
+                    complete: false,
+                    replacement: None,
+                    retire: true,
+                });
+                captured.push(RenderedSection::Retired {
+                    name: name.clone(),
+                    order: definition.order,
+                    notice,
+                    complete: false,
+                });
+            }
+            for name in stale {
+                sources.remove(&name);
             }
         }
 
+        if complete_sections.len() > 1 {
+            anyhow::bail!(
+                "multiple complete prompt sections are active: {}",
+                complete_sections
+                    .iter()
+                    .map(|section| format!("{:?}", section.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if let Some(complete) = complete_sections.into_iter().next() {
+            let rendered = if complete.interpolate {
+                interpolate_lenient(&complete.text, &vars)
+            } else {
+                complete.text.clone()
+            };
+            assembled = vec![complete.clone()];
+            captured = vec![RenderedSection::Active {
+                name: complete.name,
+                order: complete.order,
+                text: rendered.trim().to_string(),
+                replacement: complete.replacement,
+                complete: true,
+            }];
+        }
+
+        if let Some(complete) = self.complete_prompt.read().as_ref() {
+            let section = AssembledSection {
+                name: "deployment:complete".into(),
+                order: 0.0,
+                text: complete.clone(),
+                interpolate: true,
+                complete: true,
+                replacement: None,
+                retire: false,
+            };
+            assembled = vec![section.clone()];
+            captured = vec![RenderedSection::Active {
+                name: section.name,
+                order: section.order,
+                text: interpolate_lenient(&section.text, &vars).trim().to_string(),
+                replacement: None,
+                complete: true,
+            }];
+        }
+
+        assembled.sort_by(|left, right| {
+            compare_sections(&left.name, left.order, &right.name, right.order)
+        });
+        captured.sort_by(|left, right| {
+            compare_sections(left.name(), left.order(), right.name(), right.order())
+        });
+        assert_distinct_sections(&captured)?;
+
+        let context_session_id = context
+            .session
+            .as_ref()
+            .map(|session| session.id().clone())
+            .unwrap_or_else(|| SessionId::new(""));
+        let contexts = self
+            .effective_contexts(ctx, scope)
+            .into_iter()
+            .filter(|entry| !self.runtime_context_suppressed(ctx, scope) || entry.required)
+            .map(|entry| AssembledContext {
+                name: entry.name,
+                text: (entry.renderer)(&context_session_id).unwrap_or_default(),
+                interpolate: entry.interpolate,
+            })
+            .collect();
+
+        let mut tools = Vec::new();
+        let mut known_names = HashSet::new();
+        for provider in self.effective_tool_providers(ctx, scope) {
+            let result = provider(context);
+            known_names.extend(result.known_names.unwrap_or_else(|| {
+                result
+                    .schemas
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect()
+            }));
+            tools.extend(result.schemas);
+        }
+        let tools = self.order_tools_checked(tools, known_names)?;
+
+        Ok(PromptAssembly {
+            sections: assembled,
+            contexts,
+            variables,
+            tools,
+            captured_sections: captured,
+            session: context.session.clone(),
+            admission,
+        })
+    }
+
+    fn resolve_variables(&self, model: Option<&str>) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        if let Some(model) = model {
+            out.insert("model".to_string(), model.to_string());
+        }
+        let context = AssembleContext {
+            session: None,
+            scope: self.scope,
+            model: model.unwrap_or_default().to_string(),
+        };
+        for (name, provider) in self.effective_variables(&self.ctx, self.scope) {
+            if let Some(value) = provider(&context) {
+                out.insert(name, value);
+            }
+        }
+        out
+    }
+
+    /// Order tool schemas canonically. Compatibility wrapper retains the legacy infallible API.
+    pub fn order_tools(&self, mut tools: Vec<ToolSchema>) -> Vec<ToolSchema> {
+        let order = self.tool_order.read().clone();
+        let Some(order) = order else {
+            tools.sort_by(|left, right| compare_names(&left.name, &right.name));
+            return tools;
+        };
+        let listed: HashSet<&str> = order.iter().map(String::as_str).collect();
+        let mut rest: Vec<ToolSchema> = tools
+            .iter()
+            .filter(|tool| !listed.contains(tool.name.as_str()))
+            .cloned()
+            .collect();
+        rest.sort_by(|left, right| compare_names(&left.name, &right.name));
+        let mut by_name: HashMap<String, Vec<ToolSchema>> = HashMap::new();
+        for tool in tools {
+            if listed.contains(tool.name.as_str()) {
+                by_name.entry(tool.name.clone()).or_default().push(tool);
+            }
+        }
         let mut ordered = Vec::new();
-        for name in &tool_order {
+        for name in order {
             if name == TOOL_ORDER_REST {
                 ordered.append(&mut rest);
-            } else if let Some(group) = by_name.remove(name) {
+            } else if let Some(group) = by_name.remove(&name) {
                 ordered.extend(group);
             }
         }
         ordered
     }
 
-    fn resolve_variables(&self, model: Option<&str>) -> HashMap<String, String> {
-        let mut out = HashMap::new();
-        if let Some(m) = model {
-            out.insert("model".to_string(), m.to_string());
+    fn order_tools_checked(
+        &self,
+        mut tools: Vec<ToolSchema>,
+        known_names: HashSet<String>,
+    ) -> anyhow::Result<Vec<ToolSchema>> {
+        if tools.iter().any(|tool| tool.name == TOOL_ORDER_REST) {
+            anyhow::bail!(
+                "tool provider returned reserved tool name \"{}\" (reserved for toolOrder's rest entry)",
+                TOOL_ORDER_REST
+            );
         }
-        for (name, provider) in self.variables.read().iter() {
-            if let Some(val) = provider() {
-                out.insert(name.clone(), val);
-            }
+        let Some(order) = self.tool_order.read().clone() else {
+            tools.sort_by(|left, right| compare_names(&left.name, &right.name));
+            return Ok(tools);
+        };
+        let unknown: Vec<&str> = order
+            .iter()
+            .filter(|name| name.as_str() != TOOL_ORDER_REST && !known_names.contains(*name))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            anyhow::bail!(
+                "toolOrder lists unregistered tool{} {}; known tools: {}",
+                if unknown.len() > 1 { "s" } else { "" },
+                unknown
+                    .iter()
+                    .map(|name| format!("\"{}\"", name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                {
+                    let mut names: Vec<&str> = known_names.iter().map(String::as_str).collect();
+                    names.sort_by(|left, right| compare_names(left, right));
+                    if names.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                }
+            );
         }
-        out
+        Ok(self.order_tools(tools))
     }
 }
 
@@ -454,16 +1221,44 @@ impl Default for SystemPromptService {
     }
 }
 
+trait Pipe: Sized {
+    fn pipe<T>(self, function: impl FnOnce(Self) -> T) -> T {
+        function(self)
+    }
+}
+
+impl<T> Pipe for T {}
+
+fn track_change(ctx: &Context, inner: Disposer) -> Disposer {
+    let ctx_for_cleanup = ctx.clone();
+    let disposer = Disposer::new(move || {
+        inner.dispose();
+        ctx_for_cleanup.emit("system-prompt/change", &());
+    });
+    ctx.fiber().add_disposer(disposer.clone());
+    disposer
+}
+
+/// Register the host-only `systemSections` projection when the registry is composed.
+pub fn register_section_admission_projection(ctx: &Context) -> anyhow::Result<()> {
+    if let Some(registry) = ctx.get::<SessionProjectionRegistry>() {
+        let disposer = registry.register(Arc::new(SectionAdmissionsProjection))?;
+        ctx.fiber().add_disposer(disposer);
+    }
+    Ok(())
+}
+
 fn validate_tool_order(tool_order: &[String]) -> anyhow::Result<()> {
     let mut seen = HashSet::new();
     for name in tool_order {
         if !seen.insert(name.as_str()) {
-            anyhow::bail!("toolOrder lists \"{name}\" more than once");
+            anyhow::bail!("toolOrder lists \"{}\" more than once", name);
         }
     }
     if !seen.contains(TOOL_ORDER_REST) {
         anyhow::bail!(
-            "toolOrder must contain the \"{TOOL_ORDER_REST}\" rest entry (where unlisted tools are inserted)"
+            "toolOrder must contain the \"{}\" rest entry (where unlisted tools are inserted)",
+            TOOL_ORDER_REST
         );
     }
     Ok(())
@@ -472,19 +1267,19 @@ fn validate_tool_order(tool_order: &[String]) -> anyhow::Result<()> {
 fn interpolate_lenient(text: &str, vars: &HashMap<String, String>) -> String {
     let mut result = String::with_capacity(text.len());
     let mut last = 0;
-    while let Some(rel_open) = text[last..].find("{{") {
-        let open = last + rel_open;
+    while let Some(relative_open) = text[last..].find("{{") {
+        let open = last + relative_open;
         let after_open = open + 2;
-        if let Some(rel_close) = text[after_open..].find("}}") {
-            let close = after_open + rel_close;
+        if let Some(relative_close) = text[after_open..].find("}}") {
+            let close = after_open + relative_close;
             let name = &text[after_open..close];
             if !name.is_empty()
                 && !name.contains('{')
                 && !name.contains('}')
-                && let Some(val) = vars.get(name)
+                && let Some(value) = vars.get(name)
             {
                 result.push_str(&text[last..open]);
-                result.push_str(val);
+                result.push_str(value);
                 last = close + 2;
                 continue;
             }
@@ -505,15 +1300,13 @@ impl Plugin for SystemPromptPlugin {
 
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            register_section_admission_projection(ctx)?;
             let cfg: SystemPromptConfig = if config.is_null() {
                 SystemPromptConfig::default()
             } else {
                 serde_json::from_value(config)?
             };
-            let svc = SystemPromptService::new(ctx.clone(), cfg.clone());
-            if let Some(ref order) = cfg.tool_order {
-                svc.set_tool_order(Some(order.clone()))?;
-            }
+            SystemPromptService::new(ctx.clone(), cfg);
             Ok(())
         })
     }
@@ -522,14 +1315,74 @@ impl Plugin for SystemPromptPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsh_llm::{MessageSource, SystemPromptMessageSource, create_system_message};
+    use dsh_scope::create_scope;
+    use dsh_session::{
+        CompactionSummaryData, SESSION_FORMAT_VERSION, SeqRange, SessionEvent, SessionEventData,
+        SessionHeader, SurfaceOp,
+    };
+    use dsh_util::SessionSeq;
+    use serde_json::json;
 
     fn tool(name: &str) -> ToolSchema {
         ToolSchema {
-            name: name.to_string(),
+            name: name.into(),
             description: String::new(),
-            parameters: serde_json::json!({"type": "object"}),
+            parameters: json!({"type": "object"}),
             defer_loading: None,
         }
+    }
+
+    fn session(seed: Vec<SessionEvent>) -> Arc<Session> {
+        Arc::new(Session::new(
+            SessionHeader {
+                version: SESSION_FORMAT_VERSION,
+                id: SessionId::new("system-prompt-test"),
+                created_at: 0,
+                cwd: None,
+                parent_session: None,
+                is_seeded: false,
+                origin: None,
+                delegation_depth: Some(0),
+                agent_preset: None,
+            },
+            seed,
+            None,
+        ))
+    }
+
+    fn event(seq: u64, payload: SessionEventData) -> SessionEvent {
+        SessionEvent {
+            payload,
+            seq: SessionSeq(seq),
+            time: seq,
+            ignorable: None,
+            surface_op: None,
+            source_event_seqs: None,
+        }
+    }
+
+    fn projection_context() -> (Context, Arc<SessionProjectionRegistry>) {
+        let ctx = Context::root();
+        let registry = SessionProjectionRegistry::new(&ctx);
+        registry
+            .register(Arc::new(SectionAdmissionsProjection))
+            .unwrap();
+        (ctx, registry)
+    }
+
+    fn append_update(session: &Arc<Session>, update: SystemUpdate) {
+        session
+            .append(
+                SessionEventData::SystemMessage {
+                    turn: 1,
+                    step: 1,
+                    message: update.message,
+                },
+                Some(update.surface_op),
+                update.source_event_seqs,
+            )
+            .unwrap();
     }
 
     #[test]
@@ -547,7 +1400,8 @@ mod tests {
                 replacement: None,
                 retirement: None,
             },
-        );
+        )
+        .unwrap();
         svc.add_section(
             &ctx,
             PromptSection {
@@ -577,7 +1431,7 @@ mod tests {
         let names: Vec<_> = svc
             .order_tools(tools.clone())
             .into_iter()
-            .map(|t| t.name)
+            .map(|tool| tool.name)
             .collect();
         assert_eq!(names, vec!["bash", "edit", "read", "write"]);
 
@@ -587,7 +1441,389 @@ mod tests {
             "bash".into(),
         ]))
         .unwrap();
-        let names2: Vec<_> = svc.order_tools(tools).into_iter().map(|t| t.name).collect();
-        assert_eq!(names2, vec!["read", "edit", "write", "bash"]);
+        let names: Vec<_> = svc
+            .order_tools(tools)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names, vec!["read", "edit", "write", "bash"]);
+    }
+
+    #[test]
+    fn same_name_disposer_removes_only_its_registration() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        let old = svc.add_section(
+            &ctx,
+            PromptSection {
+                name: "same".into(),
+                order: 1,
+                text: "Old.".into(),
+            },
+        );
+        let new = svc.add_section(
+            &ctx,
+            PromptSection {
+                name: "same".into(),
+                order: 1,
+                text: "New.".into(),
+            },
+        );
+        assert_eq!(svc.assemble("m"), "New.");
+        old.dispose();
+        assert_eq!(svc.assemble("m"), "New.");
+        new.dispose();
+        assert_eq!(svc.assemble("m"), "");
+    }
+
+    #[test]
+    fn scoped_sections_override_without_leaking() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.add_section(
+            &ctx,
+            PromptSection {
+                name: "policy".into(),
+                order: 1,
+                text: "Global.".into(),
+            },
+        );
+        let parent = create_scope(&ctx, "parent", None).unwrap();
+        let child = create_scope(&ctx, "child", Some(parent.key)).unwrap();
+        svc.add_section(
+            &parent.ctx,
+            PromptSection {
+                name: "policy".into(),
+                order: 1,
+                text: "Parent.".into(),
+            },
+        );
+        let child_disposer = svc.add_section(
+            &child.ctx,
+            PromptSection {
+                name: "policy".into(),
+                order: 1,
+                text: "Child.".into(),
+            },
+        );
+        let child_assembly = svc
+            .assemble_for(
+                &child.ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: Some(child.key),
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(child_assembly.render_prompt(), "Child.");
+        child_disposer.dispose();
+        let parent_assembly = svc
+            .assemble_for(
+                &child.ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: Some(child.key),
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(parent_assembly.render_prompt(), "Parent.");
+        let global_assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(global_assembly.render_prompt(), "Global.");
+    }
+
+    #[test]
+    fn dynamic_section_and_tool_provider_use_assembly_context() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.add_dynamic_section(
+            &ctx,
+            PromptSectionProvider::new("dynamic", 1.0, |context| {
+                format!("model={}", context.model)
+            }),
+        )
+        .unwrap();
+        svc.add_tool_provider(&ctx, |context| ToolProviderResult {
+            schemas: vec![tool(&format!("tool_{}", context.model))],
+            known_names: None,
+        });
+        let assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "alpha".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(assembly.render_prompt(), "model=alpha");
+        assert_eq!(assembly.tools[0].name, "tool_alpha");
+    }
+
+    #[test]
+    fn assembly_appends_then_retires_once() {
+        let (ctx, _registry) = projection_context();
+        let svc = SystemPromptService::standalone();
+        let session = session(vec![
+            event(0, SessionEventData::TurnStart { turn: 1 }),
+            event(1, SessionEventData::StepStart { turn: 1, step: 1 }),
+        ]);
+        let registration = svc
+            .add_dynamic_section(
+                &ctx,
+                PromptSectionProvider {
+                    name: "policy".into(),
+                    order: 1.0,
+                    text: Arc::new(|_| "Policy.".into()),
+                    interpolate: Some(false),
+                    complete: None,
+                    replacement: None,
+                    retirement: Some("Policy retired.".into()),
+                },
+            )
+            .unwrap();
+        let assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(session.clone()),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        let updates = assembly.system_updates(false).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].surface_op, SurfaceOp::append());
+        append_update(&session, updates[0].clone());
+        assert!(assembly.system_updates(false).unwrap().is_empty());
+
+        registration.dispose();
+        let retired = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(session.clone()),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert!(retired.sections[0].retire);
+        let updates = retired.system_updates(false).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            dsh_llm::extract_text_content(&updates[0].message.content, "\n", true),
+            "Policy retired."
+        );
+        append_update(&session, updates[0].clone());
+        let again = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(session),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        assert!(again.system_updates(false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn compaction_rebuild_clears_additions_and_replaces_head() {
+        let (ctx, _registry) = projection_context();
+        let svc = SystemPromptService::standalone();
+        let head = create_system_message("Old head.");
+        let mut head = head;
+        head.source = MessageSource::SystemPrompt(SystemPromptMessageSource {
+            complete: None,
+            reset: None,
+            sections: Some(vec![json!({
+                "name":"policy","order":1.0,"state":"active","contentIndex":0
+            })]),
+        });
+        let addition = create_system_message("Old addition.");
+        let mut addition = addition;
+        addition.source = MessageSource::SystemPrompt(SystemPromptMessageSource {
+            complete: None,
+            reset: None,
+            sections: Some(vec![json!({
+                "name":"extra","order":2.0,"state":"active","contentIndex":0
+            })]),
+        });
+        let session = session(vec![
+            event(0, SessionEventData::TurnStart { turn: 1 }),
+            event(1, SessionEventData::StepStart { turn: 1, step: 1 }),
+            event(
+                2,
+                SessionEventData::SystemMessage {
+                    turn: 1,
+                    step: 1,
+                    message: head,
+                },
+            ),
+            event(
+                3,
+                SessionEventData::CompactionSummary(Box::new(CompactionSummaryData {
+                    compaction_id: "c1".into(),
+                    source_command_id: None,
+                    summary: vec![],
+                    shadowed_range: SeqRange {
+                        start: SessionSeq(2),
+                        end: SessionSeq(2),
+                    },
+                    shadowed_seqs: vec![SessionSeq(2)],
+                    shadowed_token_count: 0,
+                    provider: "test".into(),
+                    model: "test".into(),
+                    max_tokens: None,
+                    usage: None,
+                    raw_output: None,
+                    llm_stream_call: None,
+                })),
+            ),
+            event(
+                4,
+                SessionEventData::SystemMessage {
+                    turn: 1,
+                    step: 1,
+                    message: addition,
+                },
+            ),
+        ]);
+        svc.add_section_spec(
+            &ctx,
+            PromptSectionSpec {
+                name: "policy".into(),
+                order: 1,
+                text: "Latest.".into(),
+                interpolate: false,
+                complete: false,
+                replacement: None,
+                retirement: None,
+            },
+        )
+        .unwrap();
+        let assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: Some(session.clone()),
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .unwrap();
+        let updates = assembly.system_updates(false).unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[0].surface_op,
+            SurfaceOp::replace(SessionSeq(4), SessionSeq(4))
+        );
+        assert!(updates[0].message.content.is_empty());
+        assert_eq!(
+            updates[1].surface_op,
+            SurfaceOp::replace(SessionSeq(2), SessionSeq(2))
+        );
+        assert_eq!(
+            dsh_llm::extract_text_content(&updates[1].message.content, "\n", true),
+            "Latest."
+        );
+        for update in updates {
+            append_update(&session, update);
+        }
+        assert!(assembly.system_updates(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tool_provider_validation_rejects_reserved_and_unknown_order() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.add_tool_provider(&ctx, |_| ToolProviderResult {
+            schemas: vec![tool(TOOL_ORDER_REST)],
+            known_names: None,
+        });
+        let error = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .err()
+            .expect("expected assembly error");
+        assert!(error.to_string().contains("reserved tool name"));
+
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.set_tool_order(Some(vec!["ghost".into(), TOOL_ORDER_REST.into()]))
+            .unwrap();
+        svc.add_tool_provider(&ctx, |_| ToolProviderResult {
+            schemas: vec![tool("known")],
+            known_names: None,
+        });
+        let error = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .err()
+            .expect("expected assembly error");
+        assert!(error.to_string().contains("unregistered tool"));
+    }
+
+    #[test]
+    fn multiple_complete_sections_fail_assembly() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        for name in ["first", "second"] {
+            svc.add_section_spec(
+                &ctx,
+                PromptSectionSpec {
+                    name: name.into(),
+                    order: 1,
+                    text: name.into(),
+                    interpolate: false,
+                    complete: true,
+                    replacement: None,
+                    retirement: None,
+                },
+            )
+            .unwrap();
+        }
+        let error = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                },
+            )
+            .err()
+            .expect("expected assembly error");
+        assert!(
+            error
+                .to_string()
+                .contains("multiple complete prompt sections")
+        );
     }
 }

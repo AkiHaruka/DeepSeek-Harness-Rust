@@ -9,6 +9,7 @@ use dsh_llm::{ContentBlock, ToolSchema};
 use dsh_util::{SessionId, ToolCallId};
 use futures::future::join_all;
 use parking_lot::RwLock;
+use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -43,12 +44,43 @@ impl ToolExecutionResult {
         }
     }
 
+    pub fn ok_text_with_meta(call_id: ToolCallId, text: impl Into<String>, meta: Value) -> Self {
+        Self {
+            call_id,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_error: false,
+            meta: Some(meta),
+        }
+    }
+
+    pub fn try_ok_json_compact<T: Serialize>(
+        call_id: ToolCallId,
+        value: &T,
+    ) -> Result<Self, serde_json::Error> {
+        Ok(Self::ok_text(call_id, serde_json::to_string(value)?))
+    }
+
     pub fn err_text(call_id: ToolCallId, text: impl Into<String>) -> Self {
         Self {
             call_id,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_error: true,
             meta: None,
+        }
+    }
+
+    pub fn err_structured(
+        call_id: ToolCallId,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            call_id,
+            content: vec![ContentBlock::Text {
+                text: message.into(),
+            }],
+            is_error: true,
+            meta: Some(serde_json::json!({ "code": code.into() })),
         }
     }
 }
@@ -75,10 +107,7 @@ pub trait ToolDefinition: Send + Sync + 'static {
         None
     }
 
-    fn execute<'a>(
-        &'a self,
-        exec: &'a ToolExecution,
-    ) -> BoxFuture<'a, ToolExecutionResult>;
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult>;
 }
 
 pub struct ToolsService {
@@ -266,11 +295,7 @@ impl Plugin for ToolsPlugin {
         "tools"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             ToolsService::new(ctx.clone());
             Ok(())
@@ -294,10 +319,7 @@ mod tests {
             }
         }
 
-        fn execute<'a>(
-            &'a self,
-            exec: &'a ToolExecution,
-        ) -> BoxFuture<'a, ToolExecutionResult> {
+        fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
             Box::pin(async move {
                 let msg = exec
                     .arguments
@@ -353,7 +375,13 @@ mod tests {
         let _d_pre = ctx.on_waterfall::<ToolExecution, PreToolDecision, _>(
             "tools/pre-execute",
             EventOptions::default(),
-            |_, _| Box::pin(async { PreToolDecision::Deny { reason: "policy".into() } }),
+            |_, _| {
+                Box::pin(async {
+                    PreToolDecision::Deny {
+                        reason: "policy".into(),
+                    }
+                })
+            },
         );
         let res3 = tools.execute_one(make_exec("echo", "hi")).await;
         assert!(res3.is_error);

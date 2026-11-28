@@ -2,6 +2,10 @@
 //! and ripgrep-backed search tools (`glob`, `grep`).
 
 pub mod observation;
+pub mod patch;
+pub mod read_args;
+pub mod read_render;
+pub mod read_window;
 pub mod tool_fs;
 pub mod tool_search;
 pub mod tool_str_replace;
@@ -121,11 +125,7 @@ impl Plugin for FsLocalPlugin {
         "fs-local"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             FsLocalService::new(ctx);
             Ok(())
@@ -146,11 +146,7 @@ impl Plugin for SandboxedFsPlugin {
         &["sandboxPolicy"]
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             FsLocalService::new(ctx);
             ctx.provide_named("fsSandbox", Arc::new(()));

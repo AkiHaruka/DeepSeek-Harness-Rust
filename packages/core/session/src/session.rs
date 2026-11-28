@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use dsh_cordis::Context;
-use dsh_llm::Message;
-use dsh_util::{now_millis, SessionId, SessionSeq};
+use dsh_llm::{ContentBlock, Message, ToolHistory, ToolHistoryUpdate};
+use dsh_util::{SessionId, SessionSeq, now_millis};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
 use crate::store::SessionEventNotification;
 use crate::types::{
-    validate_session_event_data, EpochHeader, ModelSelectionRecord, RequestContext, SessionEvent, SessionEventData,
-    SessionHeader, SurfaceOp,
+    EpochHeader, ModelSelectionRecord, RequestContext, SessionEvent, SessionEventData,
+    SessionHeader, SurfaceOp, validate_session_event_data,
 };
 
 struct SurfaceNode {
@@ -199,11 +199,19 @@ impl Session {
         None
     }
 
+    pub fn derive_tool_history(&self) -> ToolHistory {
+        derive_tool_history_from_events(&self.snapshot_events())
+    }
+
     pub fn latest_model_selection(&self) -> Option<ModelSelectionRecord> {
-        self.events.read().iter().rev().find_map(|event| match &event.payload {
-            SessionEventData::ModelSelection(selection) => Some(selection.clone()),
-            _ => None,
-        })
+        self.events
+            .read()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.payload {
+                SessionEventData::ModelSelection(selection) => Some(selection.clone()),
+                _ => None,
+            })
     }
 
     pub fn last_turn_number(&self) -> u64 {
@@ -214,6 +222,75 @@ impl Session {
             }
         }
         0
+    }
+}
+
+/// Derive the active tool-declaration baseline and in-history updates.
+pub fn derive_tool_history_from_events(events: &[SessionEvent]) -> ToolHistory {
+    let latest_header = events.iter().rev().find_map(|event| match &event.payload {
+        SessionEventData::RequestHeader { header, .. } => Some(header),
+        _ => None,
+    });
+    let baseline = latest_header
+        .and_then(|header| header.tools.clone())
+        .unwrap_or_default();
+    let headers: std::collections::HashMap<SessionSeq, &EpochHeader> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionEventData::RequestHeader { header, .. } => Some((event.seq, header)),
+            _ => None,
+        })
+        .collect();
+    let active_messages = derive_messages_from_events(events);
+    let mut updates = Vec::new();
+    for message in active_messages {
+        let Message::Developer(developer) = message else {
+            continue;
+        };
+        let has_update = developer.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
+            )
+        });
+        if !has_update {
+            continue;
+        }
+        let Some(event) = events.iter().find(|event| {
+            matches!(
+                &event.payload,
+                SessionEventData::DeveloperMessage { message, .. } if message.id == developer.id
+            )
+        }) else {
+            continue;
+        };
+        let SessionEventData::DeveloperMessage { header_seq, .. } = &event.payload else {
+            continue;
+        };
+        let declarations = header_seq
+            .and_then(|seq| headers.get(&seq))
+            .and_then(|header| header.tools.as_deref())
+            .or_else(|| latest_header.and_then(|header| header.tools.as_deref()))
+            .unwrap_or(&[]);
+        let additions = developer
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolAddition { tool_name } => declarations
+                    .iter()
+                    .find(|tool| tool.name == *tool_name)
+                    .cloned(),
+                _ => None,
+            })
+            .collect();
+        updates.push(ToolHistoryUpdate {
+            message_id: developer.id,
+            additions,
+        });
+    }
+    ToolHistory {
+        tools: baseline,
+        updates,
     }
 }
 
@@ -261,24 +338,25 @@ pub fn derive_messages_from_events(events: &[SessionEvent]) -> Vec<Message> {
             }) => {
                 if let (Some(&s), Some(&e)) =
                     (index_by_seq.get(start_seq), index_by_seq.get(end_seq))
-                    && s <= e {
-                        for item in surface[s..=e].iter().flatten() {
-                            index_by_seq.remove(&item.seq);
-                        }
-                        surface.splice(s..=e, std::iter::once(node));
-                        // Rebuild index map after splice.
-                        index_by_seq.clear();
-                        for (idx, opt) in surface.iter().enumerate() {
-                            if let Some(n) = opt {
-                                index_by_seq.insert(n.seq, idx);
-                            }
-                        }
-                        // Also track empty replaced node seq if needed.
-                        if surface[s].is_none() {
-                            index_by_seq.insert(ev.seq, s);
-                        }
-                        continue;
+                    && s <= e
+                {
+                    for item in surface[s..=e].iter().flatten() {
+                        index_by_seq.remove(&item.seq);
                     }
+                    surface.splice(s..=e, std::iter::once(node));
+                    // Rebuild index map after splice.
+                    index_by_seq.clear();
+                    for (idx, opt) in surface.iter().enumerate() {
+                        if let Some(n) = opt {
+                            index_by_seq.insert(n.seq, idx);
+                        }
+                    }
+                    // Also track empty replaced node seq if needed.
+                    if surface[s].is_none() {
+                        index_by_seq.insert(ev.seq, s);
+                    }
+                    continue;
+                }
                 let pos = surface.len();
                 surface.push(node);
                 index_by_seq.insert(ev.seq, pos);
@@ -314,11 +392,14 @@ fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repair::{open_turn_closers, OpenTurnCloseCause, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN};
+    use crate::repair::{
+        OpenTurnCloseCause, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, open_turn_closers,
+    };
     use crate::types::TurnEndReason;
     use dsh_llm::{
-        create_assistant_message, create_system_message, create_user_message, ContentBlock,
-        MessageSource,
+        ContentBlock, LlmCallConfig, LlmCallControls, MessageSource, ToolSchema,
+        create_assistant_message, create_developer_message, create_system_message,
+        create_user_message,
     };
     use dsh_util::ToolCallId;
 
@@ -373,7 +454,9 @@ mod tests {
         let e1 = sess
             .append(
                 SessionEventData::UserMessage(create_user_message(
-                    vec![ContentBlock::Text { text: "old1".into() }],
+                    vec![ContentBlock::Text {
+                        text: "old1".into(),
+                    }],
                     MessageSource::User,
                 )),
                 Some(SurfaceOp::append()),
@@ -383,7 +466,9 @@ mod tests {
         let e2 = sess
             .append(
                 SessionEventData::UserMessage(create_user_message(
-                    vec![ContentBlock::Text { text: "old2".into() }],
+                    vec![ContentBlock::Text {
+                        text: "old2".into(),
+                    }],
                     MessageSource::User,
                 )),
                 Some(SurfaceOp::append()),
@@ -392,7 +477,9 @@ mod tests {
             .unwrap();
         sess.append(
             SessionEventData::UserMessage(create_user_message(
-                vec![ContentBlock::Text { text: "compacted".into() }],
+                vec![ContentBlock::Text {
+                    text: "compacted".into(),
+                }],
                 MessageSource::User,
             )),
             Some(SurfaceOp::replace(e1.seq, e2.seq)),
@@ -403,7 +490,9 @@ mod tests {
         let msgs = sess.derive_messages();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role(), "user");
-        assert!(matches!(&msgs[0].content()[0], ContentBlock::Text { text } if text == "compacted"));
+        assert!(
+            matches!(&msgs[0].content()[0], ContentBlock::Text { text } if text == "compacted")
+        );
     }
 
     #[test]
@@ -486,7 +575,10 @@ mod tests {
             }
             other => panic!("unexpected closer[1]: {other:?}"),
         }
-        assert!(matches!(closers[2].payload, SessionEventData::StepEnd { turn: 1, step: 1 }));
+        assert!(matches!(
+            closers[2].payload,
+            SessionEventData::StepEnd { turn: 1, step: 1 }
+        ));
         assert!(matches!(
             closers[3].payload,
             SessionEventData::TurnEnd {
@@ -494,5 +586,94 @@ mod tests {
                 reason: TurnEndReason::Interrupted
             }
         ));
+    }
+
+    #[test]
+    fn tool_history_uses_active_surface_and_header_declarations() {
+        fn tool(name: &str) -> ToolSchema {
+            ToolSchema {
+                defer_loading: None,
+                name: name.into(),
+                description: name.into(),
+                parameters: serde_json::json!({ "type": "object" }),
+            }
+        }
+        let ctx = Context::root();
+        let store = crate::store::SessionStore::new(ctx);
+        let session = store
+            .create(
+                SessionId::new("s_tool_history"),
+                crate::types::SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        let config = LlmCallConfig {
+            provider: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            controls: LlmCallControls::default(),
+        };
+        session
+            .append(
+                SessionEventData::RequestHeader {
+                    header: EpochHeader {
+                        config: config.clone(),
+                        adapter_defaults: None,
+                        tools: Some(vec![tool("a")]),
+                    },
+                    reason: crate::types::RequestHeaderReason::Initial,
+                    starts_series: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let header = session
+            .append(
+                SessionEventData::RequestHeader {
+                    header: EpochHeader {
+                        config,
+                        adapter_defaults: None,
+                        tools: Some(vec![tool("a"), tool("b")]),
+                    },
+                    reason: crate::types::RequestHeaderReason::Change,
+                    starts_series: None,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let update = session
+            .append(
+                SessionEventData::DeveloperMessage {
+                    turn: 1,
+                    step: 1,
+                    message: create_developer_message(
+                        vec![ContentBlock::ToolAddition {
+                            tool_name: "b".into(),
+                        }],
+                        MessageSource::Other(serde_json::json!({ "kind": "tool-registry" })),
+                    ),
+                    header_seq: Some(header.seq),
+                },
+                Some(SurfaceOp::append()),
+                None,
+            )
+            .unwrap();
+        let history = session.derive_tool_history();
+        assert_eq!(history.tools.len(), 2);
+        assert_eq!(history.updates.len(), 1);
+        assert_eq!(history.updates[0].additions[0].name, "b");
+
+        session
+            .append(
+                SessionEventData::SystemMessage {
+                    turn: 1,
+                    step: 1,
+                    message: create_system_message(""),
+                },
+                Some(SurfaceOp::replace(update.seq, update.seq)),
+                None,
+            )
+            .unwrap();
+        assert!(session.derive_tool_history().updates.is_empty());
     }
 }

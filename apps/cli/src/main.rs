@@ -86,6 +86,19 @@ mod tests {
                 dumped.as_array().is_some_and(|a| !a.is_empty()),
                 "profile {profile} dumped empty"
             );
+            let ids: Vec<&str> = dumped
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .collect();
+            if profile == "sdk" {
+                assert!(ids.contains(&"schedule"), "embedded sdk profile missing schedule");
+                assert!(ids.contains(&"tool-schedule"), "embedded sdk profile missing tool-schedule");
+            } else if profile == "sdk-minimal" {
+                assert!(!ids.contains(&"schedule"), "sdk-minimal must not mount schedule");
+                assert!(!ids.contains(&"tool-schedule"), "sdk-minimal must not mount tool-schedule");
+            }
         }
     }
 

@@ -10,11 +10,25 @@ use dsh_util::{SessionId, dsh_home_path};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod render;
+mod validation;
+
+pub use render::render_skill_content;
+pub use validation::is_skill_name;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillFilesystemConfig {
     #[serde(default)]
     pub extra_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SkillResourceBase {
+    Directory { path: String },
+    Url { url: String },
+    Opaque { description: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,12 +38,20 @@ pub struct SkillMeta {
     pub description: String,
     pub path: PathBuf,
     pub body: String,
+    pub provider: String,
+    pub resource_base: Option<SkillResourceBase>,
+    pub model_invocable: bool,
+    pub user_invocable: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct SkillFrontmatter {
     name: Option<String>,
     description: Option<String>,
+    #[serde(rename = "disable-model-invocation")]
+    disable_model_invocation: Option<bool>,
+    #[serde(rename = "user-invocable")]
+    user_invocable: Option<bool>,
 }
 
 pub struct SkillService {
@@ -138,13 +160,22 @@ pub fn parse_skill_file(path: &Path) -> Option<SkillMeta> {
         .and_then(|n| n.to_str())
         .unwrap_or("unnamed")
         .to_string();
-    let name = fm.name.filter(|s| !s.trim().is_empty()).unwrap_or(fallback_name);
+    let name = fm
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_name);
     let description = fm.description.unwrap_or_default();
     Some(SkillMeta {
         name,
         description,
         path: path.to_path_buf(),
         body: body.trim().to_string(),
+        provider: "skill-filesystem".to_string(),
+        resource_base: path.parent().map(|directory| SkillResourceBase::Directory {
+            path: directory.to_string_lossy().into_owned(),
+        }),
+        model_invocable: fm.disable_model_invocation != Some(true),
+        user_invocable: fm.user_invocable != Some(false),
     })
 }
 
@@ -221,8 +252,16 @@ impl Plugin for SkillFilesystemPlugin {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillToolConfig {
+    #[serde(default)]
+    pub excluded_skills: Vec<String>,
+}
+
 pub struct SkillTool {
     skills: Arc<SkillService>,
+    excluded: HashSet<String>,
 }
 
 impl ToolDefinition for SkillTool {
@@ -230,11 +269,11 @@ impl ToolDefinition for SkillTool {
         ToolSchema {
             defer_loading: None,
             name: "skill".to_string(),
-            description: "Load the full instructions of an available skill by name.".to_string(),
+            description: "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Skill name from <available_skills>" }
+                    "name": { "type": "string", "description": "The exact skill name from the available skills list." }
                 },
                 "required": ["name"]
             }),
@@ -246,22 +285,41 @@ impl ToolDefinition for SkillTool {
             let Some(name) = exec.arguments.get("name").and_then(|v| v.as_str()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "name is required");
             };
-            let Some(skill) = self.skills.get(name) else {
+            if !is_skill_name(name) {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    format!("skill not found: {name}"),
+                    format!("invalid skill name \"{name}\""),
+                );
+            }
+            let Some(skill) = self
+                .skills
+                .get(name)
+                .filter(|skill| !self.excluded.contains(&skill.name))
+            else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("skill \"{name}\" is unknown or no longer available"),
                 );
             };
-            let val = json!({
+            if !skill.model_invocable {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("skill \"{name}\" is not available for model invocation"),
+                );
+            }
+            let text = render_skill_content(&skill);
+            let meta = json!({
                 "name": skill.name,
-                "description": skill.description,
-                "path": skill.path.to_string_lossy(),
-                "instructions": skill.body,
+                "provider": skill.provider,
+                "resourceBase": skill.resource_base,
+                "content": skill.body
             });
-            ToolExecutionResult::ok_text(
-                exec.call_id.clone(),
-                serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
-            )
+            ToolExecutionResult {
+                call_id: exec.call_id.clone(),
+                content: vec![ContentBlock::Text { text }],
+                is_error: false,
+                meta: Some(meta),
+            }
         })
     }
 }
@@ -280,9 +338,19 @@ impl Plugin for ToolSkillPlugin {
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,
-        _config: serde_json::Value,
+        config: serde_json::Value,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            let cfg: SkillToolConfig = if config.is_null() {
+                SkillToolConfig::default()
+            } else {
+                serde_json::from_value(config)?
+            };
+            for name in &cfg.excluded_skills {
+                if !is_skill_name(name) {
+                    anyhow::bail!("invalid excluded skill name \"{name}\"");
+                }
+            }
             let tools = ctx
                 .get::<ToolsService>()
                 .ok_or_else(|| anyhow::anyhow!("tools service not available"))?;
@@ -290,7 +358,10 @@ impl Plugin for ToolSkillPlugin {
                 .get_named("skills")
                 .and_then(|v| v.downcast::<SkillService>().ok())
                 .ok_or_else(|| anyhow::anyhow!("skills service not available"))?;
-            let d = tools.register(Arc::new(SkillTool { skills }));
+            let d = tools.register(Arc::new(SkillTool {
+                skills,
+                excluded: cfg.excluded_skills.into_iter().collect(),
+            }));
             ctx.effect(move || {
                 d.dispose();
             });
@@ -298,7 +369,6 @@ impl Plugin for ToolSkillPlugin {
         })
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,7 +389,10 @@ mod tests {
         assert!(xml.contains("name=\"alpha\""));
         assert!(xml.contains("Alpha helper"));
 
-        let tool = SkillTool { skills: svc };
+        let tool = SkillTool {
+            skills: svc,
+            excluded: HashSet::new(),
+        };
         let exec = ToolExecution {
             call_id: dsh_util::ToolCallId::new("c1"),
             name: "skill".to_string(),
@@ -333,7 +406,56 @@ mod tests {
         };
         let res = tool.execute(&exec).await;
         assert!(!res.is_error);
-        let txt = format!("{:?}", res.content);
-        assert!(txt.contains("Do the alpha thing."), "got: {txt}");
+        let text = match &res.content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("unexpected skill content: {other:?}"),
+        };
+        assert!(
+            text.contains("<skill_content name=\"alpha\">"),
+            "got: {text}"
+        );
+        assert!(text.contains("<skill_resources>"), "got: {text}");
+        assert!(text.contains("Do the alpha thing."), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn skill_tool_enforces_model_invocation_and_exclusions() {
+        let svc = Arc::new(SkillService::new(Vec::new()));
+        svc.register_inline(SkillMeta {
+            name: "hidden-skill".into(),
+            description: "Hidden".into(),
+            path: PathBuf::from("SKILL.md"),
+            body: "Secret".into(),
+            provider: "skill-filesystem".into(),
+            resource_base: None,
+            model_invocable: false,
+            user_invocable: true,
+        });
+        let tool = SkillTool {
+            skills: svc,
+            excluded: HashSet::new(),
+        };
+        let exec = ToolExecution {
+            call_id: dsh_util::ToolCallId::new("c-policy"),
+            name: "skill".into(),
+            raw_arguments: r#"{"name":"hidden-skill"}"#.into(),
+            arguments: json!({ "name": "hidden-skill" }),
+            session_id: SessionId::new("s1"),
+            scope: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
+        };
+        let result = tool.execute(&exec).await;
+        assert!(result.is_error);
+        assert!(format!("{:?}", result.content).contains("not available for model invocation"));
+
+        let excluded = SkillTool {
+            skills: tool.skills.clone(),
+            excluded: ["hidden-skill".to_string()].into_iter().collect(),
+        };
+        let result = excluded.execute(&exec).await;
+        assert!(result.is_error);
+        assert!(format!("{:?}", result.content).contains("unknown or no longer available"));
     }
 }

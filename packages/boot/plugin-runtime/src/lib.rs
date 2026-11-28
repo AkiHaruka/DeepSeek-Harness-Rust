@@ -6,6 +6,7 @@
 pub mod contracts;
 pub mod hot;
 pub mod machines;
+mod prompt_api;
 pub mod trust;
 
 use std::collections::{BTreeMap, HashMap};
@@ -23,12 +24,13 @@ use dsh_plugin_spec::{
     decode_lenient_spec, parse_manifest,
 };
 use dsh_storage_domain::DomainFacility;
-use dsh_system_prompt::{PromptSection, SystemPromptService};
+use dsh_system_prompt::SystemPromptService;
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::dsh_home_path;
 use mlua::chunk::Compiler;
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Value as LuaValue, VmState};
 use parking_lot::RwLock;
+use prompt_api::{commit_prompt_registrations, stage_section, stage_tools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as async_mpsc;
@@ -91,12 +93,6 @@ struct StagedCommand {
     fn_key: Arc<RegistryKey>,
 }
 
-struct StagedPrompt {
-    name: String,
-    order: i32,
-    text: String,
-}
-
 struct ActiveVm {
     _generation: u64,
     _lua: Arc<Lua>,
@@ -105,7 +101,9 @@ struct ActiveVm {
 
 impl Drop for ActiveVm {
     fn drop(&mut self) {
-        self.disposers.clear();
+        for disposer in self.disposers.drain(..) {
+            disposer.dispose();
+        }
     }
 }
 
@@ -177,9 +175,10 @@ impl ToolDefinition for LuauToolDef {
                     serde_json::to_string(&val).unwrap_or_else(|_| "null".into()),
                 ),
                 Ok(Err(err)) => ToolExecutionResult::err_text(call_id, err),
-                Err(join_err) => {
-                    ToolExecutionResult::err_text(call_id, format!("Luau worker panicked: {join_err}"))
-                }
+                Err(join_err) => ToolExecutionResult::err_text(
+                    call_id,
+                    format!("Luau worker panicked: {join_err}"),
+                ),
             }
         })
     }
@@ -412,10 +411,7 @@ impl PluginRuntimeService {
     }
 
     pub fn is_running(&self, id: &str) -> bool {
-        self.slots
-            .read()
-            .get(id)
-            .is_some_and(|s| s.life.running())
+        self.slots.read().get(id).is_some_and(|s| s.life.running())
     }
 
     pub async fn activate_if_allowed(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
@@ -597,8 +593,8 @@ impl PluginRuntimeService {
                 // Keep active healthy VM completely untouched when compile fails!
                 let mut guard = self.slots.write();
                 if let Some(slot) = guard.get_mut(id) {
-                    let (next_hot, _) =
-                        std::mem::take(&mut slot.hot).step(HotEvent::Compiled(Err(err_msg.clone())));
+                    let (next_hot, _) = std::mem::take(&mut slot.hot)
+                        .step(HotEvent::Compiled(Err(err_msg.clone())));
                     slot.hot = next_hot;
                     slot.last_error = Some(err_msg.clone());
                     slot.life = slot.life.clone().step(LifeEvent::Fail(err_msg.clone()));
@@ -614,8 +610,10 @@ impl PluginRuntimeService {
                     let Some(slot) = guard.get_mut(id) else {
                         anyhow::bail!("unknown plugin {id:?}");
                     };
-                    let (next_trust, _) =
-                        slot.trust.clone().step(TrustEvent::FilesChanged(new_hash.clone()));
+                    let (next_trust, _) = slot
+                        .trust
+                        .clone()
+                        .step(TrustEvent::FilesChanged(new_hash.clone()));
                     slot.hash = new_hash;
                     slot.trust = next_trust;
                     if !slot.trust.allows() {
@@ -665,13 +663,8 @@ impl PluginRuntimeService {
             (slot.next_generation, Arc::clone(&slot.storage))
         };
 
-        let build_res = self.instantiate_luau_vm(
-            id,
-            &manifest,
-            &prep.entry_bytecode,
-            gen_id,
-            storage,
-        );
+        let build_res =
+            self.instantiate_luau_vm(id, &manifest, &prep.entry_bytecode, gen_id, storage);
 
         match build_res {
             Ok((vm_handle, extra_warnings)) => {
@@ -699,7 +692,13 @@ impl PluginRuntimeService {
                     slot.last_error = Some(msg.clone());
                     slot.life = slot.life.clone().step(LifeEvent::Fail(msg));
                 }
-                self.contracts.withdraw_owner(id, self.slots.read().get(id).and_then(|s| s.life.active_generation()));
+                self.contracts.withdraw_owner(
+                    id,
+                    self.slots
+                        .read()
+                        .get(id)
+                        .and_then(|s| s.life.active_generation()),
+                );
                 Err(err)
             }
         }
@@ -752,7 +751,8 @@ return {{
         let warnings = Arc::new(RwLock::new(Vec::<String>::new()));
         let staged_tools = Arc::new(RwLock::new(Vec::<StagedTool>::new()));
         let staged_cmds = Arc::new(RwLock::new(Vec::<StagedCommand>::new()));
-        let staged_prompts = Arc::new(RwLock::new(Vec::<StagedPrompt>::new()));
+        let staged_prompts = Arc::new(RwLock::new(Vec::new()));
+        let staged_prompt_tools = Arc::new(RwLock::new(Vec::new()));
 
         let ctx_tbl = lua.create_table()?;
 
@@ -831,23 +831,53 @@ return {{
         )?;
         ctx_tbl.set("Commands", cmds_tbl)?;
 
-        // Prompt host service (capability-gated).
+        // System-prompt host service (capability-gated).
         let prompt_tbl = lua.create_table()?;
         let has_prompt = manifest.capabilities.contains(&Capability::Prompt);
+        let has_tools_for_prompt = manifest.capabilities.contains(&Capability::Tools);
         let st_prompts = Arc::clone(&staged_prompts);
+        let st_prompt_tools = Arc::clone(&staged_prompt_tools);
+        let steps_for_prompt = Arc::clone(&steps);
+        let lua_for_prompt = Arc::clone(&lua);
         prompt_tbl.set(
-            "AddSection",
-            lua.create_function(move |_, (_self, name, order, text): (LuaValue, String, i32, String)| {
-                if !has_prompt {
-                    return Err(mlua::Error::runtime(
-                        "capability \"prompt\" not granted in plugin.toml",
-                    ));
-                }
-                st_prompts.write().push(StagedPrompt { name, order, text });
-                Ok(())
+            "Section",
+            lua.create_function(move |_, args| {
+                stage_section(
+                    &lua_for_prompt,
+                    &st_prompts,
+                    has_prompt,
+                    Arc::clone(&steps_for_prompt),
+                    limit,
+                    args,
+                )
             })?,
         )?;
-        ctx_tbl.set("Prompt", prompt_tbl)?;
+        let steps_for_prompt_tools = Arc::clone(&steps);
+        let lua_for_prompt_tools = Arc::clone(&lua);
+        prompt_tbl.set(
+            "Tools",
+            lua.create_function(move |_, args| {
+                stage_tools(
+                    &lua_for_prompt_tools,
+                    &st_prompt_tools,
+                    has_tools_for_prompt,
+                    Arc::clone(&steps_for_prompt_tools),
+                    limit,
+                    args,
+                )
+            })?,
+        )?;
+        let add_section: Function = lua
+            .load(
+                r#"return function(self, name, order, text)
+                    return self:Section({ name = name, order = order, text = text, interpolate = true })
+                end"#,
+            )
+            .set_name("@dsh/plugin/Prompt.AddSection")
+            .eval()?;
+        prompt_tbl.set("AddSection", add_section)?;
+        ctx_tbl.set("Prompt", prompt_tbl.clone())?;
+        ctx_tbl.set("SystemPrompt", prompt_tbl)?;
 
         // Storage host service (capability-gated).
         let storage_tbl = lua.create_table()?;
@@ -868,16 +898,18 @@ return {{
         let st_set = Arc::clone(&storage);
         storage_tbl.set(
             "Set",
-            lua.create_function(move |lua, (_self, key, val): (LuaValue, String, LuaValue)| {
-                if !has_storage {
-                    return Err(mlua::Error::runtime(
-                        "capability \"storage\" not granted in plugin.toml",
-                    ));
-                }
-                let json_v: Value = lua.from_value(val)?;
-                st_set.write().insert(key, json_v);
-                Ok(())
-            })?,
+            lua.create_function(
+                move |lua, (_self, key, val): (LuaValue, String, LuaValue)| {
+                    if !has_storage {
+                        return Err(mlua::Error::runtime(
+                            "capability \"storage\" not granted in plugin.toml",
+                        ));
+                    }
+                    let json_v: Value = lua.from_value(val)?;
+                    st_set.write().insert(key, json_v);
+                    Ok(())
+                },
+            )?,
         )?;
         ctx_tbl.set("Storage", storage_tbl)?;
 
@@ -936,13 +968,15 @@ return {{
                 let cid_c = cid.clone();
                 obj.set(
                     "Call",
-                    lua.create_function(move |lua, (_s, method, args): (LuaValue, String, LuaValue)| {
-                        let args_j: Value = lua.from_value(args).unwrap_or(Value::Null);
-                        let res = reg_call
-                            .call(&cid_c, &method, args_j)
-                            .map_err(mlua::Error::runtime)?;
-                        lua.to_value(&res)
-                    })?,
+                    lua.create_function(
+                        move |lua, (_s, method, args): (LuaValue, String, LuaValue)| {
+                            let args_j: Value = lua.from_value(args).unwrap_or(Value::Null);
+                            let res = reg_call
+                                .call(&cid_c, &method, args_j)
+                                .map_err(mlua::Error::runtime)?;
+                            lua.to_value(&res)
+                        },
+                    )?,
                 )?;
                 Ok(LuaValue::Table(obj))
             })?,
@@ -994,25 +1028,32 @@ return {{
                             let st_i = Arc::clone(&steps_c2);
                             Box::pin(async move {
                                 let input = inv.raw_input;
-                                let out = tokio::task::spawn_blocking(move || -> Result<String, String> {
-                                    st_i.store(0, Ordering::Relaxed);
-                                    let func = lua_i
-                                        .registry_value::<Function>(&key_i)
-                                        .map_err(|e| e.to_string())?;
-                                    let res = func
-                                        .call::<LuaValue>(input)
-                                        .map_err(|e| format!("Luau command failed: {e}"))?;
-                                    let val: Value = lua_i.from_value(res).map_err(|e| e.to_string())?;
-                                    Ok(match val {
-                                        Value::String(s) => s,
-                                        other => serde_json::to_string(&other).unwrap_or_default(),
-                                    })
-                                })
+                                let out = tokio::task::spawn_blocking(
+                                    move || -> Result<String, String> {
+                                        st_i.store(0, Ordering::Relaxed);
+                                        let func = lua_i
+                                            .registry_value::<Function>(&key_i)
+                                            .map_err(|e| e.to_string())?;
+                                        let res = func
+                                            .call::<LuaValue>(input)
+                                            .map_err(|e| format!("Luau command failed: {e}"))?;
+                                        let val: Value =
+                                            lua_i.from_value(res).map_err(|e| e.to_string())?;
+                                        Ok(match val {
+                                            Value::String(s) => s,
+                                            other => {
+                                                serde_json::to_string(&other).unwrap_or_default()
+                                            }
+                                        })
+                                    },
+                                )
                                 .await;
                                 match out {
                                     Ok(Ok(txt)) => CommandResult::ok(txt),
                                     Ok(Err(e)) => CommandResult::err(e),
-                                    Err(e) => CommandResult::err(format!("Luau command panic: {e}")),
+                                    Err(e) => {
+                                        CommandResult::err(format!("Luau command panic: {e}"))
+                                    }
                                 }
                             })
                         }),
@@ -1022,16 +1063,13 @@ return {{
             }
         }
         if let Some(prompt_svc) = self.ctx.get::<SystemPromptService>() {
-            for p in staged_prompts.read().iter() {
-                disposers.push(prompt_svc.add_section(
-                    &self.ctx,
-                    PromptSection {
-                        name: p.name.clone(),
-                        order: p.order,
-                        text: p.text.clone(),
-                    },
-                ));
-            }
+            commit_prompt_registrations(
+                &prompt_svc,
+                &self.ctx,
+                &staged_prompts,
+                &staged_prompt_tools,
+                &mut disposers,
+            )?;
         }
 
         let collected_warns = warnings.read().clone();
@@ -1091,11 +1129,7 @@ impl Plugin for PluginRuntimePlugin {
         "plugin-runtime"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: PluginRuntimeConfig = if config.is_null() {
                 PluginRuntimeConfig::default()
@@ -1114,9 +1148,7 @@ impl Plugin for PluginRuntimePlugin {
                     let ce = cfg_editor.clone();
                     Box::pin(async move {
                         let luau = s.list_plugins();
-                        let patches = ce
-                            .and_then(|c| c.read_patches().ok())
-                            .unwrap_or_default();
+                        let patches = ce.and_then(|c| c.read_patches().ok()).unwrap_or_default();
                         Ok(json!({
                             "luauPlugins": luau,
                             "patchCount": patches.len(),
@@ -1128,17 +1160,16 @@ impl Plugin for PluginRuntimePlugin {
                 gw.register_rpc("pluginManager/trust", move |payload| {
                     let s = Arc::clone(&s_trust);
                     Box::pin(async move {
-                        let id = payload
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| RpcFailure::new("invalid-params", "missing plugin id"))?;
+                        let id = payload.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                            RpcFailure::new("invalid-params", "missing plugin id")
+                        })?;
                         let accept = payload
                             .get("accept")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true);
-                        s.set_trust(id, accept)
-                            .await
-                            .map_err(|e| RpcFailure::new("plugin-manager/trust-failed", e.to_string()))?;
+                        s.set_trust(id, accept).await.map_err(|e| {
+                            RpcFailure::new("plugin-manager/trust-failed", e.to_string())
+                        })?;
                         Ok(json!({ "ok": true }))
                     })
                 });
@@ -1149,24 +1180,27 @@ impl Plugin for PluginRuntimePlugin {
                     let s = Arc::clone(&s_enable);
                     let ce = ce_en.clone();
                     Box::pin(async move {
-                        let id = payload
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| RpcFailure::new("invalid-params", "missing plugin id"))?;
+                        let id = payload.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                            RpcFailure::new("invalid-params", "missing plugin id")
+                        })?;
                         let name = payload.get("name").and_then(|v| v.as_str());
                         if s.slots.read().contains_key(id) {
-                            s.enable_plugin(id)
-                                .await
-                                .map_err(|e| RpcFailure::new("plugin-manager/enable-failed", e.to_string()))?;
+                            s.enable_plugin(id).await.map_err(|e| {
+                                RpcFailure::new("plugin-manager/enable-failed", e.to_string())
+                            })?;
                             return Ok(json!({ "ok": true, "kind": "luau" }));
                         }
                         if let Some(editor) = ce {
-                            let changed = editor
-                                .set_plugin_enabled(id, name, true)
-                                .map_err(|e| RpcFailure::new("plugin-manager/enable-failed", e.to_string()))?;
+                            let changed =
+                                editor.set_plugin_enabled(id, name, true).map_err(|e| {
+                                    RpcFailure::new("plugin-manager/enable-failed", e.to_string())
+                                })?;
                             return Ok(json!({ "ok": true, "kind": "patch", "changed": changed }));
                         }
-                        Err(RpcFailure::new("plugin-manager/unknown-plugin", format!("unknown plugin {id:?}")))
+                        Err(RpcFailure::new(
+                            "plugin-manager/unknown-plugin",
+                            format!("unknown plugin {id:?}"),
+                        ))
                     })
                 });
 
@@ -1176,23 +1210,27 @@ impl Plugin for PluginRuntimePlugin {
                     let s = Arc::clone(&s_disable);
                     let ce = ce_dis.clone();
                     Box::pin(async move {
-                        let id = payload
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| RpcFailure::new("invalid-params", "missing plugin id"))?;
+                        let id = payload.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                            RpcFailure::new("invalid-params", "missing plugin id")
+                        })?;
                         let name = payload.get("name").and_then(|v| v.as_str());
                         if s.slots.read().contains_key(id) {
-                            s.disable_plugin(id)
-                                .map_err(|e| RpcFailure::new("plugin-manager/disable-failed", e.to_string()))?;
+                            s.disable_plugin(id).map_err(|e| {
+                                RpcFailure::new("plugin-manager/disable-failed", e.to_string())
+                            })?;
                             return Ok(json!({ "ok": true, "kind": "luau" }));
                         }
                         if let Some(editor) = ce {
-                            let changed = editor
-                                .set_plugin_enabled(id, name, false)
-                                .map_err(|e| RpcFailure::new("plugin-manager/disable-failed", e.to_string()))?;
+                            let changed =
+                                editor.set_plugin_enabled(id, name, false).map_err(|e| {
+                                    RpcFailure::new("plugin-manager/disable-failed", e.to_string())
+                                })?;
                             return Ok(json!({ "ok": true, "kind": "patch", "changed": changed }));
                         }
-                        Err(RpcFailure::new("plugin-manager/unknown-plugin", format!("unknown plugin {id:?}")))
+                        Err(RpcFailure::new(
+                            "plugin-manager/unknown-plugin",
+                            format!("unknown plugin {id:?}"),
+                        ))
                     })
                 });
 
@@ -1200,13 +1238,12 @@ impl Plugin for PluginRuntimePlugin {
                 gw.register_rpc("pluginManager/reload", move |payload| {
                     let s = Arc::clone(&s_rel);
                     Box::pin(async move {
-                        let id = payload
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| RpcFailure::new("invalid-params", "missing plugin id"))?;
-                        s.reload_plugin(id)
-                            .await
-                            .map_err(|e| RpcFailure::new("plugin-manager/reload-failed", e.to_string()))?;
+                        let id = payload.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
+                            RpcFailure::new("invalid-params", "missing plugin id")
+                        })?;
+                        s.reload_plugin(id).await.map_err(|e| {
+                            RpcFailure::new("plugin-manager/reload-failed", e.to_string())
+                        })?;
                         Ok(json!({ "ok": true }))
                     })
                 });
@@ -1225,13 +1262,13 @@ impl Plugin for PluginRuntimePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use dsh_boot::ConfigEditorPlugin;
     use dsh_commands::CommandsPlugin;
     use dsh_gateway::ApiGatewayPlugin;
-    use dsh_system_prompt::SystemPromptPlugin;
+    use dsh_system_prompt::{AssembleContext, SystemPromptPlugin};
     use dsh_tools::ToolsPlugin;
     use dsh_util::ToolCallId;
+    use std::path::Path;
     use tokio_util::sync::CancellationToken;
 
     fn write_sample_plugin(dir: &Path, body: &str, caps: &str) {
@@ -1280,9 +1317,25 @@ return plugin.define(function(ctx)
     }, function(input)
         return "cmd:" .. input
     end)
+
+    ctx.Prompt:AddSection("greeter:legacy", 1, "legacy_v1")
+    ctx.SystemPrompt:Section({
+        name = "greeter:prompt",
+        order = 2,
+        text = function(ctx)
+            return "prompt_v1:" .. ctx.model
+        end,
+        retirement = "greeter prompt retired",
+    })
+    ctx.SystemPrompt:Tools(function(ctx)
+        return {
+            schemas = {{ name = "greeter_schema", description = "schema_v1:" .. ctx.model, parameters = { type = "object" } }},
+            knownNames = { "greeter_schema" },
+        }
+    end)
 end)
 "#,
-            "\"tools\", \"commands\"",
+            "\"tools\", \"commands\", \"prompt\"",
         );
 
         let ctx = Context::root();
@@ -1320,6 +1373,22 @@ end)
             .unwrap();
         assert!(rt.is_running("greeter"));
 
+        let prompt = ctx.get::<SystemPromptService>().unwrap();
+        let prompt_assembly = prompt
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m1".into(),
+                },
+            )
+            .unwrap();
+        assert!(prompt_assembly.render_prompt().contains("legacy_v1"));
+        assert!(prompt_assembly.render_prompt().contains("prompt_v1:m1"));
+        assert_eq!(prompt_assembly.tools[0].name, "greeter_schema");
+        assert_eq!(prompt_assembly.tools[0].description, "schema_v1:m1");
+
         let tools = ctx.get::<ToolsService>().unwrap();
         let res = tools
             .execute_one(ToolExecution {
@@ -1345,7 +1414,11 @@ end)
         // or test directly that syntax error keeps active VM!).
         std::fs::write(plug_dir.join("init.luau"), "local x = (broken syntax !!!").unwrap();
         let broken_err = rt.reload_plugin("greeter").await.unwrap_err();
-        assert!(broken_err.to_string().contains("awaiting renewed SHA-256 trust"));
+        assert!(
+            broken_err
+                .to_string()
+                .contains("awaiting renewed SHA-256 trust")
+        );
         assert!(!rt.is_running("greeter"));
 
         // Re-grant trust for updated broken file -> compile error keeps Failed state cleanly.
@@ -1365,9 +1438,25 @@ return plugin.define(function(ctx)
     }, function(args)
         return "hello_v2:" .. (args.name or "world")
     end)
+
+    ctx.Prompt:AddSection("greeter:legacy", 1, "legacy_v2")
+    ctx.SystemPrompt:Section({
+        name = "greeter:prompt",
+        order = 2,
+        text = function(ctx)
+            return "prompt_v2:" .. ctx.model
+        end,
+        retirement = "greeter prompt retired",
+    })
+    ctx.SystemPrompt:Tools(function(ctx)
+        return {
+            schemas = {{ name = "greeter_schema", description = "schema_v2:" .. ctx.model, parameters = { type = "object" } }},
+            knownNames = { "greeter_schema" },
+        }
+    end)
 end)
 "#,
-            "\"tools\"",
+            "\"tools\", \"prompt\"",
         );
         trust_rpc(json!({ "id": "greeter", "accept": true }))
             .await
@@ -1389,6 +1478,20 @@ end)
             dsh_llm::extract_text_content(&res2.content, "\n", true),
             "hello_v2:bob"
         );
+        let reloaded_prompt = prompt
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m2".into(),
+                },
+            )
+            .unwrap();
+        assert!(reloaded_prompt.render_prompt().contains("legacy_v2"));
+        assert!(reloaded_prompt.render_prompt().contains("prompt_v2:m2"));
+        assert!(!reloaded_prompt.render_prompt().contains("prompt_v1"));
+        assert_eq!(reloaded_prompt.tools[0].description, "schema_v2:m2");
 
         // Dev no-trust hot reload syntax-error preservation test:
         let dev_dir = base.join("dev-plugins").join("hotmod");
@@ -1457,7 +1560,8 @@ end)
 
     #[tokio::test]
     async fn dormant_stub_boots_luau_vm_lazily_on_first_tool_call() {
-        let base = std::env::temp_dir().join(format!("dsh-luau-dormant-{}", dsh_util::random_uuid()));
+        let base =
+            std::env::temp_dir().join(format!("dsh-luau-dormant-{}", dsh_util::random_uuid()));
         let dev_dir = base.join("lazy");
         write_sample_plugin(
             &dev_dir,

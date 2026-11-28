@@ -10,17 +10,16 @@ use dsh_llm::ToolSchema;
 use dsh_storage::{SessionProjectionCacheService, WorkspaceRegistryService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::SessionId;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::export::{
-    build_session_zip_bytes, flatten_descendant_ids, flush_live_session_for_export,
-    DEFAULT_SESSION_LOG_COMPRESSION_LEVEL,
+    DEFAULT_SESSION_LOG_COMPRESSION_LEVEL, build_session_zip_bytes, flatten_descendant_ids,
+    flush_live_session_for_export,
 };
 use crate::service::{compute_session_list_metadata_from_engine, get_query_engine};
 use crate::types::{
-    SessionEventResultFilter, SessionEventSearchRequest, SessionResultFilter,
-    SessionSearchRequest, SESSION_QUERY_DEFAULT_LIMIT, SESSION_QUERY_MAX_LIMIT,
-    SESSION_QUERY_READ_WINDOW_MAX,
+    SESSION_QUERY_DEFAULT_LIMIT, SESSION_QUERY_MAX_LIMIT, SESSION_QUERY_READ_WINDOW_MAX,
+    SessionEventResultFilter, SessionEventSearchRequest, SessionResultFilter, SessionSearchRequest,
 };
 
 fn iso_millis(ms: u64) -> String {
@@ -33,12 +32,14 @@ fn parse_pagination(args: &Value) -> Result<(usize, usize), String> {
     let limit = match args.get("limit") {
         None | Some(Value::Null) => SESSION_QUERY_DEFAULT_LIMIT,
         Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("limit must be an integer from 1 to {SESSION_QUERY_MAX_LIMIT}"))?;
+            let n = v.as_u64().ok_or_else(|| {
+                format!("limit must be an integer from 1 to {SESSION_QUERY_MAX_LIMIT}")
+            })?;
             let n = usize::try_from(n).unwrap_or(usize::MAX);
             if !(1..=SESSION_QUERY_MAX_LIMIT).contains(&n) {
-                return Err(format!("limit must be an integer from 1 to {SESSION_QUERY_MAX_LIMIT}"));
+                return Err(format!(
+                    "limit must be an integer from 1 to {SESSION_QUERY_MAX_LIMIT}"
+                ));
             }
             n
         }
@@ -120,7 +121,9 @@ impl ToolDefinition for ListSessionTool {
         ToolSchema {
             defer_loading: None,
             name: "list_session".into(),
-            description: "List non-subagent sessions by latest human prompt time, newest first, then by ID.".into(),
+            description:
+                "List non-subagent sessions by latest human prompt time, newest first, then by ID."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -182,7 +185,9 @@ impl ToolDefinition for ListSessionTool {
             };
             let corpus = match engine.list_sessions().await {
                 Ok(c) => c,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                }
             };
             let proj = self.ctx.get::<SessionProjectionCacheService>();
 
@@ -209,7 +214,8 @@ impl ToolDefinition for ListSessionTool {
                     continue;
                 }
                 let summary = proj.as_ref().and_then(|p| p.get(&sid));
-                let meta = compute_session_list_metadata_from_engine(&*engine, &rec.header.id).await;
+                let meta =
+                    compute_session_list_metadata_from_engine(&*engine, &rec.header.id).await;
                 let updated = meta
                     .and_then(|m| m.last_prompt_at)
                     .or_else(|| summary.as_ref().map(|s| s.last_activity_at))
@@ -285,15 +291,14 @@ impl ToolDefinition for SessionSearchTool {
         ToolSchema {
             defer_loading: None,
             name: "session_search".into(),
-            description: "Full-text search across live and persisted sessions.".into(),
+            description: "Search prior sessions in the caller workspace and return the strongest matching event from each session.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
                     "sessionFilters": { "type": "array" },
                     "eventFilters": { "type": "array" },
-                    "limit": { "type": "integer" },
-                    "cursor": { "type": "string" }
+                    "limit": { "type": "integer" }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -323,11 +328,6 @@ impl ToolDefinition for SessionSearchTool {
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let cursor = exec
-                .arguments
-                .get("cursor")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
             let Some(engine) = get_query_engine(&self.ctx) else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
@@ -340,7 +340,7 @@ impl ToolDefinition for SessionSearchTool {
                     session_filters,
                     event_filters,
                     limit,
-                    cursor,
+                    cursor: None,
                 })
                 .await
             {
@@ -363,15 +363,14 @@ impl ToolDefinition for SessionEventSearchTool {
         ToolSchema {
             defer_loading: None,
             name: "session_event_search".into(),
-            description: "Full-text search events within one session.".into(),
+            description: "Search prior events in one authorized session; the current session excludes the step performing this call.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "query": { "type": "string" },
                     "filters": { "type": "array" },
-                    "limit": { "type": "integer" },
-                    "cursor": { "type": "string" }
+                    "limit": { "type": "integer" }
                 },
                 "required": ["session_id", "query"],
                 "additionalProperties": false
@@ -398,11 +397,6 @@ impl ToolDefinition for SessionEventSearchTool {
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            let cursor = exec
-                .arguments
-                .get("cursor")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
             let Some(engine) = get_query_engine(&self.ctx) else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
@@ -415,7 +409,7 @@ impl ToolDefinition for SessionEventSearchTool {
                     query: query.to_string(),
                     filters,
                     limit,
-                    cursor,
+                    cursor: None,
                 })
                 .await
             {
@@ -438,7 +432,7 @@ impl ToolDefinition for SessionEventReadTool {
         ToolSchema {
             defer_loading: None,
             name: "session_event_read".into(),
-            description: "Read a window of raw events around one event sequence number.".into(),
+            description: "Read one full unabridged event and optional neighboring raw-event summaries from an authorized session.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -507,13 +501,10 @@ impl ToolDefinition for SessionTraceTool {
         ToolSchema {
             defer_loading: None,
             name: "session_trace".into(),
-            description: "Trace lineage (ancestors/descendants) or event replacements/provenance.".into(),
+            description: "Read the authorized session lineage around one session, including complete visible ancestor and descendant relationships.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "session_id": { "type": "string" },
-                    "seq": { "type": "integer" }
-                },
+                "properties": { "session_id": { "type": "string" } },
                 "required": ["session_id"],
                 "additionalProperties": false
             }),
@@ -531,22 +522,65 @@ impl ToolDefinition for SessionTraceTool {
                     "sessionQuery service not mounted",
                 );
             };
-            let session_id = SessionId::new(sid.to_string());
-            if let Some(seq) = exec.arguments.get("seq").and_then(|v| v.as_u64()) {
-                match engine.trace_event(&session_id, seq).await {
-                    Ok(t) => ToolExecutionResult::ok_text(
-                        exec.call_id.clone(),
-                        serde_json::to_string(&t).unwrap_or_default(),
-                    ),
-                    Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            match engine.trace_lineage(&SessionId::new(sid.to_string())).await {
+                Ok(trace) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string(&trace).unwrap_or_default(),
+                ),
+                Err(error) => {
+                    ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string())
                 }
-            } else {
-                match engine.trace_lineage(&session_id).await {
-                    Ok(t) => ToolExecutionResult::ok_text(
-                        exec.call_id.clone(),
-                        serde_json::to_string(&t).unwrap_or_default(),
-                    ),
-                    Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            }
+        })
+    }
+}
+
+struct SessionEventTraceTool {
+    ctx: Context,
+}
+
+impl ToolDefinition for SessionEventTraceTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "session_event_trace".into(),
+            description: "Read every direct replacement and relationship to a cited source event for one event in an authorized session.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "seq": { "type": "integer" }
+                },
+                "required": ["session_id", "seq"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(sid) = exec.arguments.get("session_id").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing session_id");
+            };
+            let Some(seq) = exec.arguments.get("seq").and_then(|v| v.as_u64()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing seq");
+            };
+            let Some(engine) = get_query_engine(&self.ctx) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "sessionQuery service not mounted",
+                );
+            };
+            match engine
+                .trace_event(&SessionId::new(sid.to_string()), seq)
+                .await
+            {
+                Ok(trace) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string(&trace).unwrap_or_default(),
+                ),
+                Err(error) => {
+                    ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string())
                 }
             }
         })
@@ -573,10 +607,12 @@ impl Plugin for ToolSessionSearchPlugin {
             let d2 = tools.register(Arc::new(SessionEventSearchTool { ctx: ctx.clone() }));
             let d3 = tools.register(Arc::new(SessionEventReadTool { ctx: ctx.clone() }));
             let d4 = tools.register(Arc::new(SessionTraceTool { ctx: ctx.clone() }));
+            let d5 = tools.register(Arc::new(SessionEventTraceTool { ctx: ctx.clone() }));
             ctx.fiber().add_disposer(d1);
             ctx.fiber().add_disposer(d2);
             ctx.fiber().add_disposer(d3);
             ctx.fiber().add_disposer(d4);
+            ctx.fiber().add_disposer(d5);
             Ok(())
         })
     }
@@ -663,5 +699,55 @@ impl Plugin for SessionLogExportPlugin {
             ctx.fiber().add_disposer(d);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsh_tools::ToolsPlugin;
+
+    #[tokio::test]
+    async fn registers_five_cursor_free_query_tools() {
+        let ctx = Context::root();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolSessionSearchPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        let schemas = ctx.get::<ToolsService>().unwrap().schemas();
+        let mut names = schemas
+            .iter()
+            .map(|schema| schema.name.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            vec![
+                "session_event_read",
+                "session_event_search",
+                "session_event_trace",
+                "session_search",
+                "session_trace"
+            ]
+        );
+        assert!(
+            schemas
+                .iter()
+                .all(|schema| schema.parameters["properties"].get("cursor").is_none())
+        );
+        let trace = schemas
+            .iter()
+            .find(|schema| schema.name == "session_trace")
+            .unwrap();
+        assert!(trace.parameters["properties"].get("seq").is_none());
+        let event_trace = schemas
+            .iter()
+            .find(|schema| schema.name == "session_event_trace")
+            .unwrap();
+        assert_eq!(
+            event_trace.parameters["required"],
+            json!(["session_id", "seq"])
+        );
     }
 }

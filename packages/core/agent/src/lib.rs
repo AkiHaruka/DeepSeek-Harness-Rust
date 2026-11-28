@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{LlmCallConfig, LlmFailure, ResolvedRetryPolicy, StreamChunk, UserMessage};
@@ -172,6 +173,18 @@ pub trait Agent: Send + Sync + 'static {
 
     fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>>;
 
+    /// Whether the next-turn or next-step inbox currently holds input.
+    fn has_pending_input(&self) -> bool {
+        false
+    }
+
+    /// Wait for the next inbox input. Returns `true` when input arrived and
+    /// `false` when the supplied timeout elapsed.
+    fn wait_for_input<'a>(&'a self, timeout: Duration) -> BoxFuture<'a, bool> {
+        let _ = timeout;
+        Box::pin(async { false })
+    }
+
     /// Optional reference to this agent's scoped Cordis `Context`.
     fn agent_ctx(&self) -> Option<&Context> {
         None
@@ -236,7 +249,9 @@ impl AgentRegistry {
             .read()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no AgentFactory registered (mount agent-loop)"))?;
-        let agent = factory.create_in_ctx(caller_ctx, session, selection).await?;
+        let agent = factory
+            .create_in_ctx(caller_ctx, session, selection)
+            .await?;
         let id = agent.id().clone();
         self.agents.write().insert(id, Arc::clone(&agent));
         let _ = caller_ctx

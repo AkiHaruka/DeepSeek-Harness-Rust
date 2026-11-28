@@ -1,5 +1,4 @@
-//! Byte-accurate SSE framing and Anthropic/DeepSeek Messages stream translation
-//! to `StreamChunk` (UTF-8 chunk-boundary safe, earliest-delimiter scan, idle watchdog).
+//! Strict SSE framing and Anthropic/DeepSeek Messages stream translation.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -8,14 +7,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dsh_llm::types::ContentBlockType;
-use dsh_llm::{
-    ContentBlock, FinishReason, LlmError, ReplayEnvelope, StreamChunk, TokenUsage,
-};
+use dsh_llm::{ContentBlock, FinishReason, LlmError, ReplayEnvelope, StreamChunk, TokenUsage};
 use dsh_util::ToolCallId;
 use futures::{Stream, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::transport::provider_error;
+
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 struct MpscStream<T>(mpsc::Receiver<T>);
 
@@ -32,27 +33,131 @@ struct OpenBlock {
     text: String,
     tool_id: Option<ToolCallId>,
     tool_name: Option<String>,
+    initial_arguments: String,
     tool_json: String,
     signature: Option<String>,
     closed: bool,
 }
 
-/// Find the earliest SSE frame boundary (`\r\n\r\n` or `\n\n`) in raw bytes.
-fn find_sse_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    let lf = buf.windows(2).position(|w| w == b"\n\n");
-    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n");
-    match (lf, crlf) {
-        (Some(a), Some(b)) => {
-            if a < b {
-                Some((a, 2))
-            } else {
-                Some((b, 4))
-            }
+impl OpenBlock {
+    fn arguments(&self) -> String {
+        if self.tool_json.is_empty() {
+            self.initial_arguments.clone()
+        } else {
+            self.tool_json.clone()
         }
-        (Some(a), None) => Some((a, 2)),
-        (None, Some(b)) => Some((b, 4)),
-        (None, None) => None,
     }
+}
+
+struct EventOutput {
+    chunks: Vec<StreamChunk>,
+    done: bool,
+    error: Option<LlmError>,
+}
+
+impl EventOutput {
+    fn next() -> Self {
+        Self {
+            chunks: Vec::new(),
+            done: false,
+            error: None,
+        }
+    }
+
+    fn terminal(chunks: Vec<StreamChunk>, error: Option<LlmError>) -> Self {
+        Self {
+            chunks,
+            done: true,
+            error,
+        }
+    }
+}
+
+fn malformed(detail: impl std::fmt::Display) -> LlmError {
+    LlmError::new(
+        format!("DeepSeek Messages stream: {detail}"),
+        "MALFORMED_RESPONSE",
+    )
+}
+
+fn object(value: &Value) -> Result<&serde_json::Map<String, Value>, LlmError> {
+    value
+        .as_object()
+        .ok_or_else(|| malformed("expected a JSON object"))
+}
+
+fn string(value: &Value) -> Result<&str, LlmError> {
+    value
+        .as_str()
+        .ok_or_else(|| malformed("expected a string field"))
+}
+
+fn index_of(event: &serde_json::Map<String, Value>) -> Result<usize, LlmError> {
+    let value = event
+        .get("index")
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= MAX_SAFE_INTEGER);
+    usize::try_from(value.ok_or_else(|| malformed("invalid block index"))?)
+        .map_err(|_| malformed("invalid block index"))
+}
+
+fn update_usage(usage: &mut TokenUsage, raw: &Value) -> Result<(), LlmError> {
+    let fields = object(raw)?;
+    for (wire, local) in [
+        ("input_tokens", "input"),
+        ("output_tokens", "output"),
+        ("cache_read_input_tokens", "cache_read"),
+        ("cache_creation_input_tokens", "cache_write"),
+    ] {
+        let Some(value) = fields.get(wire) else {
+            continue;
+        };
+        let value = value
+            .as_u64()
+            .filter(|value| *value <= MAX_SAFE_INTEGER)
+            .ok_or_else(|| malformed(format!("invalid {wire}")))?;
+        match local {
+            "input" => usage.input_tokens = value,
+            "output" => usage.output_tokens = value,
+            "cache_read" => usage.cache_read_tokens = Some(value),
+            "cache_write" => usage.cache_write_tokens = Some(value),
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn find_sse_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let candidates = [
+        (buf.windows(2).position(|window| window == b"\n\n"), 2),
+        (buf.windows(2).position(|window| window == b"\r\r"), 2),
+        (buf.windows(4).position(|window| window == b"\r\n\r\n"), 4),
+        (buf.windows(3).position(|window| window == b"\r\n\n"), 3),
+        (buf.windows(3).position(|window| window == b"\n\r\n"), 3),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(position, length)| position.map(|position| (position, length)))
+        .min_by_key(|(position, _)| *position)
+}
+
+fn extract_sse_frame(frame: &str) -> Option<(Option<String>, String)> {
+    let frame = frame.strip_prefix('\u{feff}').unwrap_or(frame);
+    let mut event_name = None;
+    let mut data_lines = Vec::new();
+    for line in frame.split(['\n', '\r']) {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => event_name = Some(value.to_string()),
+            "data" => data_lines.push(value),
+            _ => {}
+        }
+    }
+    (!data_lines.is_empty()).then(|| (event_name, data_lines.join("\n")))
 }
 
 pub fn translate_sse_stream<S>(
@@ -65,71 +170,66 @@ where
     S: Stream<Item = Result<Bytes, LlmError>> + Unpin + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<Result<StreamChunk, LlmError>>(64);
-
     tokio::spawn(async move {
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = Vec::new();
         let mut state = Translator::new(model);
-        let timeout_dur = Duration::from_millis(idle_timeout_ms.max(1));
-
+        let timeout = Duration::from_millis(idle_timeout_ms.max(1));
+        let mut idle_deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let next_chunk = tokio::select! {
+            let next = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = tx.send(Err(LlmError::new("DeepSeek Messages request aborted", "ABORTED"))).await;
                     return;
                 }
-                res = tokio::time::timeout(timeout_dur, byte_stream.next()) => {
-                    match res {
-                        Ok(item) => item,
-                        Err(_) => {
-                            let _ = tx.send(Err(LlmError::new("DeepSeek Messages stream idle timeout", "TIMEOUT"))).await;
-                            return;
-                        }
-                    }
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    let _ = tx.send(Err(LlmError::new("DeepSeek Messages stream idle timeout", "TIMEOUT"))).await;
+                    return;
                 }
+                result = byte_stream.next() => result,
             };
-
-            match next_chunk {
+            match next {
                 Some(Ok(bytes)) => {
                     buf.extend_from_slice(&bytes);
-                    while let Some((pos, sep_len)) = find_sse_boundary(&buf) {
-                        let frame_bytes = buf[..pos].to_vec();
-                        buf.drain(..pos + sep_len);
-
-                        let frame_str = match std::str::from_utf8(&frame_bytes) {
-                            Ok(s) => s,
+                    while let Some((position, length)) = find_sse_boundary(&buf) {
+                        idle_deadline = tokio::time::Instant::now() + timeout;
+                        let frame = buf[..position].to_vec();
+                        buf.drain(..position + length);
+                        let frame = match std::str::from_utf8(&frame) {
+                            Ok(frame) => frame,
                             Err(_) => {
                                 let _ = tx
-                                    .send(Err(LlmError::new(
-                                        "DeepSeek SSE frame contains invalid UTF-8",
-                                        "MALFORMED_RESPONSE",
-                                    )))
+                                    .send(Err(malformed("SSE frame contains invalid UTF-8")))
                                     .await;
                                 return;
                             }
                         };
-
-                        if let Some((event_name, data)) = extract_sse_frame(frame_str) {
-                            match state.handle_event(event_name.as_deref(), &data) {
-                                Ok((chunks, done)) => {
-                                    for c in chunks {
-                                        if tx.send(Ok(c)).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    if done {
+                        let Some((event_name, data)) = extract_sse_frame(frame) else {
+                            continue;
+                        };
+                        match state.handle_event(event_name.as_deref(), &data) {
+                            Ok(output) => {
+                                for chunk in output.chunks {
+                                    if tx.send(Ok(chunk)).await.is_err() {
                                         return;
                                     }
                                 }
-                                Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
+                                if let Some(error) = output.error {
+                                    let _ = tx.send(Err(error)).await;
                                     return;
                                 }
+                                if output.done {
+                                    return;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = tx.send(Err(error)).await;
+                                return;
                             }
                         }
                     }
                 }
-                Some(Err(e)) => {
-                    let _ = tx.send(Err(e)).await;
+                Some(Err(error)) => {
+                    let _ = tx.send(Err(error)).await;
                     return;
                 }
                 None => {
@@ -146,29 +246,7 @@ where
             }
         }
     });
-
     MpscStream(rx)
-}
-
-fn extract_sse_frame(frame: &str) -> Option<(Option<String>, String)> {
-    let mut event_name: Option<String> = None;
-    let mut data_lines = Vec::new();
-    for raw_line in frame.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            event_name = Some(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        }
-    }
-    if data_lines.is_empty() {
-        None
-    } else {
-        Some((event_name, data_lines.join("\n")))
-    }
 }
 
 struct Translator {
@@ -200,443 +278,368 @@ impl Translator {
         &mut self,
         sse_event: Option<&str>,
         raw: &str,
-    ) -> Result<(Vec<StreamChunk>, bool), LlmError> {
-        let ev: Value = serde_json::from_str(raw)
-            .map_err(|_| LlmError::new("DeepSeek SSE invalid JSON", "MALFORMED_RESPONSE"))?;
-        let ev_type = ev
-            .get("type")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| LlmError::new("DeepSeek SSE missing event type", "MALFORMED_RESPONSE"))?;
-
-        if let Some(ev_header) = sse_event
-            && ev_header != ev_type {
-                return Err(LlmError::new(
-                    "DeepSeek Messages SSE event type mismatch",
-                    "MALFORMED_RESPONSE",
-                ));
-            }
-
-        let mut out = Vec::new();
-        match ev_type {
-            "error" => {
-                let msg = ev
-                    .pointer("/error/message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("DeepSeek stream error");
-                let err_type = ev
-                    .pointer("/error/type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let code = match err_type {
-                    "rate_limit_error" => "RATE_LIMIT",
-                    "invalid_request_error" => "INVALID_REQUEST",
-                    "authentication_error" | "permission_error" => "AUTH",
-                    _ => "SERVER",
-                };
-                return Err(LlmError::new(msg, code));
-            }
+    ) -> Result<EventOutput, LlmError> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|_| malformed("SSE contains invalid JSON"))?;
+        let event = object(&value)?;
+        let event_type = string(event.get("type").unwrap_or(&Value::Null))?;
+        if sse_event.is_some_and(|name| name != event_type) {
+            return Err(malformed("SSE event type mismatch"));
+        }
+        if event_type == "error" {
+            return Err(provider_error(&value, None, None));
+        }
+        let mut output = EventOutput::next();
+        match event_type {
             "message_start" => {
                 if self.started {
-                    return Err(LlmError::new("duplicate message_start", "MALFORMED_RESPONSE"));
+                    return Err(malformed("duplicate message_start"));
                 }
-                if let Some(u) = ev.pointer("/message/usage") {
-                    update_usage(&mut self.usage, u);
-                }
+                let message = object(event.get("message").unwrap_or(&Value::Null))?;
+                update_usage(
+                    &mut self.usage,
+                    message.get("usage").unwrap_or(&Value::Null),
+                )?;
                 self.started = true;
             }
-            "content_block_start" | "content_block_delta" | "content_block_stop"
-            | "message_delta" | "message_stop" => {
+            "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop" => {
                 if !self.started {
-                    return Err(LlmError::new(
-                        "event precedes message_start",
-                        "MALFORMED_RESPONSE",
-                    ));
+                    return Err(malformed("event precedes message_start"));
                 }
-                match ev_type {
-                    "content_block_start" => {
-                        let wire_idx = ev
-                            .get("index")
-                            .and_then(|v| v.as_u64())
-                            .ok_or_else(|| {
-                                LlmError::new("invalid block index", "MALFORMED_RESPONSE")
-                            })? as usize;
-                        if self.blocks.contains_key(&wire_idx) || self.reason.is_some() {
-                            return Err(LlmError::new(
-                                "block starts after settlement or repeats index",
-                                "MALFORMED_RESPONSE",
-                            ));
-                        }
-                        let cb = ev.get("content_block").ok_or_else(|| {
-                            LlmError::new("missing content_block", "MALFORMED_RESPONSE")
-                        })?;
-                        let cb_type = cb.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        let local_idx = self.order.len();
-                        self.order.push(wire_idx);
-
-                        let block = match cb_type {
-                            "text" => {
-                                let text = cb
-                                    .get("text")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                out.push(StreamChunk::BlockStart {
-                                    index: local_idx,
-                                    block_type: ContentBlockType::Text,
-                                });
-                                if !text.is_empty() {
-                                    out.push(StreamChunk::TextDelta {
-                                        index: local_idx,
-                                        text: text.clone(),
-                                    });
-                                }
-                                OpenBlock {
-                                    index: local_idx,
-                                    kind: ContentBlockType::Text,
-                                    text,
-                                    tool_id: None,
-                                    tool_name: None,
-                                    tool_json: String::new(),
-                                    signature: None,
-                                    closed: false,
-                                }
-                            }
-                            "thinking" => {
-                                let text = cb
-                                    .get("thinking")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let sig = cb
-                                    .get("signature")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                out.push(StreamChunk::BlockStart {
-                                    index: local_idx,
-                                    block_type: ContentBlockType::Reasoning,
-                                });
-                                if !text.is_empty() {
-                                    out.push(StreamChunk::ReasoningDelta {
-                                        index: local_idx,
-                                        text: text.clone(),
-                                    });
-                                }
-                                OpenBlock {
-                                    index: local_idx,
-                                    kind: ContentBlockType::Reasoning,
-                                    text,
-                                    tool_id: None,
-                                    tool_name: None,
-                                    tool_json: String::new(),
-                                    signature: sig,
-                                    closed: false,
-                                }
-                            }
-                            "tool_use" => {
-                                let id_str = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                let name = cb
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                if id_str.is_empty() || name.is_empty() {
-                                    return Err(LlmError::new(
-                                        "empty tool identity",
-                                        "MALFORMED_RESPONSE",
-                                    ));
-                                }
-                                let id = ToolCallId::new(id_str);
-                                let initial_input = cb
-                                    .get("input")
-                                    .filter(|v| v.is_object())
-                                    .and_then(|v| serde_json::to_string(v).ok())
-                                    .unwrap_or_else(|| "{}".to_string());
-                                out.push(StreamChunk::BlockStart {
-                                    index: local_idx,
-                                    block_type: ContentBlockType::ToolCall,
-                                });
-                                out.push(StreamChunk::ToolCallDelta {
-                                    index: local_idx,
-                                    id: id.clone(),
-                                    name: Some(name.clone()),
-                                    arguments_delta: String::new(),
-                                });
-                                OpenBlock {
-                                    index: local_idx,
-                                    kind: ContentBlockType::ToolCall,
-                                    text: String::new(),
-                                    tool_id: Some(id),
-                                    tool_name: Some(name),
-                                    tool_json: if initial_input == "{}" {
-                                        String::new()
-                                    } else {
-                                        initial_input
-                                    },
-                                    signature: None,
-                                    closed: false,
-                                }
-                            }
-                            other => {
-                                return Err(LlmError::new(
-                                    format!("unsupported response block {other}"),
-                                    "UNSUPPORTED_CONTENT",
-                                ));
-                            }
-                        };
-                        self.blocks.insert(wire_idx, block);
-                    }
-                    "content_block_delta" => {
-                        let wire_idx = ev
-                            .get("index")
-                            .and_then(|v| v.as_u64())
-                            .ok_or_else(|| {
-                                LlmError::new("invalid block index", "MALFORMED_RESPONSE")
-                            })? as usize;
-                        let block = self.blocks.get_mut(&wire_idx).ok_or_else(|| {
-                            LlmError::new("delta without open block", "MALFORMED_RESPONSE")
-                        })?;
-                        if block.closed {
-                            return Err(LlmError::new(
-                                "delta after content_block_stop",
-                                "MALFORMED_RESPONSE",
-                            ));
-                        }
-                        let delta = ev.get("delta").unwrap_or(&Value::Null);
-                        let dt = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        match dt {
-                            "text_delta" if block.kind == ContentBlockType::Text => {
-                                let t = delta.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                                block.text.push_str(t);
-                                out.push(StreamChunk::TextDelta {
-                                    index: block.index,
-                                    text: t.to_string(),
-                                });
-                            }
-                            "thinking_delta" if block.kind == ContentBlockType::Reasoning => {
-                                let t =
-                                    delta.get("thinking").and_then(|v| v.as_str()).unwrap_or("");
-                                block.text.push_str(t);
-                                out.push(StreamChunk::ReasoningDelta {
-                                    index: block.index,
-                                    text: t.to_string(),
-                                });
-                            }
-                            "signature_delta" if block.kind == ContentBlockType::Reasoning => {
-                                let s = delta
-                                    .get("signature")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let cur = block.signature.get_or_insert_with(String::new);
-                                cur.push_str(s);
-                            }
-                            "input_json_delta" if block.kind == ContentBlockType::ToolCall => {
-                                let pj = delta
-                                    .get("partial_json")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                block.tool_json.push_str(pj);
-                                if let Some(ref id) = block.tool_id {
-                                    out.push(StreamChunk::ToolCallDelta {
-                                        index: block.index,
-                                        id: id.clone(),
-                                        name: None,
-                                        arguments_delta: pj.to_string(),
-                                    });
-                                }
-                            }
-                            other => {
-                                return Err(LlmError::new(
-                                    format!("unsupported delta {other:?} for {:?}", block.kind),
-                                    "MALFORMED_RESPONSE",
-                                ));
-                            }
-                        }
-                    }
-                    "content_block_stop" => {
-                        let wire_idx = ev
-                            .get("index")
-                            .and_then(|v| v.as_u64())
-                            .ok_or_else(|| {
-                                LlmError::new("invalid block index", "MALFORMED_RESPONSE")
-                            })? as usize;
-                        let block = self.blocks.get_mut(&wire_idx).ok_or_else(|| {
-                            LlmError::new("stop without open block", "MALFORMED_RESPONSE")
-                        })?;
-                        if block.closed {
-                            return Err(LlmError::new(
-                                "duplicate content_block_stop",
-                                "MALFORMED_RESPONSE",
-                            ));
-                        }
-                        block.closed = true;
-                        let content = match block.kind {
-                            ContentBlockType::Text => ContentBlock::Text {
-                                text: block.text.clone(),
-                            },
-                            ContentBlockType::Reasoning => ContentBlock::Reasoning {
-                                text: block.text.clone(),
-                            },
-                            ContentBlockType::ToolCall => ContentBlock::ToolCall {
-                                id: block.tool_id.clone().unwrap_or_else(|| ToolCallId::new("")),
-                                name: block.tool_name.clone().unwrap_or_default(),
-                                arguments: if block.tool_json.is_empty() {
-                                    "{}".to_string()
-                                } else {
-                                    block.tool_json.clone()
-                                },
-                            },
-                            _ => unreachable!(),
-                        };
-                        out.push(StreamChunk::BlockEnd {
-                            index: block.index,
-                            block: content,
-                        });
-                    }
-                    "message_delta" => {
-                        if let Some(sr) =
-                            ev.pointer("/delta/stop_reason").and_then(|v| v.as_str())
-                        {
-                            if sr == "refusal" {
-                                let explanation = ev
-                                    .pointer("/delta/stop_details/explanation")
-                                    .and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty());
-                                let msg = match explanation {
-                                    Some(e) => format!(
-                                        "DeepSeek refused to answer under its content safety review: {e}"
-                                    ),
-                                    None => {
-                                        "DeepSeek refused to answer under its content safety review"
-                                            .to_string()
-                                    }
-                                };
-                                self.refused = Some(LlmError::new(msg, "CONTENT_REFUSED"));
-                            } else {
-                                self.reason = Some(match sr {
-                                    "end_turn" | "stop_sequence" => FinishReason::Stop,
-                                    "tool_use" => FinishReason::ToolCalls,
-                                    "max_tokens" => FinishReason::MaxTokens,
-                                    other => {
-                                        return Err(LlmError::new(
-                                            format!("unsupported stop reason {other:?}"),
-                                            "MALFORMED_RESPONSE",
-                                        ));
-                                    }
-                                });
-                            }
-                        }
-                        if let Some(u) = ev.get("usage") {
-                            update_usage(&mut self.usage, u);
-                        }
-                    }
-                    "message_stop" => {
-                        self.usage.total_tokens = Some(
-                            self.usage.input_tokens
-                                + self.usage.output_tokens
-                                + self.usage.cache_read_tokens.unwrap_or(0)
-                                + self.usage.cache_write_tokens.unwrap_or(0),
-                        );
-                        if let Some(refused) = self.refused.take() {
-                            return Err(refused);
-                        }
-                        let reason = self.reason.clone().ok_or_else(|| {
-                            LlmError::new(
-                                "message_stop without stop reason",
-                                "MALFORMED_RESPONSE",
-                            )
-                        })?;
-                        if self.blocks.values().any(|b| !b.closed) {
-                            return Err(LlmError::new(
-                                "message_stop with unclosed blocks",
-                                "MALFORMED_RESPONSE",
-                            ));
-                        }
-                        if self.blocks.is_empty() && matches!(reason, FinishReason::Stop) {
-                            return Err(LlmError::new(
-                                "DeepSeek Messages returned no content",
-                                "EMPTY_RESPONSE",
-                            ));
-                        }
-                        if !matches!(reason, FinishReason::MaxTokens) {
-                            for b in self.blocks.values() {
-                                if b.kind == ContentBlockType::ToolCall {
-                                    let args = if b.tool_json.is_empty() {
-                                        "{}"
-                                    } else {
-                                        b.tool_json.as_str()
-                                    };
-                                    let parsed: Value = serde_json::from_str(args).map_err(|_| {
-                                        LlmError::new(
-                                            "tool input is invalid JSON",
-                                            "MALFORMED_RESPONSE",
-                                        )
-                                    })?;
-                                    if !parsed.is_object() {
-                                        return Err(LlmError::new(
-                                            "tool input must be a JSON object",
-                                            "MALFORMED_RESPONSE",
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-
-                        let replay_blocks: Vec<Value> = self
-                            .order
-                            .iter()
-                            .filter_map(|w| self.blocks.get(w))
-                            .map(|b| match b.kind {
-                                ContentBlockType::Text => json!({ "type": "text" }),
-                                ContentBlockType::ToolCall => json!({ "type": "tool-call" }),
-                                ContentBlockType::Reasoning => {
-                                    let mut obj = json!({ "type": "reasoning" });
-                                    if let Some(ref sig) = b.signature {
-                                        obj["signature"] = json!(sig);
-                                    }
-                                    obj
-                                }
-                                _ => json!({}),
-                            })
-                            .collect();
-
-                        out.push(StreamChunk::Usage {
-                            usage: self.usage.clone(),
-                        });
-                        out.push(StreamChunk::Finish {
-                            reason,
-                            replay_state: Some(ReplayEnvelope {
-                                response: json!({
-                                    "kind": "deepseek-messages",
-                                    "version": 1,
-                                    "model": self.model,
-                                }),
-                                blocks: Some(replay_blocks),
-                            }),
-                        });
-                        self.finished = true;
-                        return Ok((out, true));
-                    }
+                match event_type {
+                    "content_block_start" => self.start_block(event, &mut output)?,
+                    "content_block_delta" => self.block_delta(event, &mut output)?,
+                    "content_block_stop" => self.stop_block(event, &mut output)?,
+                    "message_delta" => self.message_delta(event)?,
+                    "message_stop" => return self.message_stop(),
                     _ => unreachable!(),
                 }
             }
             _ => {}
         }
-        Ok((out, false))
+        Ok(output)
     }
-}
 
-fn update_usage(usage: &mut TokenUsage, raw: &Value) {
-    if let Some(v) = raw.get("input_tokens").and_then(|v| v.as_u64()) {
-        usage.input_tokens = v;
+    fn start_block(
+        &mut self,
+        event: &serde_json::Map<String, Value>,
+        output: &mut EventOutput,
+    ) -> Result<(), LlmError> {
+        let wire_index = index_of(event)?;
+        if self.blocks.contains_key(&wire_index) || self.reason.is_some() {
+            return Err(malformed(
+                "block starts after settlement or repeats an index",
+            ));
+        }
+        let block = object(event.get("content_block").unwrap_or(&Value::Null))?;
+        let block_type = string(block.get("type").unwrap_or(&Value::Null))?;
+        let local_index = self.order.len();
+        self.order.push(wire_index);
+        let open = match block_type {
+            "text" => {
+                let text = string(block.get("text").unwrap_or(&Value::Null))?.to_string();
+                output.chunks.push(StreamChunk::BlockStart {
+                    index: local_index,
+                    block_type: ContentBlockType::Text,
+                });
+                if !text.is_empty() {
+                    output.chunks.push(StreamChunk::TextDelta {
+                        index: local_index,
+                        text: text.clone(),
+                    });
+                }
+                OpenBlock {
+                    index: local_index,
+                    kind: ContentBlockType::Text,
+                    text,
+                    tool_id: None,
+                    tool_name: None,
+                    initial_arguments: String::new(),
+                    tool_json: String::new(),
+                    signature: None,
+                    closed: false,
+                }
+            }
+            "thinking" => {
+                let text = string(block.get("thinking").unwrap_or(&Value::Null))?.to_string();
+                let signature = block
+                    .get("signature")
+                    .map(string)
+                    .transpose()?
+                    .map(str::to_string);
+                output.chunks.push(StreamChunk::BlockStart {
+                    index: local_index,
+                    block_type: ContentBlockType::Reasoning,
+                });
+                if !text.is_empty() {
+                    output.chunks.push(StreamChunk::ReasoningDelta {
+                        index: local_index,
+                        text: text.clone(),
+                    });
+                }
+                OpenBlock {
+                    index: local_index,
+                    kind: ContentBlockType::Reasoning,
+                    text,
+                    tool_id: None,
+                    tool_name: None,
+                    initial_arguments: String::new(),
+                    tool_json: String::new(),
+                    signature,
+                    closed: false,
+                }
+            }
+            "tool_use" => {
+                let id = string(block.get("id").unwrap_or(&Value::Null))?;
+                let name = string(block.get("name").unwrap_or(&Value::Null))?;
+                if id.is_empty() || name.is_empty() {
+                    return Err(malformed("empty tool identity"));
+                }
+                let input = object(block.get("input").unwrap_or(&Value::Null))?;
+                let initial_arguments = serde_json::to_string(input)
+                    .map_err(|_| malformed("tool input is not serializable"))?;
+                let id = ToolCallId::new(id);
+                output.chunks.push(StreamChunk::BlockStart {
+                    index: local_index,
+                    block_type: ContentBlockType::ToolCall,
+                });
+                output.chunks.push(StreamChunk::ToolCallDelta {
+                    index: local_index,
+                    id: id.clone(),
+                    name: Some(name.into()),
+                    arguments_delta: String::new(),
+                });
+                OpenBlock {
+                    index: local_index,
+                    kind: ContentBlockType::ToolCall,
+                    text: String::new(),
+                    tool_id: Some(id),
+                    tool_name: Some(name.into()),
+                    initial_arguments,
+                    tool_json: String::new(),
+                    signature: None,
+                    closed: false,
+                }
+            }
+            other => {
+                return Err(LlmError::new(
+                    format!("DeepSeek Messages does not support response block {other}"),
+                    "UNSUPPORTED_CONTENT",
+                ));
+            }
+        };
+        self.blocks.insert(wire_index, open);
+        Ok(())
     }
-    if let Some(v) = raw.get("output_tokens").and_then(|v| v.as_u64()) {
-        usage.output_tokens = v;
+
+    fn block_delta(
+        &mut self,
+        event: &serde_json::Map<String, Value>,
+        output: &mut EventOutput,
+    ) -> Result<(), LlmError> {
+        let wire_index = index_of(event)?;
+        let block = self
+            .blocks
+            .get_mut(&wire_index)
+            .ok_or_else(|| malformed("delta without an open block"))?;
+        if block.closed {
+            return Err(malformed("delta/stop without an open block"));
+        }
+        let delta = object(event.get("delta").unwrap_or(&Value::Null))?;
+        let delta_type = string(delta.get("type").unwrap_or(&Value::Null))?;
+        match delta_type {
+            "text_delta" if block.kind == ContentBlockType::Text => {
+                let text = string(delta.get("text").unwrap_or(&Value::Null))?;
+                block.text.push_str(text);
+                output.chunks.push(StreamChunk::TextDelta {
+                    index: block.index,
+                    text: text.into(),
+                });
+            }
+            "thinking_delta" if block.kind == ContentBlockType::Reasoning => {
+                let text = string(delta.get("thinking").unwrap_or(&Value::Null))?;
+                block.text.push_str(text);
+                output.chunks.push(StreamChunk::ReasoningDelta {
+                    index: block.index,
+                    text: text.into(),
+                });
+            }
+            "signature_delta" if block.kind == ContentBlockType::Reasoning => {
+                let signature = string(delta.get("signature").unwrap_or(&Value::Null))?;
+                block
+                    .signature
+                    .get_or_insert_with(String::new)
+                    .push_str(signature);
+            }
+            "input_json_delta" if block.kind == ContentBlockType::ToolCall => {
+                let partial = string(delta.get("partial_json").unwrap_or(&Value::Null))?;
+                block.tool_json.push_str(partial);
+                if let Some(id) = &block.tool_id {
+                    output.chunks.push(StreamChunk::ToolCallDelta {
+                        index: block.index,
+                        id: id.clone(),
+                        name: None,
+                        arguments_delta: partial.into(),
+                    });
+                }
+            }
+            other => {
+                return Err(malformed(format!(
+                    "unsupported delta {other} for {:?}",
+                    block.kind
+                )));
+            }
+        }
+        Ok(())
     }
-    if let Some(v) = raw.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
-        usage.cache_read_tokens = Some(v);
+
+    fn stop_block(
+        &mut self,
+        event: &serde_json::Map<String, Value>,
+        output: &mut EventOutput,
+    ) -> Result<(), LlmError> {
+        let wire_index = index_of(event)?;
+        let block = self
+            .blocks
+            .get_mut(&wire_index)
+            .ok_or_else(|| malformed("delta/stop without an open block"))?;
+        if block.closed {
+            return Err(malformed("delta/stop without an open block"));
+        }
+        block.closed = true;
+        let content = match block.kind {
+            ContentBlockType::Text => ContentBlock::Text {
+                text: block.text.clone(),
+            },
+            ContentBlockType::Reasoning => ContentBlock::Reasoning {
+                text: block.text.clone(),
+            },
+            ContentBlockType::ToolCall => ContentBlock::ToolCall {
+                id: block.tool_id.clone().unwrap_or_else(|| ToolCallId::new("")),
+                name: block.tool_name.clone().unwrap_or_default(),
+                arguments: block.arguments(),
+            },
+            _ => unreachable!(),
+        };
+        output.chunks.push(StreamChunk::BlockEnd {
+            index: block.index,
+            block: content,
+        });
+        Ok(())
     }
-    if let Some(v) = raw.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
-        usage.cache_write_tokens = Some(v);
+
+    fn message_delta(&mut self, event: &serde_json::Map<String, Value>) -> Result<(), LlmError> {
+        let delta = object(event.get("delta").unwrap_or(&Value::Null))?;
+        if let Some(stop_reason) = delta.get("stop_reason").filter(|value| !value.is_null()) {
+            let stop_reason = string(stop_reason)?;
+            if stop_reason == "refusal" {
+                let explanation = delta
+                    .get("stop_details")
+                    .and_then(|details| details.get("explanation"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let message = match explanation {
+                    Some(explanation) => format!(
+                        "DeepSeek refused to answer under its content safety review: {explanation}"
+                    ),
+                    None => "DeepSeek refused to answer under its content safety review".into(),
+                };
+                self.refused = Some(LlmError::new(message, "CONTENT_REFUSED"));
+            } else {
+                self.reason = Some(match stop_reason {
+                    "end_turn" | "stop_sequence" => FinishReason::Stop,
+                    "tool_use" => FinishReason::ToolCalls,
+                    "max_tokens" => FinishReason::MaxTokens,
+                    other => return Err(malformed(format!("unsupported stop reason {other}"))),
+                });
+            }
+        }
+        if let Some(usage) = event.get("usage") {
+            update_usage(&mut self.usage, usage)?;
+        }
+        Ok(())
+    }
+
+    fn message_stop(&mut self) -> Result<EventOutput, LlmError> {
+        self.usage.total_tokens = Some(
+            self.usage
+                .input_tokens
+                .saturating_add(self.usage.output_tokens)
+                .saturating_add(self.usage.cache_read_tokens.unwrap_or(0))
+                .saturating_add(self.usage.cache_write_tokens.unwrap_or(0)),
+        );
+        if let Some(refused) = self.refused.take() {
+            self.finished = true;
+            return Ok(EventOutput::terminal(
+                vec![StreamChunk::Usage {
+                    usage: self.usage.clone(),
+                }],
+                Some(refused),
+            ));
+        }
+        let reason = self
+            .reason
+            .clone()
+            .ok_or_else(|| malformed("message_stop without settled blocks and stop reason"))?;
+        if self.blocks.values().any(|block| !block.closed) {
+            return Err(malformed(
+                "message_stop without settled blocks and stop reason",
+            ));
+        }
+        if self.blocks.is_empty() && reason == FinishReason::Stop {
+            return Err(LlmError::new(
+                "DeepSeek Messages returned no content",
+                "EMPTY_RESPONSE",
+            ));
+        }
+        if reason != FinishReason::MaxTokens {
+            for block in self
+                .blocks
+                .values()
+                .filter(|block| block.kind == ContentBlockType::ToolCall)
+            {
+                let parsed: Value = serde_json::from_str(&block.arguments())
+                    .map_err(|_| malformed("tool input is invalid JSON"))?;
+                if !parsed.is_object() {
+                    return Err(malformed("tool input is invalid JSON"));
+                }
+            }
+        }
+        let replay_blocks = self
+            .order
+            .iter()
+            .filter_map(|index| self.blocks.get(index))
+            .map(|block| match block.kind {
+                ContentBlockType::Text => json!({ "type": "text" }),
+                ContentBlockType::ToolCall => json!({ "type": "tool-call" }),
+                ContentBlockType::Reasoning => {
+                    let mut value = json!({ "type": "reasoning" });
+                    if let Some(signature) = &block.signature {
+                        value["signature"] = json!(signature);
+                    }
+                    value
+                }
+                _ => json!({}),
+            })
+            .collect::<Vec<_>>();
+        let chunks = vec![
+            StreamChunk::Usage {
+                usage: self.usage.clone(),
+            },
+            StreamChunk::Finish {
+                reason,
+                replay_state: Some(ReplayEnvelope {
+                    response: json!({ "kind": "deepseek-messages", "version": 1, "model": self.model }),
+                    blocks: Some(replay_blocks),
+                }),
+            },
+        ];
+        self.finished = true;
+        Ok(EventOutput::terminal(chunks, None))
     }
 }
 
@@ -644,28 +647,203 @@ fn update_usage(usage: &mut TokenUsage, raw: &Value) {
 mod tests {
     use super::*;
     use futures::stream;
+    use serde_json::json;
 
-    #[tokio::test]
-    async fn utf8_multibyte_split_across_chunks_and_crlf_delimiters() {
-        // Split a 3-byte Chinese character '好' (0xE5 0xA5 0xBD) across two TCP chunks,
-        // and mix \r\n\r\n with \n\n delimiters.
-        let part1 = b": ping\r\n\r\nevent: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\r\n\r\n";
-        let part2_prefix = b"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\xE5\xA5";
-        let part3_suffix = b"\xBD\"}}\r\n\r\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    fn frame(value: Value) -> String {
+        format!("data: {}\n\n", value)
+    }
 
-        let raw_chunks: Vec<Result<Bytes, LlmError>> = vec![
-            Ok(Bytes::from_static(part1)),
-            Ok(Bytes::from_static(part2_prefix)),
-            Ok(Bytes::from_static(part3_suffix)),
-        ];
-        let s = translate_sse_stream(
-            stream::iter(raw_chunks),
+    async fn collect(input: &[u8]) -> (Vec<StreamChunk>, Option<LlmError>) {
+        let mut stream = translate_sse_stream(
+            stream::iter(vec![Ok(Bytes::copy_from_slice(input))]),
             "deepseek-flash".into(),
             CancellationToken::new(),
             5_000,
         );
-        let collected: Vec<StreamChunk> = s.map(|r| r.unwrap()).collect().await;
-        assert!(collected.iter().any(|c| matches!(c, StreamChunk::TextDelta { text, .. } if text == "好")));
-        assert!(collected.iter().any(|c| matches!(c, StreamChunk::Finish { reason: FinishReason::Stop, .. })));
+        let mut chunks = Vec::new();
+        let mut error = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => chunks.push(chunk),
+                Err(value) => {
+                    error = Some(value);
+                    break;
+                }
+            }
+        }
+        (chunks, error)
+    }
+
+    fn start() -> String {
+        frame(
+            json!({ "type": "message_start", "message": { "usage": { "input_tokens": 12, "output_tokens": 1 } } }),
+        )
+    }
+
+    fn end(reason: &str) -> String {
+        format!(
+            "{}{}",
+            frame(
+                json!({ "type": "message_delta", "delta": { "stop_reason": reason }, "usage": { "output_tokens": 5 } })
+            ),
+            frame(json!({ "type": "message_stop" }))
+        )
+    }
+
+    #[tokio::test]
+    async fn refusal_emits_usage_before_error() {
+        let input = format!(
+            "{}{}{}",
+            start(),
+            frame(
+                json!({ "type": "message_delta", "delta": { "stop_reason": "refusal", "stop_details": { "explanation": "blocked image" } }, "usage": { "output_tokens": 5 } })
+            ),
+            frame(json!({ "type": "message_stop" }))
+        );
+        let (chunks, error) = collect(input.as_bytes()).await;
+        assert_eq!(
+            chunks.last().unwrap(),
+            &StreamChunk::Usage {
+                usage: TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 5,
+                    total_tokens: Some(17),
+                    ..TokenUsage::default()
+                }
+            }
+        );
+        assert_eq!(error.unwrap().code, "CONTENT_REFUSED");
+    }
+
+    #[tokio::test]
+    async fn initial_tool_input_is_replaced_by_json_deltas() {
+        let input = format!(
+            "{}{}{}{}{}",
+            start(),
+            frame(
+                json!({ "type": "content_block_start", "index": 4, "content_block": { "type": "tool_use", "id": "call-1", "name": "read", "input": { "initial": true } } })
+            ),
+            frame(
+                json!({ "type": "content_block_delta", "index": 4, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a\"}" } })
+            ),
+            frame(json!({ "type": "content_block_stop", "index": 4 })),
+            end("tool_use")
+        );
+        let (chunks, error) = collect(input.as_bytes()).await;
+        assert!(error.is_none());
+        let block = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::BlockEnd { block, .. } => Some(block),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            block,
+            &ContentBlock::ToolCall {
+                id: ToolCallId::new("call-1"),
+                name: "read".into(),
+                arguments: "{\"path\":\"a\"}".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_required_strings_and_invalid_usage() {
+        let input = format!(
+            "{}{}",
+            start(),
+            frame(
+                json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": 2 } })
+            )
+        );
+        assert_eq!(
+            collect(input.as_bytes()).await.1.unwrap().code,
+            "MALFORMED_RESPONSE"
+        );
+        let input = format!(
+            "{}{}",
+            start(),
+            frame(json!({ "type": "message_delta", "delta": {}, "usage": { "input_tokens": -1 } }))
+        );
+        assert_eq!(
+            collect(input.as_bytes()).await.1.unwrap().code,
+            "MALFORMED_RESPONSE"
+        );
+    }
+
+    #[tokio::test]
+    async fn supports_bom_cr_only_and_multiline_data() {
+        let input = "\u{feff}data: {\"type\":\"message_start\",\rdata: \"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\r\r";
+        let (_, error) = collect(input.as_bytes()).await;
+        assert_eq!(error.unwrap().code, "STREAM_CLOSED");
+    }
+
+    #[tokio::test]
+    async fn in_band_quota_error_uses_shared_classifier() {
+        let input =
+            frame(json!({ "type": "error", "error": { "message": "insufficient balance" } }));
+        assert_eq!(collect(input.as_bytes()).await.1.unwrap().code, "QUOTA");
+    }
+
+    #[tokio::test]
+    async fn premature_eof_is_stream_closed() {
+        let input = format!(
+            "{}{}",
+            start(),
+            frame(
+                json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "partial" } })
+            )
+        );
+        assert_eq!(
+            collect(input.as_bytes()).await.1.unwrap().code,
+            "STREAM_CLOSED"
+        );
+    }
+
+    #[tokio::test]
+    async fn utf8_multibyte_split_across_chunks_and_crlf_delimiters() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b": ping\r\n\r\n");
+        input.extend_from_slice(start().as_bytes());
+        let event = json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }).to_string();
+        let delta = json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "好" } }).to_string();
+        let bytes = format!("data: {}\r\n\r\ndata: {}\r\n\r\n", event, delta).into_bytes();
+        let split = bytes
+            .windows(2)
+            .position(|window| window == b"\xe5\xa5")
+            .unwrap()
+            + 1;
+        input.extend_from_slice(&bytes[..split]);
+        let first_chunk = Bytes::from(input);
+        let mut second_chunk = Vec::new();
+        second_chunk.extend_from_slice(&bytes[split..]);
+        second_chunk.extend_from_slice(
+            format!(
+                "data: {}\r\n\r\n{}",
+                json!({ "type": "content_block_stop", "index": 0 }),
+                end("end_turn")
+            )
+            .as_bytes(),
+        );
+        let stream = translate_sse_stream(
+            stream::iter(vec![Ok(first_chunk), Ok(Bytes::from(second_chunk))]),
+            "deepseek-flash".into(),
+            CancellationToken::new(),
+            5_000,
+        );
+        let chunks: Vec<StreamChunk> = stream.map(|item| item.unwrap()).collect().await;
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::TextDelta { text, .. } if text == "好"))
+        );
+        assert!(chunks.iter().any(|chunk| matches!(
+            chunk,
+            StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                ..
+            }
+        )));
     }
 }

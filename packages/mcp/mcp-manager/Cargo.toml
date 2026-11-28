@@ -10,9 +10,11 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 dsh-cordis.workspace = true
+dsh-connectors = { path = "../../connector/connectors" }
 dsh-credentials.workspace = true
 dsh-gateway = { path = "../../host/webserver" }
 dsh-llm.workspace = true
+dsh-system-prompt.workspace = true
 dsh-tools.workspace = true
 dsh-util.workspace = true
 parking_lot.workspace = true

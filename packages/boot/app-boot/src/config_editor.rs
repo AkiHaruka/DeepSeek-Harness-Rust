@@ -1,7 +1,9 @@
 //! Safe atomic profile `cordis.patch.yml` configuration editor aligned with
 //! `@deepseek-ai/dsh-config-editor`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
@@ -11,22 +13,13 @@ use serde_json::{Map, Value, json};
 
 use crate::patch::{EntryOptions, PatchOptions, apply_patches, parse_patch_yaml};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigEditorConfig {
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
     pub patch_path: Option<PathBuf>,
-}
-
-impl Default for ConfigEditorConfig {
-    fn default() -> Self {
-        Self {
-            profile: Some("web".to_string()),
-            patch_path: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,10 +30,23 @@ pub struct ManagedPatchRow {
     pub disabled: bool,
 }
 
+/// One mounted plugin entry and its Settings metadata.
+#[derive(Debug, Clone)]
+pub struct ConfigEntry {
+    pub id: String,
+    pub name: Option<String>,
+    pub config: Value,
+    pub schema: Option<Value>,
+    pub volatile_paths: Vec<String>,
+    pub order: u64,
+}
+
 /// Serialized atomic writer for `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (or explicit `patchPath`).
 pub struct ConfigEditorService {
     patch_path: PathBuf,
     io_lock: Mutex<()>,
+    entries: Mutex<BTreeMap<String, ConfigEntry>>,
+    next_order: AtomicU64,
 }
 
 impl ConfigEditorService {
@@ -48,6 +54,8 @@ impl ConfigEditorService {
         Self {
             patch_path,
             io_lock: Mutex::new(()),
+            entries: Mutex::new(BTreeMap::new()),
+            next_order: AtomicU64::new(0),
         }
     }
 
@@ -57,6 +65,124 @@ impl ConfigEditorService {
 
     pub fn document_path(&self) -> &Path {
         &self.patch_path
+    }
+
+    /// Record one successfully mounted plugin entry for Settings forms.
+    pub fn record_entry(
+        &self,
+        id: String,
+        name: Option<String>,
+        config: Value,
+        schema: Option<Value>,
+        volatile_paths: &[&str],
+    ) {
+        let order = self.next_order.fetch_add(1, Ordering::Relaxed);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.clone(),
+                ConfigEntry {
+                    id,
+                    name,
+                    config,
+                    schema,
+                    volatile_paths: volatile_paths
+                        .iter()
+                        .map(|path| (*path).to_string())
+                        .collect(),
+                    order,
+                },
+            );
+    }
+
+    /// Return mounted entries in activation order.
+    pub fn entries(&self) -> Vec<ConfigEntry> {
+        let mut entries: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        entries.sort_by_key(|entry| entry.order);
+        entries
+    }
+
+    /// Look up one mounted entry.
+    pub fn entry(&self, id: &str) -> Option<ConfigEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Read the current user-authored config object for one entry.
+    pub fn user_config(&self, id: &str, expected_name: Option<&str>) -> Map<String, Value> {
+        let Ok(patches) = self.read_patches() else {
+            return Map::new();
+        };
+        for patch in patches.into_iter().rev() {
+            if patch.id.as_deref() != Some(id) {
+                continue;
+            }
+            if let Some(expected) = expected_name
+                && patch.name.as_deref().is_some_and(|name| name != expected)
+            {
+                continue;
+            }
+            if let Some(config) = patch.overrides.get("config").and_then(Value::as_object) {
+                return config.clone();
+            }
+        }
+        Map::new()
+    }
+
+    /// Atomically replace one entry's full config in the profile patch.
+    pub fn replace_entry_config(
+        &self,
+        id: &str,
+        expected_name: Option<&str>,
+        config: Map<String, Value>,
+    ) -> anyhow::Result<bool> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seq = self.read_raw_sequence_unlocked()?;
+        let yaml_config = serde_yaml_ng::to_value(Value::Object(config.clone()))?;
+        let changed = if let Some(idx) = Self::find_last_override_idx(&seq, id, expected_name)
+            && let Some(map) = seq[idx].as_mapping_mut()
+        {
+            if map.get("config") == Some(&yaml_config) {
+                false
+            } else {
+                map.insert("config".into(), yaml_config);
+                true
+            }
+        } else {
+            let mut map = serde_yaml_ng::Mapping::new();
+            map.insert("id".into(), serde_yaml_ng::Value::String(id.to_string()));
+            if let Some(name) = expected_name {
+                map.insert(
+                    "name".into(),
+                    serde_yaml_ng::Value::String(name.to_string()),
+                );
+            }
+            map.insert("config".into(), yaml_config);
+            seq.push(serde_yaml_ng::Value::Mapping(map));
+            true
+        };
+        if changed {
+            self.write_raw_sequence_atomic_unlocked(&seq)?;
+            if let Some(entry) = self
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(id)
+            {
+                entry.config = Value::Object(config);
+            }
+        }
+        Ok(changed)
     }
 
     pub fn read_patches(&self) -> anyhow::Result<Vec<PatchOptions>> {
@@ -223,7 +349,10 @@ impl ConfigEditorService {
     }
 
     /// Effective entry view after applying persisted patch file onto `base_entries`.
-    pub fn list_effective_rows(&self, base_entries: &[EntryOptions]) -> anyhow::Result<Vec<ManagedPatchRow>> {
+    pub fn list_effective_rows(
+        &self,
+        base_entries: &[EntryOptions],
+    ) -> anyhow::Result<Vec<ManagedPatchRow>> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let patches = self.read_patches_unlocked()?;
         let applied = apply_patches(base_entries.to_vec(), &patches);
@@ -233,7 +362,11 @@ impl ConfigEditorService {
     }
 
     /// Effective JSON config map for an entry ID after reading the patch file.
-    pub fn effective_config_json(&self, base_entries: &[EntryOptions], id: &str) -> anyhow::Result<Value> {
+    pub fn effective_config_json(
+        &self,
+        base_entries: &[EntryOptions],
+        id: &str,
+    ) -> anyhow::Result<Value> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let patches = self.read_patches_unlocked()?;
         let applied = apply_patches(base_entries.to_vec(), &patches);
@@ -244,7 +377,11 @@ impl ConfigEditorService {
 fn collect_rows(entries: &[EntryOptions], out: &mut Vec<ManagedPatchRow>) {
     for e in entries {
         if let Some(ref id) = e.id {
-            let disabled = e.disabled.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+            let disabled = e
+                .disabled
+                .as_ref()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             out.push(ManagedPatchRow {
                 id: id.clone(),
                 name: e.name.clone(),
@@ -278,21 +415,26 @@ impl Plugin for ConfigEditorPlugin {
         "config-editor"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ConfigEditorConfig = if config.is_null() {
                 ConfigEditorConfig::default()
             } else {
                 serde_json::from_value(config).unwrap_or_default()
             };
+            let profile = cfg.profile.or_else(|| {
+                ctx.get_named("profileContext")
+                    .and_then(|value| value.downcast::<Map<String, Value>>().ok())
+                    .and_then(|map| {
+                        map.get("name")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+            });
             let svc = match cfg.patch_path {
                 Some(p) => Arc::new(ConfigEditorService::new(p)),
                 None => Arc::new(ConfigEditorService::for_profile(
-                    cfg.profile.as_deref().unwrap_or("web"),
+                    profile.as_deref().unwrap_or("web"),
                 )),
             };
             ctx.provide_named("configEditor", svc);

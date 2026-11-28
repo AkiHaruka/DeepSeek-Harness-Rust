@@ -13,12 +13,14 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, OnceCell, broadcast};
 use uuid::Uuid;
 
 pub use keys::{KeyModifiers, encode_ctrl_break, encode_kitty_csi_u, encode_win32_input_mode};
 pub use snapshot::{RowMark, RowMarkKind, SnapshotRow, TerminalSnapshot};
-pub use tools::{TerminalPanelPlugin, ToolTerminalPlugin, UserTerminalRecord, UserTerminalRegistry};
+pub use tools::{
+    TerminalPanelPlugin, ToolTerminalPlugin, UserTerminalRecord, UserTerminalRegistry,
+};
 
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
@@ -49,6 +51,7 @@ pub struct TerminalInfo {
     pub pid: Option<u32>,
     pub exited: bool,
     pub exit_code: Option<i32>,
+    pub signal: Option<String>,
     pub created_at: u64,
 }
 
@@ -62,6 +65,7 @@ pub enum TerminalEvent {
     Exit {
         id: String,
         exit_code: Option<i32>,
+        signal: Option<String>,
     },
 }
 
@@ -75,6 +79,8 @@ struct TerminalEntry {
     prompt_seq: Mutex<u64>,
     last_data_at: Mutex<Instant>,
     tx: broadcast::Sender<TerminalEvent>,
+    done: Arc<Notify>,
+    close_once: OnceCell<()>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +99,7 @@ pub struct TerminalSendOutcome {
     pub wait_reason: String,
     pub exited: bool,
     pub exit_code: Option<i32>,
+    pub signal: Option<String>,
 }
 
 pub struct TerminalSessionService {
@@ -117,7 +124,7 @@ impl TerminalSessionService {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.default_cwd.clone());
-        let shell = resolve_shell(opts.shell.as_deref());
+        let launch = resolve_shell_launch(opts.shell.as_deref());
 
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -127,8 +134,14 @@ impl TerminalSessionService {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = CommandBuilder::new(&launch.program);
+        for arg in &launch.args {
+            cmd.arg(arg);
+        }
         cmd.cwd(&cwd);
+        for (key, value) in &launch.env {
+            cmd.env(key, value);
+        }
 
         let child = pair.slave.spawn_command(cmd)?;
         let pid = child.process_id();
@@ -148,12 +161,13 @@ impl TerminalSessionService {
             session_id: opts.session_id,
             title: None,
             cwd: cwd.to_string_lossy().into_owned(),
-            shell,
+            shell: launch.program,
             cols,
             rows,
             pid,
             exited: false,
             exit_code: None,
+            signal: None,
             created_at,
         };
 
@@ -168,6 +182,8 @@ impl TerminalSessionService {
             prompt_seq: Mutex::new(0),
             last_data_at: Mutex::new(Instant::now()),
             tx,
+            done: Arc::new(Notify::new()),
+            close_once: OnceCell::new(),
         });
 
         self.entries
@@ -218,20 +234,41 @@ impl TerminalSessionService {
                         Err(_) => break,
                     }
                 }
-                let exit_code = reader_entry
+                #[cfg(target_os = "linux")]
+                let observed = reader_entry
+                    .info
+                    .lock()
+                    .ok()
+                    .and_then(|info| info.pid)
+                    .and_then(|pid| {
+                        dsh_subprocess::process_tree::observe_exit(pid, Duration::from_secs(5))
+                            .ok()
+                            .flatten()
+                    });
+                let status = reader_entry
                     .child
                     .lock()
                     .ok()
-                    .and_then(|mut c| c.wait().ok())
-                    .map(|status| status.exit_code() as i32);
+                    .and_then(|mut child| child.wait().ok());
+                #[cfg(target_os = "linux")]
+                let (exit_code, signal) = if let Some(observed) = observed {
+                    (observed.exit_code, observed.signal.map(str::to_string))
+                } else {
+                    (status.map(|value| value.exit_code() as i32), None)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (exit_code, signal) = (status.map(|value| value.exit_code() as i32), None);
                 if let Ok(mut info) = reader_entry.info.lock() {
                     info.exited = true;
                     info.exit_code = exit_code;
+                    info.signal = signal.clone();
                 }
                 let _ = reader_entry.tx.send(TerminalEvent::Exit {
                     id: reader_id,
                     exit_code,
+                    signal,
                 });
+                reader_entry.done.notify_one();
             })?;
 
         Ok(info)
@@ -371,34 +408,95 @@ impl TerminalSessionService {
         Some(entry.tx.subscribe())
     }
 
-    pub fn close(&self, id: &str) -> anyhow::Result<bool> {
+    pub async fn close(&self, id: &str) -> anyhow::Result<bool> {
         let entry = self
             .entries
             .lock()
             .expect("terminal entries lock poisoned")
-            .remove(id);
+            .get(id)
+            .cloned();
         let Some(entry) = entry else {
             return Ok(false);
         };
-        if let Ok(mut child) = entry.child.lock() {
-            let _ = child.kill();
-        }
-        Ok(true)
-    }
-
-    pub fn close_all(&self) {
-        let entries: Vec<Arc<TerminalEntry>> = self
+        let close_entry = Arc::clone(&entry);
+        entry
+            .close_once
+            .get_or_try_init(move || async move {
+                #[cfg(target_os = "linux")]
+                let pid = close_entry.info.lock().ok().and_then(|info| info.pid);
+                #[cfg(target_os = "linux")]
+                if let Some(pid) = pid {
+                    dsh_subprocess::process_tree::terminate_process_tree(
+                        pid,
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if let Ok(mut child) = close_entry.child.lock() {
+                    let _ = child.kill();
+                }
+                if !close_entry
+                    .info
+                    .lock()
+                    .map(|info| info.exited)
+                    .unwrap_or(false)
+                {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), close_entry.done.notified())
+                            .await;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        Ok(self
             .entries
             .lock()
             .expect("terminal entries lock poisoned")
-            .drain()
-            .map(|(_, v)| v)
+            .remove(id)
+            .is_some())
+    }
+
+    pub async fn close_all_async(&self) {
+        let ids: Vec<String> = self
+            .entries
+            .lock()
+            .expect("terminal entries lock poisoned")
+            .keys()
+            .cloned()
             .collect();
-        for entry in entries {
-            if let Ok(mut child) = entry.child.lock() {
-                let _ = child.kill();
-            }
+        for id in ids {
+            let _ = self.close(&id).await;
         }
+    }
+
+    pub async fn wait_ready(&self, id: &str, timeout_ms: u64) -> anyhow::Result<()> {
+        let entry = self
+            .entries
+            .lock()
+            .expect("terminal entries lock poisoned")
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("terminal not found: {id}"))?;
+        let mut rx = entry.tx.subscribe();
+        tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), async {
+            loop {
+                if entry.prompt_seq.lock().map(|seq| *seq).unwrap_or(0) > 0 {
+                    return Ok(());
+                }
+                if entry.info.lock().map(|info| info.exited).unwrap_or(false) {
+                    anyhow::bail!("PTY shell exited before reaching readiness");
+                }
+                match rx.recv().await {
+                    Ok(TerminalEvent::Exit { .. }) | Err(_) => {
+                        anyhow::bail!("PTY shell exited before reaching readiness")
+                    }
+                    Ok(TerminalEvent::Data { .. }) => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("PTY shell did not reach readiness before startup timeout"))?
     }
 
     pub fn default_cwd(&self) -> PathBuf {
@@ -449,36 +547,52 @@ impl TerminalSessionService {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("terminal not found: {id}"))?;
-        let pgid = entry.info.lock().ok().and_then(|i| i.pid).unwrap_or(0);
-        match signal {
-            "SIGINT" => {
-                let mut writer = entry
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("terminal writer lock poisoned"))?;
-                writer.write_all(&[0x03])?;
-                writer.flush()?;
-                Ok(json!({ "delivered": true, "targetPgid": pgid }))
+        let shell_pid = entry.info.lock().ok().and_then(|info| info.pid);
+        #[cfg(target_os = "linux")]
+        {
+            let parsed = dsh_subprocess::process_tree::ProcessSignal::parse(signal)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let master = entry
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("terminal master lock poisoned"))?;
+            let fd = master
+                .as_raw_fd()
+                .ok_or_else(|| anyhow::anyhow!("PTY master does not expose a file descriptor"))?;
+            let pgid = dsh_subprocess::process_tree::foreground_pgid(fd)?
+                .ok_or_else(|| anyhow::anyhow!("terminal has no foreground process group"))?;
+            if signal == "SIGKILL" && shell_pid == Some(pgid as u32) {
+                anyhow::bail!("Shell-targeted SIGKILL is rejected; use terminal_close instead.");
             }
-            "SIGTSTP" => {
-                let mut writer = entry
-                    .writer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("terminal writer lock poisoned"))?;
-                writer.write_all(&[0x1a])?;
-                writer.flush()?;
-                Ok(json!({ "delivered": true, "targetPgid": pgid }))
-            }
-            "SIGKILL" => {
-                anyhow::bail!("Shell-targeted SIGKILL is rejected; use terminal_close instead.")
-            }
-            "SIGTERM" | "SIGHUP" => {
-                if let Ok(mut child) = entry.child.lock() {
-                    let _ = child.kill();
+            dsh_subprocess::process_tree::signal_group(pgid, parsed)
+                .map_err(|error| anyhow::anyhow!(error))?;
+            Ok(json!({ "delivered": true, "targetPgid": pgid }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pgid = shell_pid.unwrap_or(0);
+            match signal {
+                "SIGINT" | "SIGTSTP" => {
+                    let byte = if signal == "SIGINT" { 0x03 } else { 0x1a };
+                    let mut writer = entry
+                        .writer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("terminal writer lock poisoned"))?;
+                    writer.write_all(&[byte])?;
+                    writer.flush()?;
+                    Ok(json!({ "delivered": true, "targetPgid": pgid }))
                 }
-                Ok(json!({ "delivered": true, "targetPgid": pgid }))
+                "SIGKILL" => {
+                    anyhow::bail!("Shell-targeted SIGKILL is rejected; use terminal_close instead.")
+                }
+                "SIGTERM" | "SIGHUP" => {
+                    if let Ok(mut child) = entry.child.lock() {
+                        let _ = child.kill();
+                    }
+                    Ok(json!({ "delivered": true, "targetPgid": pgid }))
+                }
+                other => anyhow::bail!("Unsupported signal {other:?}"),
             }
-            other => anyhow::bail!("Unsupported signal {other:?}"),
         }
     }
 
@@ -585,44 +699,78 @@ impl TerminalSessionService {
             };
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        let (exited, exit_code) = entry
+        let (exited, exit_code, signal) = entry
             .info
             .lock()
-            .map(|i| (i.exited, i.exit_code))
-            .unwrap_or((false, None));
+            .map(|i| (i.exited, i.exit_code, i.signal.clone()))
+            .unwrap_or((false, None, None));
 
         Ok(TerminalSendOutcome {
             viewport,
             wait_reason,
             exited,
             exit_code,
+            signal,
         })
     }
 }
 
-fn resolve_shell(preferred: Option<&str>) -> String {
-    if let Some(s) = preferred
-        && !s.trim().is_empty()
-    {
-        return s.to_string();
-    }
+struct ShellLaunch {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn resolve_shell_launch(preferred: Option<&str>) -> ShellLaunch {
+    let preferred = preferred.filter(|value| !value.trim().is_empty());
     #[cfg(windows)]
     {
-        if let Ok(comspec) = std::env::var("COMSPEC")
-            && !comspec.trim().is_empty()
-        {
-            return comspec;
+        let program = preferred
+            .map(str::to_string)
+            .or_else(|| std::env::var("COMSPEC").ok())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "cmd.exe".into());
+        ShellLaunch {
+            program,
+            args: Vec::new(),
+            env: vec![("TERM".into(), "dumb".into())],
         }
-        "cmd.exe".to_string()
     }
     #[cfg(not(windows))]
     {
-        if let Ok(shell) = std::env::var("SHELL")
-            && !shell.trim().is_empty()
-        {
-            return shell;
+        let (program, args, bash) = match preferred {
+            Some("pwsh") => (
+                "pwsh".to_string(),
+                vec!["-NoLogo".into(), "-NoProfile".into()],
+                false,
+            ),
+            Some("bash") | None => (
+                "/bin/bash".to_string(),
+                vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+                true,
+            ),
+            Some(path) if path.ends_with("bash") => (
+                path.to_string(),
+                vec!["--noprofile".into(), "--norc".into(), "-i".into()],
+                true,
+            ),
+            Some(path) => (path.to_string(), Vec::new(), false),
+        };
+        let mut env = vec![
+            ("TERM".into(), "dumb".into()),
+            ("PAGER".into(), "cat".into()),
+            ("GIT_PAGER".into(), "cat".into()),
+            ("DSH_SHELL".into(), "1".into()),
+        ];
+        if bash {
+            env.push(("PS1".into(), "\x1b]133;A\x07dsh> ".into()));
+            env.push((
+                "PROMPT_COMMAND".into(),
+                "printf \"\\033]133;D;%s\\007\" \"$?\"; PS1='\\033]133;A\\007dsh> '".into(),
+            ));
+            env.push(("BASH_SILENCE_DEPRECATION_WARNING".into(), "1".into()));
         }
-        "/bin/sh".to_string()
+        ShellLaunch { program, args, env }
     }
 }
 
@@ -643,7 +791,9 @@ impl Plugin for TerminalPlugin {
             let service = Arc::new(TerminalSessionService::new(cwd));
             ctx.provide_named("terminals", service.clone());
             ctx.effect(move || {
-                service.close_all();
+                tokio::spawn(async move {
+                    service.close_all_async().await;
+                });
             });
             Ok(())
         })
@@ -666,6 +816,16 @@ mod tests {
             })
             .expect("create pty");
         let mut rx = svc.subscribe(&info.id).expect("subscribe");
+        #[cfg(target_os = "linux")]
+        {
+            svc.wait_ready(&info.id, 5_000)
+                .await
+                .expect("shell readiness");
+            assert!(
+                svc.send_signal(&info.id, "SIGKILL").is_err(),
+                "shell-targeted SIGKILL must be rejected"
+            );
+        }
 
         #[cfg(windows)]
         let cmd = "echo DSH_PTY_OK\r\n";
@@ -685,11 +845,102 @@ mod tests {
         })
         .await;
 
-        let closed = svc.close(&info.id).expect("close");
+        let closed = svc.close(&info.id).await.expect("close");
         assert!(closed);
         assert!(
             deadline.is_ok() && collected.contains("DSH_PTY_OK"),
             "expected DSH_PTY_OK in output, got: {collected:?}"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn default_bash_launch_matches_upstream() {
+        let launch = resolve_shell_launch(None);
+        assert_eq!(launch.program, "/bin/bash");
+        assert_eq!(launch.args, vec!["--noprofile", "--norc", "-i"]);
+        assert!(launch.env.contains(&("TERM".into(), "dumb".into())));
+        assert!(launch.env.iter().any(|(key, _)| key == "PROMPT_COMMAND"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn signal_exit_preserves_signal_name() {
+        let svc = TerminalSessionService::new(std::env::current_dir().unwrap());
+        let info = svc
+            .create(CreateTerminalOptions {
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let out = svc
+            .send_and_wait(&info.id, "exec /bin/sh -c 'kill -TERM $$'\n", false, 5_000)
+            .await
+            .unwrap();
+        assert!(out.exited, "{out:?}");
+        assert_eq!(out.exit_code, None, "{out:?}");
+        assert_eq!(out.signal.as_deref(), Some("SIGTERM"));
+        assert!(svc.close(&info.id).await.unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn normal_exit_code_is_preserved() {
+        let svc = TerminalSessionService::new(std::env::current_dir().unwrap());
+        let info = svc
+            .create(CreateTerminalOptions {
+                shell: Some("/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let out = svc
+            .send_and_wait(&info.id, "exit 7\n", false, 5_000)
+            .await
+            .unwrap();
+        assert!(out.exited, "{out:?}");
+        assert_eq!(out.exit_code, Some(7), "{out:?}");
+        assert_eq!(out.signal, None, "{out:?}");
+        assert!(svc.close(&info.id).await.unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn signal_targets_real_foreground_process_group() {
+        let svc = TerminalSessionService::new(std::env::current_dir().unwrap());
+        let info = svc.create(CreateTerminalOptions::default()).unwrap();
+        svc.wait_ready(&info.id, 5_000).await.unwrap();
+        svc.write(&info.id, "sleep 30\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let delivered = svc.send_signal(&info.id, "SIGTERM").unwrap();
+        let pgid = delivered["targetPgid"].as_i64().unwrap();
+        assert_ne!(pgid, i64::from(info.pid.unwrap()), "{delivered}");
+        let out = svc.send_and_wait(&info.id, "", false, 5_000).await.unwrap();
+        assert!(!out.exited, "shell exited with foreground child: {out:?}");
+        svc.close(&info.id).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn close_terminates_stubborn_terminal_descendants() {
+        let svc = TerminalSessionService::new(std::env::current_dir().unwrap());
+        let info = svc.create(CreateTerminalOptions::default()).unwrap();
+        svc.wait_ready(&info.id, 5_000).await.unwrap();
+        svc.write(&info.id, "sh -c 'trap \"\" TERM; sleep 30 & wait' &\n")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let descendants = dsh_subprocess::process_tree::snapshot(info.pid.unwrap());
+        assert!(
+            descendants
+                .iter()
+                .any(|identity| identity.pid != info.pid.unwrap() as i32),
+            "expected terminal descendants"
+        );
+        assert!(svc.close(&info.id).await.unwrap());
+        assert!(
+            descendants
+                .iter()
+                .all(|identity| !dsh_subprocess::process_tree::identity_is_running(*identity)),
+            "a terminal descendant survived close"
         );
     }
 
@@ -752,12 +1003,16 @@ mod tests {
             })
             .await;
         assert!(!opened.is_error, "{:?}", opened.content);
-        let opened_json: Value = serde_json::from_str(match &opened.content[0] {
+        let opened_text = match &opened.content[0] {
             dsh_llm::ContentBlock::Text { text } => text,
             _ => panic!("expected text"),
-        })
-        .unwrap();
-        let tid = opened_json["sessionId"].as_str().unwrap().to_string();
+        };
+        assert!(opened_text.contains("started terminal session "));
+        let tid = opened_text
+            .strip_prefix("started terminal session ")
+            .and_then(|text| text.split_whitespace().next())
+            .unwrap()
+            .to_string();
 
         // Owner mismatch blocked for subagent reading main terminal.
         let cross_read = tools

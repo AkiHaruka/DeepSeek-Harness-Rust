@@ -56,6 +56,7 @@ dsh-session-persistence-sqlite.workspace = true
 dsh-session-projection.workspace = true
 dsh-session-query.workspace = true
 dsh-session-query-sqlite.workspace = true
+dsh-settings.workspace = true
 dsh-skill.workspace = true
 dsh-speech.workspace = true
 dsh-ssh.workspace = true

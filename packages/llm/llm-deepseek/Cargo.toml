@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+base64.workspace = true
 dsh-account.workspace = true
+dsh-attachment.workspace = true
 dsh-cordis.workspace = true
 dsh-credentials.workspace = true
 dsh-deepseek-extensions.workspace = true
@@ -26,4 +28,6 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+dsh-attachment.workspace = true
 dsh-session.workspace = true
+tempfile = "3"

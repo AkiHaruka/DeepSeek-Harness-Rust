@@ -138,6 +138,7 @@ pub struct SubagentTree {
     /// (root_id, full_path) -> child_id
     paths: RwLock<HashMap<(SessionId, String), SessionId>>,
     settle_notify: Notify,
+    pub(crate) input_notify: Notify,
 }
 
 impl SubagentTree {
@@ -151,6 +152,7 @@ impl SubagentTree {
             sibling_names: RwLock::new(HashMap::new()),
             paths: RwLock::new(HashMap::new()),
             settle_notify: Notify::new(),
+            input_notify: Notify::new(),
         });
         ctx.provide_named("subagentTree", Arc::clone(&tree));
         tree
@@ -348,9 +350,7 @@ impl SubagentService {
             return Ok(id);
         }
         let cand_id = SessionId::new(trimmed.to_string());
-        if self.children.read().contains_key(&cand_id)
-            && self.root_of(&cand_id) == root_id
-        {
+        if self.children.read().contains_key(&cand_id) && self.root_of(&cand_id) == root_id {
             return Ok(cand_id);
         }
         if tree
@@ -465,9 +465,7 @@ impl SubagentService {
         let agents = self.ctx.get::<AgentRegistry>();
         for (child_id, _) in &descendants {
             let child = self.children.write().remove(child_id);
-            let removed_from_reg = agents
-                .as_ref()
-                .and_then(|reg| reg.dispose_agent(child_id));
+            let removed_from_reg = agents.as_ref().and_then(|reg| reg.dispose_agent(child_id));
             if let Some(target) = removed_from_reg.or(child) {
                 target.cancel(dsh_session::AgentCancelCause::Disposed);
                 let _ = target.when_idle().await;
@@ -485,6 +483,7 @@ impl SubagentService {
                 }
             }
             tree.settle_notify.notify_waiters();
+            tree.input_notify.notify_one();
         }
     }
 
@@ -531,14 +530,12 @@ impl SubagentService {
             format!("{}/{}", parent_names.self_name, sibling_name)
         };
 
-        let sessions = self
-            .ctx
-            .get::<SessionStore>()
-            .ok_or_else(|| SubagentError::new("SUBAGENT_UNAVAILABLE", "session store unavailable"))?;
-        let agents = self
-            .ctx
-            .get::<AgentRegistry>()
-            .ok_or_else(|| SubagentError::new("SUBAGENT_UNAVAILABLE", "agent registry unavailable"))?;
+        let sessions = self.ctx.get::<SessionStore>().ok_or_else(|| {
+            SubagentError::new("SUBAGENT_UNAVAILABLE", "session store unavailable")
+        })?;
+        let agents = self.ctx.get::<AgentRegistry>().ok_or_else(|| {
+            SubagentError::new("SUBAGENT_UNAVAILABLE", "agent registry unavailable")
+        })?;
         let parent_sess = sessions.get(&spec.parent_session_id).ok_or_else(|| {
             SubagentError::new("SUBAGENT_UNAVAILABLE", "parent session not found")
         })?;
@@ -629,7 +626,9 @@ impl SubagentService {
             None,
         );
 
-        self.depths.write().insert(child_id.clone(), parent_depth + 1);
+        self.depths
+            .write()
+            .insert(child_id.clone(), parent_depth + 1);
         {
             let tree = self.tree();
             tree.meta.write().insert(
@@ -646,9 +645,10 @@ impl SubagentService {
                     last_reply: None,
                 },
             );
-            tree.sibling_names
-                .write()
-                .insert((spec.parent_session_id.clone(), sibling_name.clone()), child_id.clone());
+            tree.sibling_names.write().insert(
+                (spec.parent_session_id.clone(), sibling_name.clone()),
+                child_id.clone(),
+            );
             tree.paths
                 .write()
                 .insert((root_id.clone(), full_path.clone()), child_id.clone());
@@ -663,9 +663,7 @@ impl SubagentService {
             .insert(child_id.clone(), Arc::clone(&child_agent));
 
         let user_msg = create_user_message(
-            vec![ContentBlock::Text {
-                text: spec.prompt,
-            }],
+            vec![ContentBlock::Text { text: spec.prompt }],
             MessageSource::Other(json!({
                 "kind": "subagent",
                 "parentSessionId": spec.parent_session_id.as_str(),
@@ -701,6 +699,7 @@ impl SubagentService {
                     m.last_reply = Some(reply.clone());
                 }
                 tree.settle_notify.notify_waiters();
+                tree.input_notify.notify_one();
             }
             ctx_bg.emit(
                 "subagent/end",
@@ -752,6 +751,30 @@ impl SubagentService {
         })
     }
 
+    pub async fn wait_for_input(
+        &self,
+        caller_session_id: &SessionId,
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> Result<bool, SubagentError> {
+        let agents = self.ctx.get::<AgentRegistry>().ok_or_else(|| {
+            SubagentError::new("WAIT_UNAVAILABLE", "wait_agent requires a live agent")
+        })?;
+        let agent = agents.get(caller_session_id).ok_or_else(|| {
+            SubagentError::new("WAIT_UNAVAILABLE", "wait_agent requires a live agent")
+        })?;
+        if agent.has_pending_input() {
+            return Ok(false);
+        }
+        let tree = self.tree();
+        let settled = tree.input_notify.notified();
+        tokio::select! {
+            _ = cancel.cancelled() => Err(SubagentError::new("CANCELLED", "wait_agent cancelled")),
+            arrived = agent.wait_for_input(Duration::from_millis(timeout_ms)) => Ok(!arrived),
+            _ = settled => Ok(false),
+        }
+    }
+
     pub async fn wait_agent(
         &self,
         caller_session_id: &SessionId,
@@ -781,11 +804,7 @@ impl SubagentService {
                 }
                 if let Some(child) = self.children.read().get(&target_id).cloned()
                     && matches!(child.status(), AgentStatus::Idle)
-                    && tree
-                        .meta
-                        .read()
-                        .get(&target_id)
-                        .is_none_or(|m| m.settled)
+                    && tree.meta.read().get(&target_id).is_none_or(|m| m.settled)
                 {
                     let reply = Some(last_assistant_reply(child.session()));
                     return Ok(SubagentWaitResult {
@@ -1028,16 +1047,18 @@ impl ToolDefinition for EnhancedDelegationTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<DelegateArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid subagent arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid subagent arguments",
+                );
             };
             let _ = args.reasoning_effort;
-            let model_override = if self.cfg.model_selection
-                && (args.provider.is_some() || args.model.is_some())
-            {
-                Some((args.provider.clone(), args.model.clone()))
-            } else {
-                None
-            };
+            let model_override =
+                if self.cfg.model_selection && (args.provider.is_some() || args.model.is_some()) {
+                    Some((args.provider.clone(), args.model.clone()))
+                } else {
+                    None
+                };
             let preset = args.agent_preset.or_else(|| self.cfg.agent_preset.clone());
             let description = args
                 .description
@@ -1107,7 +1128,9 @@ impl ToolDefinition for EnhancedDelegationTool {
                                     res.reply.unwrap_or_default()
                                 ),
                             ),
-                            Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                            Err(e) => {
+                                ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string())
+                            }
                         }
                     }
                     Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
@@ -1205,8 +1228,9 @@ impl ToolDefinition for ListAgentsTool {
         ToolSchema {
             defer_loading: None,
             name: "list_agents".into(),
-            description: "List the root agent and all descendant subagents in this collaboration tree."
-                .into(),
+            description:
+                "List the root agent and all descendant subagents in this collaboration tree."
+                    .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
@@ -1247,7 +1271,6 @@ struct WaitAgentTool {
 
 #[derive(Deserialize)]
 struct WaitAgentArgs {
-    agent: String,
     #[serde(default, alias = "timeoutMs")]
     timeout_ms: Option<u64>,
 }
@@ -1257,15 +1280,13 @@ impl ToolDefinition for WaitAgentTool {
         ToolSchema {
             defer_loading: None,
             name: "wait_agent".into(),
-            description: "Wait until a subagent finishes its current turn or an optional timeout elapses."
+            description: "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "agent": { "type": "string", "description": "Target agent name/path or session id." },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "description": "Optional max wait milliseconds." }
+                    "timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 3600000, "description": "Optional max wait milliseconds. Defaults to 30000." }
                 },
-                "required": ["agent"],
                 "additionalProperties": false
             }),
         }
@@ -1274,18 +1295,30 @@ impl ToolDefinition for WaitAgentTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<WaitAgentArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid wait_agent arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid wait_agent arguments",
+                );
             };
+            let timeout_ms = args.timeout_ms.unwrap_or(30_000);
+            if !(10_000..=3_600_000).contains(&timeout_ms) {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "timeout_ms must be between 10000 and 3600000 milliseconds",
+                );
+            }
             match self
                 .sub
-                .wait_agent(&exec.session_id, &args.agent, args.timeout_ms, &exec.cancel)
+                .wait_for_input(&exec.session_id, timeout_ms, &exec.cancel)
                 .await
             {
-                Ok(res) => ToolExecutionResult::ok_text(
+                Ok(timed_out) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
-                    serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    serde_json::to_string(&json!({ "timedOut": timed_out })).unwrap_or_default(),
                 ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => {
+                    ToolExecutionResult::err_structured(exec.call_id.clone(), e.code, e.message)
+                }
             }
         })
     }
@@ -1319,8 +1352,12 @@ impl ToolDefinition for InterruptAgentTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Ok(args) = serde_json::from_value::<InterruptAgentArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid interrupt_agent arguments");
+            let Ok(args) = serde_json::from_value::<InterruptAgentArgs>(exec.arguments.clone())
+            else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid interrupt_agent arguments",
+                );
             };
             match self
                 .sub
@@ -1380,7 +1417,10 @@ impl ToolDefinition for EnhancedSendMessageTool {
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
             let Ok(args) = serde_json::from_value::<SendMsgArgs>(exec.arguments.clone()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "invalid send_message arguments");
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "invalid send_message arguments",
+                );
             };
             let target = match args.agent.or(args.subagent_id) {
                 Some(t) => t,
@@ -1429,8 +1469,7 @@ impl ToolDefinition for ListSubagentModelsTool {
         ToolSchema {
             defer_loading: None,
             name: "list_subagent_models".into(),
-            description: "Discover available LLM providers and models for subagents."
-                .into(),
+            description: "Discover available LLM providers and models for subagents.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1464,7 +1503,10 @@ impl ToolDefinition for ListSubagentModelsTool {
                 (None, None) => {
                     let providers = llm.list_providers();
                     if providers.is_empty() {
-                        return ToolExecutionResult::ok_text(exec.call_id.clone(), "(no LLM providers)");
+                        return ToolExecutionResult::ok_text(
+                            exec.call_id.clone(),
+                            "(no LLM providers)",
+                        );
                     }
                     let lines: Vec<String> = providers
                         .into_iter()
@@ -1503,7 +1545,9 @@ impl ToolDefinition for ListSubagentModelsTool {
                                 .collect();
                             ToolExecutionResult::ok_text(exec.call_id.clone(), lines.join("\n"))
                         }
-                        Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                        Err(e) => {
+                            ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string())
+                        }
                     }
                 }
                 (Some(pid), Some(mid)) => match llm.resolve_model(&pid, &mid).await {
@@ -1540,9 +1584,9 @@ impl Plugin for ToolSubagentControlV2Plugin {
 
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let sub = ctx
-                .get::<SubagentService>()
-                .ok_or_else(|| anyhow::anyhow!("tool-subagent-control requires subagents service"))?;
+            let sub = ctx.get::<SubagentService>().ok_or_else(|| {
+                anyhow::anyhow!("tool-subagent-control requires subagents service")
+            })?;
             let enable_interrupt = config
                 .get("interrupt")
                 .and_then(|v| v.as_bool())
@@ -1581,18 +1625,54 @@ mod tests {
 
         let sub = ctx.get::<SubagentService>().unwrap();
         let root_id = SessionId::new("root-1");
-        store.create(root_id.clone(), SessionHeaderMeta::default()).unwrap();
+        store
+            .create(root_id.clone(), SessionHeaderMeta::default())
+            .unwrap();
 
         assert_eq!(sub.root_of(&root_id), root_id);
         assert_eq!(sub.member_names(&root_id).self_name, ROOT_AGENT_NAME);
-        assert_eq!(sub.allocate_sibling_name(&root_id, None).unwrap(), "agent-1");
         assert_eq!(
-            sub.allocate_sibling_name(&root_id, Some("worker"))
-                .unwrap(),
+            sub.allocate_sibling_name(&root_id, None).unwrap(),
+            "agent-1"
+        );
+        assert_eq!(
+            sub.allocate_sibling_name(&root_id, Some("worker")).unwrap(),
             "worker"
         );
         let cap = sub.capacity_of(&root_id);
         assert_eq!(cap.running, 0);
         assert_eq!(cap.limit, DEFAULT_MAX_ACTIVE_SUBAGENTS);
+    }
+
+    #[tokio::test]
+    async fn wait_agent_schema_is_inbox_only_and_validates_bounds() {
+        let ctx = Context::root();
+        let sub = SubagentService::new(&ctx);
+        let tool = WaitAgentTool { sub };
+        let schema = tool.schema();
+        assert!(schema.parameters["properties"].get("agent").is_none());
+        assert_eq!(
+            schema.parameters["properties"]["timeout_ms"]["minimum"],
+            10_000
+        );
+        assert_eq!(
+            schema.parameters["properties"]["timeout_ms"]["maximum"],
+            3_600_000
+        );
+
+        let exec = ToolExecution {
+            call_id: dsh_util::ToolCallId::new("wait-invalid"),
+            name: "wait_agent".into(),
+            raw_arguments: "{}".into(),
+            arguments: json!({ "timeout_ms": 9_999 }),
+            session_id: SessionId::new("root-wait"),
+            scope: None,
+            cancel: CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
+        };
+        let out = tool.execute(&exec).await;
+        assert!(out.is_error);
+        assert!(format!("{:?}", out.content).contains("between 10000 and 3600000"));
     }
 }

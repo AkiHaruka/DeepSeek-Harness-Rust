@@ -7,8 +7,8 @@ use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin, SessionCheckpointPolicyPlu
 use dsh_api::{
     ApiRemotesPlugin, CredentialsControllerPlugin, JobControllerPlugin, McpControllerPlugin,
     ScheduleControllerPlugin, SessionControllerPlugin, SessionExportControllerPlugin,
-    SettingsControllerPlugin, TerminalControllerPlugin, UploadControllerPlugin, WebPeripheralsPlugin,
-    WorkspaceControllerPlugin, WorkspaceFilesPlugin,
+    SettingsControllerPlugin, TerminalControllerPlugin, UploadControllerPlugin,
+    WebPeripheralsPlugin, WorkspaceControllerPlugin, WorkspaceFilesPlugin,
 };
 use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
 use dsh_boot::{ConfigEditorPlugin, PluginRegistry};
@@ -20,8 +20,8 @@ use dsh_compaction::{
     TokenMeterPlugin, ToolResultPrunerPlugin,
 };
 use dsh_connectors::{
-    CliAccountsPlugin, DingtalkPlugin, FeishuPlugin, LinearPlugin, NotionPlugin,
-    TencentDocsPlugin, TencentMeetingPlugin, WecomPlugin,
+    CliAccountsPlugin, DingtalkPlugin, FeishuPlugin, LinearPlugin, NotionPlugin, TencentDocsPlugin,
+    TencentMeetingPlugin, WecomPlugin,
 };
 use dsh_context::{
     AgentInstructionsPlugin, FileReferenceLocalPlugin, PlanModePlugin, SessionReferencePlugin,
@@ -52,7 +52,7 @@ use dsh_llm::LlmRuntime;
 use dsh_llm_deepseek::{DeepSeekAccountLlmPlugin, DeepSeekApiKeyPlugin};
 use dsh_llm_pi_ai::LlmPiAiPlugin;
 use dsh_lsp::{LspPlugin, LspStdioPlugin, ToolLspPlugin};
-use dsh_mcp::McpManagerPlugin;
+use dsh_mcp::{McpAccountPlugin, McpManagerPlugin};
 use dsh_office_preview::OfficePreviewPlugin;
 use dsh_plugin_runtime::PluginRuntimePlugin;
 use dsh_preset::{
@@ -70,9 +70,8 @@ use dsh_session::SessionPlugin;
 use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
 use dsh_session_persistence_sqlite::SqlitePersistencePlugin;
 use dsh_session_projection::SessionProjectionPlugin;
-use dsh_session_query::{
-    SessionLogExportPlugin, ToolSessionListPlugin, ToolSessionSearchPlugin,
-};
+use dsh_session_query::{SessionLogExportPlugin, ToolSessionListPlugin, ToolSessionSearchPlugin};
+use dsh_settings::SettingsFormsPlugin;
 use dsh_session_query_sqlite::SessionQuerySqlitePlugin;
 use dsh_skill::{SkillFilesystemPlugin, ToolSkillPlugin};
 use dsh_speech::SpeechPlugin;
@@ -104,7 +103,6 @@ use dsh_workflow_ptc::{RalphPlugin, ToolWorkflowPlugin, WorkflowPtcPlugin};
 use dsh_worktree::{ToolWorktreePlugin, WorktreePlugin};
 use serde_json::{Map, Value};
 
-
 struct LlmRuntimePlugin;
 
 impl Plugin for LlmRuntimePlugin {
@@ -112,11 +110,7 @@ impl Plugin for LlmRuntimePlugin {
         "llm"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             LlmRuntime::new(ctx.clone());
             Ok(())
@@ -131,11 +125,7 @@ impl Plugin for HeadlessStartupPlugin {
         "headless-startup"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             if !ctx.has_service("headlessStartup") {
                 let mut startup = Map::new();
@@ -178,7 +168,10 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(ToolPwshPlugin));
     registry.register(Arc::new(ToolJobsPlugin));
     registry.register(Arc::new(TimeoutPolicyPlugin));
-    registry.register_alias("@deepseek-ai/dsh-tool-call-timeout-policy", "timeout-policy");
+    registry.register_alias(
+        "@deepseek-ai/dsh-tool-call-timeout-policy",
+        "timeout-policy",
+    );
     registry.register(Arc::new(TokenMeterPlugin));
     registry.register(Arc::new(SpillLocalPlugin));
     registry.register(Arc::new(SpillPolicyPlugin));
@@ -221,6 +214,7 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(ToolAskUserPlugin));
     registry.register(Arc::new(TerminalPlugin));
     registry.register(Arc::new(McpManagerPlugin));
+    registry.register(Arc::new(McpAccountPlugin));
     registry.register(Arc::new(LspPlugin));
     registry.register(Arc::new(LspStdioPlugin));
     registry.register(Arc::new(ToolLspPlugin));
@@ -297,6 +291,7 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(ToolWorkflowPlugin));
     registry.register(Arc::new(RalphPlugin));
     registry.register(Arc::new(ConfigEditorPlugin));
+    registry.register(Arc::new(SettingsFormsPlugin));
     registry.register(Arc::new(PluginRuntimePlugin));
     registry.register(Arc::new(RemoteAccessPlugin));
     registry.register(Arc::new(ApiRemotesPlugin));
@@ -331,9 +326,15 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register_alias("@deepseek-ai/dsh-bash-sandbox", "bash-local");
     registry.register_alias("@deepseek-ai/dsh-pwsh-sandbox", "pwsh-local");
     registry.register_alias("@deepseek-ai/dsh-cli-account", "cli-accounts");
-    registry.register_alias("@deepseek-ai/dsh-host-directory-picker-auto", "directory-picker-native");
+    registry.register_alias(
+        "@deepseek-ai/dsh-host-directory-picker-auto",
+        "directory-picker-native",
+    );
     registry.register_alias("@deepseek-ai/dsh-host-product-telemetry-otel", "otel");
-    registry.register_alias("@deepseek-ai/dsh-session-title-first-prompt-llm", "session-title");
+    registry.register_alias(
+        "@deepseek-ai/dsh-session-title-first-prompt-llm",
+        "session-title",
+    );
     registry.register_alias("@deepseek-ai/dsh-skill", "tool-skill");
     registry.register_alias("@deepseek-ai/dsh-api-remote-access", "remote-access");
     registry

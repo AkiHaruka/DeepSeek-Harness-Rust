@@ -3,13 +3,16 @@
 pub mod atomic_write;
 pub mod error;
 pub mod home_paths;
+pub mod text;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use error::HarnessError;
-pub use home_paths::{default_dsh_home, dsh_home_path, resolve_dsh_home, DSH_HOME_DIR_NAME, DSH_HOME_ENV};
+pub use home_paths::{
+    DSH_HOME_DIR_NAME, DSH_HOME_ENV, default_dsh_home, dsh_home_path, resolve_dsh_home,
+};
 
 /// Current Unix epoch time in milliseconds.
 pub fn now_millis() -> u64 {
@@ -61,12 +64,24 @@ macro_rules! branded_string {
     };
 }
 
-branded_string!(SessionId, "Identifies one session in the store and its persistence artifacts.");
-branded_string!(MessageId, "Stable identity preserved across conversation message representations.");
+branded_string!(
+    SessionId,
+    "Identifies one session in the store and its persistence artifacts."
+);
+branded_string!(
+    MessageId,
+    "Stable identity preserved across conversation message representations."
+);
 branded_string!(ToolCallId, "Provider-issued id of a tool invocation.");
-branded_string!(ProviderRequestId, "Opaque provider-issued request identifier for diagnostics.");
+branded_string!(
+    ProviderRequestId,
+    "Opaque provider-issued request identifier for diagnostics."
+);
 branded_string!(LlmAttemptId, "Identifier for one LLM request attempt.");
-branded_string!(ReasoningEffortId, "Opaque adapter-owned reasoning effort identifier.");
+branded_string!(
+    ReasoningEffortId,
+    "Opaque adapter-owned reasoning effort identifier."
+);
 
 /// Sequence number of one existing event in a Session log (non-negative integer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

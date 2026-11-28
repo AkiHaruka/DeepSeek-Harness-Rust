@@ -290,7 +290,7 @@ pub fn create_tool_result_message(
             call_id: call_id.clone(),
         }),
         tool_call_id: call_id,
-        is_error: if is_error { Some(true) } else { None },
+        is_error: Some(is_error),
     }
 }
 

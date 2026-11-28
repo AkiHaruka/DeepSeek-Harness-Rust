@@ -316,7 +316,12 @@ impl ScheduleService {
             .cloned()
     }
 
-    pub fn list_filtered(&self, active: Option<bool>, limit: usize, offset: usize) -> (Vec<ScheduleJob>, usize) {
+    pub fn list_filtered(
+        &self,
+        active: Option<bool>,
+        limit: usize,
+        offset: usize,
+    ) -> (Vec<ScheduleJob>, usize) {
         let guard = self.jobs.lock().expect("schedule jobs lock poisoned");
         let mut all: Vec<ScheduleJob> = guard
             .values()
@@ -386,8 +391,7 @@ impl ScheduleService {
                 job.prompt = tr;
             }
             if let Some(s) = spec {
-                s.validate()
-                    .map_err(|e| ("invalid_rule", e.to_string()))?;
+                s.validate().map_err(|e| ("invalid_rule", e.to_string()))?;
                 let next = s
                     .next_run_after(now_millis())
                     .map_err(|e| ("invalid_rule", e.to_string()))?;
@@ -426,7 +430,8 @@ impl ScheduleService {
             job.updated_at_ms = now_millis();
             updated_job = Some(job.clone());
         }
-        self.persist().map_err(|e| ("internal_error", e.to_string()))?;
+        self.persist()
+            .map_err(|e| ("internal_error", e.to_string()))?;
         let job = updated_job.expect("updated job present");
         self.emit_session_change(
             &job.session_id,
@@ -659,11 +664,7 @@ impl Plugin for SchedulePlugin {
         "schedule"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let storage = ctx
                 .get_named("storage")
@@ -706,11 +707,7 @@ impl Plugin for ToolSchedulePlugin {
         "tool-schedule"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let tools = ctx
                 .get::<ToolsService>()
@@ -770,12 +767,28 @@ fn subagent_err(call_id: ToolCallId) -> ToolExecutionResult {
             })
             .to_string(),
         }],
-        is_error: true,
+        is_error: false,
         meta: None,
     }
 }
 
-fn parse_target_choice(ctx: &Context, session_id: &SessionId, choice: &str) -> Result<ScheduleTarget, String> {
+fn schedule_error(
+    call_id: ToolCallId,
+    code: &str,
+    message: impl Into<String>,
+) -> ToolExecutionResult {
+    ToolExecutionResult::ok_text(
+        call_id,
+        serde_json::to_string(&json!({ "code": code, "message": message.into() }))
+            .unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
+fn parse_target_choice(
+    ctx: &Context,
+    session_id: &SessionId,
+    choice: &str,
+) -> Result<ScheduleTarget, String> {
     let (cwd, agent_preset) = ctx
         .get::<SessionStore>()
         .and_then(|s| s.get(session_id))
@@ -794,6 +807,44 @@ fn parse_target_choice(ctx: &Context, session_id: &SessionId, choice: &str) -> R
         other => Err(format!(
             "Invalid target {other:?}; expected this_session, new_once, or new"
         )),
+    }
+}
+
+fn render_timing(spec: &ScheduleSpec) -> Value {
+    if let Some(value) = spec.after_ms {
+        return json!({ "kind": "after", "afterMs": value });
+    }
+    if let Some(value) = spec.at_ms {
+        return json!({ "kind": "at", "atMs": value });
+    }
+    if let Some(value) = spec.every_ms {
+        return json!({ "kind": "every", "everyMs": value });
+    }
+    if let Some(value) = &spec.daily {
+        return json!({ "kind": "daily", "daily": value });
+    }
+    if let Some(value) = &spec.weekly {
+        return json!({ "kind": "weekly", "weekly": value });
+    }
+    if let Some(value) = &spec.cron {
+        return json!({ "kind": "cron", "cron": value, "timeZone": spec.time_zone });
+    }
+    json!({ "kind": "rrule", "rrule": spec.rrule })
+}
+
+fn render_target(job: &ScheduleJob) -> Value {
+    match job.target.clone().unwrap_or(ScheduleTarget::Session {
+        session_id: job.session_id.clone(),
+    }) {
+        ScheduleTarget::Session { session_id } => {
+            json!({ "kind": "session", "sessionId": session_id })
+        }
+        ScheduleTarget::NewOnce {
+            cwd, agent_preset, ..
+        } => json!({ "kind": "new_once", "create": { "cwd": cwd, "agentPreset": agent_preset } }),
+        ScheduleTarget::New { cwd, agent_preset } => {
+            json!({ "kind": "new", "create": { "cwd": cwd, "agentPreset": agent_preset } })
+        }
     }
 }
 
@@ -816,8 +867,8 @@ fn render_model_task(job: &ScheduleJob) -> Value {
         "id": job.id,
         "title": job.name,
         "prompt": job.prompt,
-        "spec": job.spec,
-        "target": job.target.clone().unwrap_or(ScheduleTarget::Session { session_id: job.session_id.clone() }),
+        "timing": render_timing(&job.spec),
+        "target": render_target(job),
         "status": status,
         "scheduledAt": timing::format_utc_rfc3339(next_ms),
         "scheduledAtLocal": timing::format_local_rfc3339(next_ms, tz.as_deref()),
@@ -825,6 +876,7 @@ fn render_model_task(job: &ScheduleJob) -> Value {
     });
     if let Some(last_ms) = job.last_run_at_ms {
         obj["lastDelivery"] = json!({
+            "scheduledAt": timing::format_utc_rfc3339(last_ms),
             "deliveredAt": timing::format_utc_rfc3339(last_ms),
             "targetSessionId": job.last_delivery_session_id.as_deref().unwrap_or(&job.session_id),
         });
@@ -842,7 +894,7 @@ impl ToolDefinition for ScheduleCreateTool {
         ToolSchema {
             defer_loading: None,
             name: "schedule_create".to_string(),
-            description: "Create a scheduled task with RFC 5545 DTSTART + RRULE timing and delivery target.".to_string(),
+            description: "Create a scheduled task. At each occurrence of rrule, prompt is delivered to the target session as a scheduled message from the user. The result includes the task id and the next occurrence as scheduledAt in UTC and scheduledAtLocal in the zone of rrule. After downtime, only the latest missed occurrence is delivered. Delivery can repeat after a crash.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -851,7 +903,7 @@ impl ToolDefinition for ScheduleCreateTool {
                     "rrule": { "type": "string", "description": "Two-line RFC 5545 DTSTART + RRULE string" },
                     "target": { "type": "string", "enum": ["this_session", "new_once", "new"] }
                 },
-                "required": ["title", "prompt"]
+                "required": ["title", "prompt", "rrule", "target"]
             }),
         }
     }
@@ -861,27 +913,44 @@ impl ToolDefinition for ScheduleCreateTool {
             if ensure_schedule_allowed(&self.ctx, &exec.session_id).is_err() {
                 return subagent_err(exec.call_id.clone());
             }
-            let title = exec
+            let Some(title) = exec
                 .arguments
                 .get("title")
-                .or_else(|| exec.arguments.get("name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .filter(|value| !value.trim().is_empty())
+            else {
+                return schedule_error(
+                    exec.call_id.clone(),
+                    "invalid_prompt",
+                    "title must be a non-empty string",
+                );
+            };
             let Some(prompt) = exec.arguments.get("prompt").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "prompt is required");
+                return schedule_error(
+                    exec.call_id.clone(),
+                    "invalid_prompt",
+                    "prompt must be a non-empty string",
+                );
             };
-            let spec: ScheduleSpec = match serde_json::from_value(exec.arguments.clone()) {
-                Ok(s) => s,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            let Some(rrule) = exec.arguments.get("rrule").and_then(|v| v.as_str()) else {
+                return schedule_error(exec.call_id.clone(), "invalid_rule", "rrule is required");
             };
-            let target_str = exec
-                .arguments
-                .get("target")
-                .and_then(|v| v.as_str())
-                .unwrap_or("this_session");
+            let spec = ScheduleSpec {
+                rrule: Some(rrule.to_string()),
+                ..ScheduleSpec::default()
+            };
+
+            let target_str = exec.arguments.get("target").and_then(|v| v.as_str());
+            let Some(target_str) = target_str else {
+                return schedule_error(
+                    exec.call_id.clone(),
+                    "invalid_selector",
+                    "target is required",
+                );
+            };
             let target = match parse_target_choice(&self.ctx, &exec.session_id, target_str) {
                 Ok(t) => t,
-                Err(msg) => return ToolExecutionResult::err_text(exec.call_id.clone(), msg),
+                Err(msg) => return schedule_error(exec.call_id.clone(), "invalid_selector", msg),
             };
             match self.svc.create_with_target(
                 title.to_string(),
@@ -891,7 +960,11 @@ impl ToolDefinition for ScheduleCreateTool {
                 Some(target),
             ) {
                 Ok(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(_) => schedule_error(
+                    exec.call_id.clone(),
+                    "internal_error",
+                    "The schedule operation failed.",
+                ),
             }
         })
     }
@@ -907,7 +980,7 @@ impl ToolDefinition for ScheduleListTool {
         ToolSchema {
             defer_loading: None,
             name: "schedule_list".to_string(),
-            description: "List scheduled tasks, active first ordered by next scheduled time.".to_string(),
+            description: "List scheduled tasks, including tasks created from other sessions. Active tasks come first, ordered by scheduledAt.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -978,7 +1051,7 @@ impl ToolDefinition for ScheduleViewTool {
                 return subagent_err(exec.call_id.clone());
             }
             let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
+                return schedule_error(exec.call_id.clone(), "invalid_selector", "id is required");
             };
             match self.svc.view(id) {
                 Some(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
@@ -1001,7 +1074,7 @@ impl ToolDefinition for ScheduleEditTool {
         ToolSchema {
             defer_loading: None,
             name: "schedule_edit".to_string(),
-            description: "Update, pause, resume, or delete one scheduled task by id.".to_string(),
+            description: "Update, pause, resume, or delete one scheduled task by id. Deleting does not retract queued messages.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1025,10 +1098,14 @@ impl ToolDefinition for ScheduleEditTool {
                 return subagent_err(exec.call_id.clone());
             }
             let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
+                return schedule_error(exec.call_id.clone(), "invalid_selector", "id is required");
             };
             let Some(action) = exec.arguments.get("action").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "action is required");
+                return schedule_error(
+                    exec.call_id.clone(),
+                    "invalid_selector",
+                    "action is required",
+                );
             };
             let expected = exec
                 .arguments
@@ -1036,28 +1113,57 @@ impl ToolDefinition for ScheduleEditTool {
                 .and_then(|v| v.as_str());
 
             if action == "delete" {
-                match self.svc.edit_task(id, None, None, None, None, None, expected) {
+                match self
+                    .svc
+                    .edit_task(id, None, None, None, None, None, expected)
+                {
                     Ok(_) => match self.svc.delete(id) {
-                        Ok(true) => ok_json(exec.call_id.clone(), &json!({ "id": id, "deleted": true })),
-                        Ok(false) => ok_json(exec.call_id.clone(), &json!({ "id": id, "code": "schedule_not_found" })),
-                        Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                        Ok(true) => {
+                            ok_json(exec.call_id.clone(), &json!({ "id": id, "deleted": true }))
+                        }
+                        Ok(false) => ok_json(
+                            exec.call_id.clone(),
+                            &json!({ "id": id, "code": "schedule_not_found" }),
+                        ),
+                        Err(e) => {
+                            ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string())
+                        }
                     },
-                    Err((code, msg)) if code == "schedule_conflict" || code == "schedule_not_found" => {
-                        ok_json(exec.call_id.clone(), &json!({ "id": id, "code": code, "message": msg }))
+                    Err((code, msg))
+                        if code == "schedule_conflict" || code == "schedule_not_found" =>
+                    {
+                        ok_json(
+                            exec.call_id.clone(),
+                            &json!({ "id": id, "code": code, "message": msg }),
+                        )
                     }
                     Err((_, msg)) => ToolExecutionResult::err_text(exec.call_id.clone(), msg),
                 }
             } else if action == "update" {
-                let title = exec.arguments.get("title").and_then(|v| v.as_str()).map(str::to_string);
-                let prompt = exec.arguments.get("prompt").and_then(|v| v.as_str()).map(str::to_string);
-                let spec = exec.arguments.get("rrule").and_then(|v| v.as_str()).map(|rr| ScheduleSpec {
-                    rrule: Some(rr.to_string()),
-                    ..Default::default()
-                });
+                let title = exec
+                    .arguments
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let prompt = exec
+                    .arguments
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let spec = exec
+                    .arguments
+                    .get("rrule")
+                    .and_then(|v| v.as_str())
+                    .map(|rr| ScheduleSpec {
+                        rrule: Some(rr.to_string()),
+                        ..Default::default()
+                    });
                 let target = match exec.arguments.get("target").and_then(|v| v.as_str()) {
                     Some(t) => match parse_target_choice(&self.ctx, &exec.session_id, t) {
                         Ok(parsed) => Some(parsed),
-                        Err(msg) => return ToolExecutionResult::err_text(exec.call_id.clone(), msg),
+                        Err(msg) => {
+                            return schedule_error(exec.call_id.clone(), "invalid_selector", msg);
+                        }
                     },
                     None => None,
                 };
@@ -1068,20 +1174,26 @@ impl ToolDefinition for ScheduleEditTool {
                     && target.is_none()
                     && active.is_none()
                 {
-                    return ToolExecutionResult::err_text(
+                    return schedule_error(
                         exec.call_id.clone(),
-                        "update requires at least one of title, prompt, rrule, target, or active",
+                        "invalid_selector",
+                        "update requires at least one of title, prompt, rrule, target, or active.",
                     );
                 }
-                match self.svc.edit_task(id, title, prompt, spec, target, active, expected) {
+                match self
+                    .svc
+                    .edit_task(id, title, prompt, spec, target, active, expected)
+                {
                     Ok(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
-                    Err((code, msg)) => {
-                        ok_json(exec.call_id.clone(), &json!({ "id": id, "code": code, "message": msg }))
-                    }
+                    Err((code, msg)) => ok_json(
+                        exec.call_id.clone(),
+                        &json!({ "id": id, "code": code, "message": msg }),
+                    ),
                 }
             } else {
-                ToolExecutionResult::err_text(
+                schedule_error(
                     exec.call_id.clone(),
+                    "invalid_selector",
                     format!("Unknown action {action:?}; expected update or delete"),
                 )
             }
@@ -1090,7 +1202,7 @@ impl ToolDefinition for ScheduleEditTool {
 }
 
 fn ok_json<T: Serialize>(call_id: ToolCallId, value: &T) -> ToolExecutionResult {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     ToolExecutionResult::ok_text(call_id, text)
 }
 
@@ -1259,7 +1371,11 @@ mod tests {
             })
             .unwrap();
 
-        let future = once.next_run_at_ms.unwrap().max(recurring.next_run_at_ms.unwrap()) + 10;
+        let future = once
+            .next_run_at_ms
+            .unwrap()
+            .max(recurring.next_run_at_ms.unwrap())
+            + 10;
         let fired = svc.run_due_once(future).await;
         assert_eq!(fired, 2);
         assert_eq!(delivered.load(Ordering::Relaxed), 2);
@@ -1324,7 +1440,7 @@ mod tests {
                 model_name: None,
             })
             .await;
-        assert!(sub_res.is_error);
+        assert!(!sub_res.is_error);
         assert!(format!("{:?}", sub_res.content).contains("subagent_session"));
 
         // Create RRULE schedule with IANA timezone and optimistic edit conflict check.
@@ -1352,6 +1468,8 @@ mod tests {
             _ => panic!("expected text"),
         })
         .unwrap();
+        assert_eq!(task_val["timing"]["kind"], "rrule");
+        assert!(task_val.get("spec").is_none());
         let tid = task_val["id"].as_str().unwrap().to_string();
         let updated_at = task_val["updatedAt"].as_str().unwrap().to_string();
 

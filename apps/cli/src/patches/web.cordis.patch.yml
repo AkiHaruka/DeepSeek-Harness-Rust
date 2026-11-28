@@ -53,7 +53,7 @@
       inject: [typertGateway, workspaceRegistry]
     - id: settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
-      inject: [typertGateway, storage]
+      inject: [typertGateway]
     - id: job-controller
       name: '@deepseek-ai/dsh-api-job-controller'
       inject: [typertGateway, jobs]
@@ -66,6 +66,11 @@
     - id: mcp-controller
       name: '@deepseek-ai/dsh-api-mcp-controller'
       inject: [typertGateway, mcpManager]
+    - id: mcp-account
+      name: '@deepseek-ai/dsh-mcp-account'
+      inject: [mcpManager, connectorAccounts]
+    - id: ui-connector-account
+      name: '@deepseek-ai/dsh-client-ui-connector-account'
     - id: schedule
       name: '@deepseek-ai/dsh-schedule'
       inject: [storage, sessions, agents]
@@ -87,10 +92,6 @@
     - id: session-export-controller
       name: '@deepseek-ai/dsh-api-session-export-controller'
       inject: [typertGateway, sessionQuery]
-    - id: config-editor
-      name: '@deepseek-ai/dsh-config-editor'
-      config:
-        profile: web
     - id: plugin-runtime
       name: '@deepseek-ai/dsh-plugin-runtime'
       inject: [typertGateway, tools, commands, systemPrompt]

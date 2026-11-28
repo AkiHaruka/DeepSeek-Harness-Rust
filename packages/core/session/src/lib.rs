@@ -14,7 +14,7 @@ pub use repair::{
     open_turn_closers, OpenTurnCloseCause, ToolCallRecovery, TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
 };
-pub use session::{derive_messages_from_events, Session};
+pub use session::{derive_messages_from_events, derive_tool_history_from_events, Session};
 pub use store::{
     OpenedSession, PersistedSessionSnapshot, SessionCreatedEvent, SessionDisposedEvent,
     SessionEventNotification, SessionPersistence, SessionPlugin, SessionStore,

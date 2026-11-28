@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 
 use crate::FsLocalService;
+use crate::read_args::parse_read_args;
+use crate::read_render::format_read_output;
+use crate::read_window::{ReadWindowError, build_window};
 
 pub const DEFAULT_READ_LIMIT: usize = 2000;
 pub const DEFAULT_READ_MAX_LINE_LENGTH: usize = 2000;
@@ -74,11 +77,7 @@ impl Plugin for ToolFsPlugin {
         &["tools", "fs"]
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolFsConfig = if config.is_null() {
                 ToolFsConfig::default()
@@ -205,98 +204,72 @@ impl ToolDefinition for ReadTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(file_path) = exec.arguments.get("file_path").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(
-                    exec.call_id.clone(),
-                    "read requires string parameter `file_path`",
-                );
+            let input = match parse_read_args(&exec.arguments, self.cfg.read_limit) {
+                Ok(input) => input,
+                Err(error) => return ToolExecutionResult::err_text(exec.call_id.clone(), error),
             };
-            let offset = exec
-                .arguments
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .map(|n| n.max(1) as usize)
-                .unwrap_or(1);
-            let limit = exec
-                .arguments
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, self.cfg.read_limit))
-                .unwrap_or(self.cfg.read_limit);
-
-            let path = match self.fs.resolve_path(&exec.session_id, file_path) {
-                Ok(p) => p,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            let path = match self.fs.resolve_path(&exec.session_id, &input.file_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string());
+                }
             };
-
-            let bytes = match tokio::fs::read(&path).await {
-                Ok(b) => b,
-                Err(e) => {
+            let file = match tokio::fs::File::open(&path).await {
+                Ok(file) => file,
+                Err(error) => {
                     return ToolExecutionResult::err_text(
                         exec.call_id.clone(),
-                        format!("Failed to read {}: {e}", path.display()),
+                        format!("Failed to read {}: {error}", path.display()),
                     );
                 }
             };
-            let text = match String::from_utf8(bytes) {
-                Ok(t) => t,
-                Err(_) => {
+            let window = match build_window(
+                Box::pin(file),
+                input.offset,
+                input.limit,
+                self.cfg.read_max_line_length,
+                self.cfg.read_max_bytes,
+            )
+            .await
+            {
+                Ok(window) => window,
+                Err(ReadWindowError::InvalidUtf8) => {
                     return ToolExecutionResult::err_text(
                         exec.call_id.clone(),
                         format!("File {} is not valid UTF-8 text", path.display()),
                     );
                 }
-            };
-
-            let all_lines: Vec<&str> = text.lines().collect();
-            let total_lines = all_lines.len();
-            self.fs.observe_path(&exec.session_id, &path);
-            if total_lines == 0 {
-                return ToolExecutionResult::ok_text(
-                    exec.call_id.clone(),
-                    format!("File {} is empty (0 lines).", path.display()),
-                );
-            }
-            if offset > total_lines {
-                return ToolExecutionResult::err_text(
-                    exec.call_id.clone(),
-                    format!(
-                        "offset {offset} exceeds file length ({total_lines} lines) in {}",
-                        path.display()
-                    ),
-                );
-            }
-
-            let start_idx = offset - 1;
-            let mut out = String::new();
-            let mut emitted_lines = 0usize;
-            let mut truncated_by_bytes = false;
-
-            for (idx, line) in all_lines.iter().enumerate().skip(start_idx).take(limit) {
-                let mut rendered_line = if line.chars().count() > self.cfg.read_max_line_length {
-                    let prefix: String = line.chars().take(self.cfg.read_max_line_length).collect();
-                    format!("{prefix}... [line truncated]")
-                } else {
-                    (*line).to_string()
-                };
-                rendered_line = format!("{:>6}\t{}\n", idx + 1, rendered_line);
-                if out.len() + rendered_line.len() > self.cfg.read_max_bytes && emitted_lines > 0
-                {
-                    truncated_by_bytes = true;
-                    break;
+                Err(ReadWindowError::Io(error)) => {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("Failed to read {}: {error}", path.display()),
+                    );
                 }
-                out.push_str(&rendered_line);
-                emitted_lines += 1;
+                Err(ReadWindowError::OffsetOutOfRange { total_lines }) => {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!(
+                            "offset {} is out of range for \"{}\" ({total_lines} lines)",
+                            input.offset,
+                            path.display()
+                        ),
+                    );
+                }
+            };
+            self.fs.observe_path(&exec.session_id, &path);
+            let text = format_read_output(&path.display().to_string(), input.offset, &window);
+            let meta = serde_json::json!({
+                "path": path.display().to_string(),
+                "offset": input.offset,
+                "lines": window.lines.iter().map(|line| serde_json::json!({ "number": line.number, "text": line.text })).collect::<Vec<_>>(),
+                "totalLines": window.total_lines
+            });
+            ToolExecutionResult {
+                call_id: exec.call_id.clone(),
+                content: vec![dsh_llm::ContentBlock::Text { text }],
+                is_error: false,
+                meta: Some(meta),
             }
-
-            let end_line = start_idx + emitted_lines;
-            if end_line < total_lines || truncated_by_bytes {
-                out.push_str(&format!(
-                    "\n[Showing lines {offset}-{end_line} of {total_lines}. Use offset={} to read further.]",
-                    end_line + 1
-                ));
-            }
-            ToolExecutionResult::ok_text(exec.call_id.clone(), out)
         })
     }
 }
@@ -339,7 +312,9 @@ impl ToolDefinition for WriteTool {
 
             let path = match self.fs.resolve_path(&exec.session_id, file_path) {
                 Ok(p) => p,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                }
             };
             if let Err(e) = self.fs.check_write(&exec.session_id, &path) {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
@@ -353,7 +328,10 @@ impl ToolDefinition for WriteTool {
             {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    format!("Failed to create parent directory {}: {e}", parent.display()),
+                    format!(
+                        "Failed to create parent directory {}: {e}",
+                        parent.display()
+                    ),
                 );
             }
             let bytes = content.as_bytes().to_vec();
@@ -447,7 +425,9 @@ impl ToolDefinition for EditTool {
 
             let path = match self.fs.resolve_path(&exec.session_id, file_path) {
                 Ok(p) => p,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                }
             };
             if let Err(e) = self.fs.check_write(&exec.session_id, &path) {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
@@ -515,7 +495,10 @@ impl ToolDefinition for EditTool {
 
             ToolExecutionResult::ok_text(
                 exec.call_id.clone(),
-                format!("Edited {} ({count} replacement(s)):\n{diff}", path.display()),
+                format!(
+                    "Edited {} ({count} replacement(s)):\n{diff}",
+                    path.display()
+                ),
             )
         })
     }
@@ -554,103 +537,12 @@ impl ToolDefinition for ApplyPatchTool {
                     "apply_patch requires string parameter `input`",
                 );
             };
-            match apply_codex_patch(&self.fs, &exec.session_id, patch_text).await {
+            match crate::patch::execute_patch(&self.fs, &exec.session_id, patch_text).await {
                 Ok(summary) => ToolExecutionResult::ok_text(exec.call_id.clone(), summary),
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             }
         })
     }
-}
-
-async fn apply_codex_patch(
-    fs: &FsLocalService,
-    session_id: &dsh_util::SessionId,
-    patch: &str,
-) -> anyhow::Result<String> {
-    let lines: Vec<&str> = patch.lines().collect();
-    if !lines.first().is_some_and(|l| l.trim() == "*** Begin Patch") {
-        anyhow::bail!("apply_patch: missing `*** Begin Patch` header");
-    }
-    let mut i = 1usize;
-    let mut changed = Vec::new();
-    while i < lines.len() {
-        let line = lines[i].trim_end();
-        if line == "*** End Patch" {
-            break;
-        }
-        if let Some(rel) = line.strip_prefix("*** Add File: ") {
-            let path = fs.resolve_path(session_id, rel.trim())?;
-            fs.check_write(session_id, &path)?;
-            i += 1;
-            let mut body = String::new();
-            while i < lines.len() && !lines[i].starts_with("*** ") {
-                if let Some(added) = lines[i].strip_prefix('+') {
-                    body.push_str(added);
-                    body.push('\n');
-                }
-                i += 1;
-            }
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&path, body.as_bytes()).await?;
-            changed.push(format!("A {}", path.display()));
-            continue;
-        }
-        if let Some(rel) = line.strip_prefix("*** Delete File: ") {
-            let path = fs.resolve_path(session_id, rel.trim())?;
-            fs.check_write(session_id, &path)?;
-            tokio::fs::remove_file(&path).await?;
-            changed.push(format!("D {}", path.display()));
-            i += 1;
-            continue;
-        }
-        if let Some(rel) = line.strip_prefix("*** Update File: ") {
-            let path = fs.resolve_path(session_id, rel.trim())?;
-            fs.check_write(session_id, &path)?;
-            fs.check_observed_write(session_id, &path, true)?;
-            let mut content = tokio::fs::read_to_string(&path).await?;
-            i += 1;
-            let mut old_block = String::new();
-            let mut new_block = String::new();
-            let mut flush_hunk = |old_b: &mut String, new_b: &mut String| -> anyhow::Result<()> {
-                if !old_b.is_empty() || !new_b.is_empty() {
-                    if !content.contains(old_b.as_str()) {
-                        anyhow::bail!("apply_patch hunk did not match {}", path.display());
-                    }
-                    content = content.replacen(old_b.as_str(), new_b.as_str(), 1);
-                    old_b.clear();
-                    new_b.clear();
-                }
-                Ok(())
-            };
-            while i < lines.len() && !lines[i].starts_with("*** ") {
-                let l = lines[i];
-                if l.starts_with("@@") {
-                    flush_hunk(&mut old_block, &mut new_block)?;
-                } else if let Some(rest) = l.strip_prefix(' ') {
-                    old_block.push_str(rest);
-                    old_block.push('\n');
-                    new_block.push_str(rest);
-                    new_block.push('\n');
-                } else if let Some(rest) = l.strip_prefix('-') {
-                    old_block.push_str(rest);
-                    old_block.push('\n');
-                } else if let Some(rest) = l.strip_prefix('+') {
-                    new_block.push_str(rest);
-                    new_block.push('\n');
-                }
-                i += 1;
-            }
-            flush_hunk(&mut old_block, &mut new_block)?;
-            tokio::fs::write(&path, content.as_bytes()).await?;
-            fs.observe_path(session_id, &path);
-            changed.push(format!("M {}", path.display()));
-            continue;
-        }
-        i += 1;
-    }
-    Ok(format!("Applied patch:\n{}", changed.join("\n")))
 }
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -685,7 +577,9 @@ impl ToolDefinition for ReadImageTool {
             };
             let path = match self.fs.resolve_path(&exec.session_id, file_path) {
                 Ok(p) => p,
-                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                Err(e) => {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                }
             };
             let meta = match tokio::fs::metadata(&path).await {
                 Ok(m) => m,
@@ -705,7 +599,11 @@ impl ToolDefinition for ReadImageTool {
             if meta.len() as usize > MAX_IMAGE_BYTES {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    format!("Image {} exceeds {} byte limit", path.display(), MAX_IMAGE_BYTES),
+                    format!(
+                        "Image {} exceeds {} byte limit",
+                        path.display(),
+                        MAX_IMAGE_BYTES
+                    ),
                 );
             }
             let bytes = match tokio::fs::read(&path).await {
@@ -721,7 +619,10 @@ impl ToolDefinition for ReadImageTool {
             let Some(mime) = mime else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    format!("Unsupported or unrecognized image format for {}", path.display()),
+                    format!(
+                        "Unsupported or unrecognized image format for {}",
+                        path.display()
+                    ),
                 );
             };
             self.fs.observe_path(&exec.session_id, &path);
@@ -792,9 +693,7 @@ fn detect_image_mime(path: &std::path::Path, bytes: &[u8]) -> Option<&'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        FsLocalPlugin, FsObservationPolicyPlugin, ToolStrReplaceEditorPlugin,
-    };
+    use crate::{FsLocalPlugin, FsObservationPolicyPlugin, ToolStrReplaceEditorPlugin};
     use dsh_attachment::AttachmentLocalPlugin;
     use dsh_cordis::Context;
     use dsh_sandbox::{SandboxMode, SandboxPolicyConfig, SandboxPolicyService};
@@ -834,13 +733,22 @@ mod tests {
 
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
         FsLocalPlugin.apply(&ctx, Value::Null).await.unwrap();
-        FsObservationPolicyPlugin.apply(&ctx, Value::Null).await.unwrap();
+        FsObservationPolicyPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         AttachmentLocalPlugin
-            .apply(&ctx, json!({ "root": dir.join("attachments").to_string_lossy() }))
+            .apply(
+                &ctx,
+                json!({ "root": dir.join("attachments").to_string_lossy() }),
+            )
             .await
             .unwrap();
         ToolFsPlugin.apply(&ctx, Value::Null).await.unwrap();
-        ToolStrReplaceEditorPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolStrReplaceEditorPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
 
         let tools = ctx.get::<ToolsService>().unwrap();
         let exec = |call: &str, name: &str, args: Value| ToolExecution {
@@ -922,12 +830,19 @@ mod tests {
         let img = dir.join("pixel.png");
         std::fs::write(&img, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
         let r_img = tools
-            .execute_one(exec("c6", "read_image", json!({ "file_path": "pixel.png" })))
+            .execute_one(exec(
+                "c6",
+                "read_image",
+                json!({ "file_path": "pixel.png" }),
+            ))
             .await;
         assert!(!r_img.is_error, "{:?}", r_img.content);
         assert!(matches!(
             r_img.content.first(),
-            Some(dsh_llm::ContentBlock::Image { offloaded: None, .. })
+            Some(dsh_llm::ContentBlock::Image {
+                offloaded: None,
+                ..
+            })
         ));
 
         let _ = std::fs::remove_dir_all(&dir);

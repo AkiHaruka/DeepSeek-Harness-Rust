@@ -14,21 +14,23 @@ use dsh_agent::{
 };
 use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin, ScopeId};
 use dsh_llm::{
-    create_developer_message, create_system_message, AssistantStreamAccumulator, BlockAssembler,
-    ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmCallControls, LlmError,
-    LlmFailure, LlmRuntime, MessageSource, RequestMessage, ResolvedRetryPolicy, UserMessage,
+    AssistantStreamAccumulator, BlockAssembler, ContentBlock, FinishReason, GenerateOptions,
+    LlmCallConfig, LlmCallControls, LlmError, LlmFailure, LlmRuntime, MessageSource,
+    RequestMessage, ResolvedRetryPolicy, StreamChunk, UserMessage, create_developer_message,
+    create_system_message, create_user_message,
 };
 use dsh_session::{
     AgentCancelCause, EpochHeader, InboxTargetKind, OpenTurnCloseCause, RequestContext,
     RequestHeaderReason, Session, SessionEventData, SurfaceOp, ToolCallRecovery, TurnEndReason,
 };
-use dsh_system_prompt::SystemPromptService;
+use dsh_system_prompt::{AssembleContext, PromptAssembly, SystemPromptService, ToolProviderResult};
 use dsh_tools::{ToolExecution, ToolsService};
-use dsh_util::{now_millis, LlmAttemptId, SessionId, ToolCallId};
+use dsh_util::{LlmAttemptId, SessionId, ToolCallId, now_millis};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 struct InboxState {
@@ -50,6 +52,7 @@ pub struct ReactLoopAgent {
     session: Arc<Session>,
     state: Mutex<InboxState>,
     idle_notify: Notify,
+    input_notify: Notify,
     attempt_counter: AtomicU64,
     stream_revision: AtomicU64,
 }
@@ -79,6 +82,7 @@ impl ReactLoopAgent {
                 cancel_cause: None,
             }),
             idle_notify: Notify::new(),
+            input_notify: Notify::new(),
             attempt_counter: AtomicU64::new(0),
             stream_revision: AtomicU64::new(0),
         })
@@ -259,12 +263,56 @@ impl ReactLoopAgent {
                 .session
                 .append(SessionEventData::StepStart { turn, step }, None, None);
 
+            let tools_svc = scoped_ctx.get::<ToolsService>();
+            let executor = dsh_tools::get_tool_executor(&scoped_ctx);
+            let visible_tools = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
+            let described_tools = executor.describe(&visible_tools);
+            let mut step_abort_or_err: Option<TurnEndReason> = None;
+            let prompt_assembly: Option<PromptAssembly> =
+                match scoped_ctx.get::<SystemPromptService>() {
+                    Some(sp) => match sp.assemble_for(
+                        &scoped_ctx,
+                        &AssembleContext {
+                            session: Some(self.session.clone()),
+                            scope: scoped_ctx.scope(),
+                            model: selection.model.clone(),
+                        },
+                    ) {
+                        Ok(assembly) => Some(assembly),
+                        Err(error) => {
+                            self.emit_error(turn, step, error.to_string());
+                            step_abort_or_err = Some(TurnEndReason::Error {
+                                error: LlmFailure {
+                                    message: error.to_string(),
+                                    code: "SYSTEM_PROMPT_ASSEMBLY_FAILED".into(),
+                                    status: None,
+                                    provider_retry_after_ms: None,
+                                    request_id: None,
+                                    offload_images: None,
+                                },
+                            });
+                            None
+                        }
+                    },
+                    None => None,
+                };
+            if let Some(reason) = step_abort_or_err.take() {
+                break reason;
+            }
+            let tool_schemas = prompt_assembly
+                .as_ref()
+                .map(|assembly| assembly.tools.clone())
+                .unwrap_or_else(|| {
+                    let mut sorted = described_tools;
+                    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                    sorted
+                });
+
             // Step loop allowing retries via `agent/request-error`.
             let mut attempt_num: u32 = 0;
             let mut first_attempt_in_step = true;
             let mut step_tool_calls: Vec<(ToolCallId, String, String)> = Vec::new();
             let mut step_finish: Option<FinishReason> = None;
-            let mut step_abort_or_err: Option<TurnEndReason> = None;
 
             loop {
                 attempt_num += 1;
@@ -324,8 +372,55 @@ impl ReactLoopAgent {
                     break;
                 }
 
+                if let Some(assembly) = prompt_assembly.as_ref() {
+                    let updates = match assembly.system_updates(!first_attempt_in_step) {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            self.emit_error(turn, step, error.to_string());
+                            step_abort_or_err = Some(TurnEndReason::Error {
+                                error: LlmFailure {
+                                    message: error.to_string(),
+                                    code: "SYSTEM_PROMPT_ADMISSION_FAILED".into(),
+                                    status: None,
+                                    provider_retry_after_ms: None,
+                                    request_id: None,
+                                    offload_images: None,
+                                },
+                            });
+                            break;
+                        }
+                    };
+                    for update in updates {
+                        if matches!(update.surface_op, SurfaceOp::Replace { .. }) {
+                            starts_series_from_prestep = true;
+                        }
+                        if let Err(error) = self.session.append(
+                            SessionEventData::SystemMessage {
+                                turn,
+                                step,
+                                message: update.message,
+                            },
+                            Some(update.surface_op),
+                            update.source_event_seqs,
+                        ) {
+                            self.emit_error(turn, step, error.to_string());
+                            step_abort_or_err = Some(TurnEndReason::Error {
+                                error: LlmFailure {
+                                    message: error.to_string(),
+                                    code: "SESSION_APPEND_FAILED".into(),
+                                    status: None,
+                                    provider_retry_after_ms: None,
+                                    request_id: None,
+                                    offload_images: None,
+                                },
+                            });
+                            break;
+                        }
+                    }
+                }
+
                 if first_attempt_in_step {
-                    if !has_active_system_head(&self.session) {
+                    if prompt_assembly.is_none() && !has_active_system_head(&self.session) {
                         let sys_text = scoped_ctx
                             .get::<SystemPromptService>()
                             .map(|sp| sp.assemble(&selection.model))
@@ -354,19 +449,6 @@ impl ReactLoopAgent {
                     }
                     first_attempt_in_step = false;
                 }
-
-                let tools_svc = scoped_ctx.get::<ToolsService>();
-                let executor = dsh_tools::get_tool_executor(&scoped_ctx);
-                let visible_tools = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
-                let described_tools = executor.describe(&visible_tools);
-                let tool_schemas = scoped_ctx
-                    .get::<SystemPromptService>()
-                    .map(|sp| sp.order_tools(described_tools.clone()))
-                    .unwrap_or_else(|| {
-                        let mut sorted = described_tools;
-                        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                        sorted
-                    });
 
                 let header = EpochHeader {
                     config: proposed_config.clone(),
@@ -457,7 +539,9 @@ impl ReactLoopAgent {
                                 step,
                                 message: create_developer_message(
                                     dev_blocks,
-                                    MessageSource::Other(serde_json::json!({ "kind": "tool-registry" })),
+                                    MessageSource::Other(
+                                        serde_json::json!({ "kind": "tool-registry" }),
+                                    ),
                                 ),
                                 header_seq: has_add.then_some(hdr_seq),
                             },
@@ -501,14 +585,12 @@ impl ReactLoopAgent {
                         .and_then(|m| m.system_prompt_update),
                 };
                 if self.session.latest_request_context().as_ref() != Some(&req_ctx) {
-                    let _ = self.session.append(
-                        SessionEventData::RequestContext(req_ctx),
-                        None,
-                        None,
-                    );
+                    let _ =
+                        self.session
+                            .append(SessionEventData::RequestContext(req_ctx), None, None);
                 }
 
-                if first_attempt_in_step
+                if attempt_num == 1
                     && let Some(sp) = scoped_ctx.get::<SystemPromptService>()
                 {
                     admit_runtime_context_snapshot(&self.session, &sp);
@@ -527,8 +609,8 @@ impl ReactLoopAgent {
                     reasoning_effort: proposed_config.controls.reasoning_effort.clone(),
                     messages: history,
                     system: None,
-                    tools: (!tool_schemas.is_empty()).then_some(tool_schemas),
-                    tool_history: None,
+                    tools: (!tool_schemas.is_empty()).then_some(tool_schemas.clone()),
+                    tool_history: Some(self.session.derive_tool_history()),
                     temperature: proposed_config.controls.temperature,
                     max_tokens: proposed_config.controls.max_tokens,
                     stop: proposed_config.controls.stop.clone(),
@@ -538,6 +620,24 @@ impl ReactLoopAgent {
                 };
 
                 let retry_policy = llm.retry_policy_for(&proposed_config.provider);
+                let attempt_num_id = self.attempt_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let attempt_id =
+                    LlmAttemptId::new(format!("{}:{}", self.session.id().as_str(), attempt_num_id));
+                let agent_dyn: Arc<dyn Agent> = Arc::clone(self) as Arc<dyn Agent>;
+
+                scoped_ctx.emit(
+                    "agent/assistant-stream",
+                    &AgentAssistantStreamEvent {
+                        agent: Arc::clone(&agent_dyn),
+                        frame: AssistantStreamFrame::Start {
+                            attempt_id: attempt_id.clone(),
+                            revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
+                            turn,
+                            step,
+                        },
+                    },
+                );
+
                 let stream_res = llm.stream(gen_opts).await;
                 let mut stream = match stream_res {
                     Ok(s) => s,
@@ -555,6 +655,60 @@ impl ReactLoopAgent {
                             break;
                         }
                         let failure = err.to_failure();
+                        let mut failed_acc = AssistantStreamAccumulator::new();
+                        failed_acc.push(
+                            now_millis(),
+                            StreamChunk::Finish {
+                                reason: FinishReason::Error {
+                                    failure: failure.clone(),
+                                },
+                                replay_state: None,
+                            },
+                        );
+                        let outcome = match self.session.append(
+                            SessionEventData::AssistantAttempt {
+                                turn,
+                                step,
+                                stream: failed_acc.snapshot(),
+                            },
+                            None,
+                            None,
+                        ) {
+                            Ok(ev) => StreamEndOutcome::Committed {
+                                event_type: "assistant/attempt",
+                                seq: ev.seq,
+                            },
+                            Err(error) => {
+                                self.emit_error(turn, step, error.to_string());
+                                StreamEndOutcome::Abandoned
+                            }
+                        };
+                        scoped_ctx.emit(
+                            "agent/assistant-stream",
+                            &AgentAssistantStreamEvent {
+                                agent: Arc::clone(&agent_dyn),
+                                frame: AssistantStreamFrame::End {
+                                    attempt_id,
+                                    revision: self.stream_revision.fetch_add(1, Ordering::Relaxed)
+                                        + 1,
+                                    index: 0,
+                                    outcome: outcome.clone(),
+                                },
+                            },
+                        );
+                        if matches!(&outcome, StreamEndOutcome::Abandoned) {
+                            step_abort_or_err = Some(TurnEndReason::Error {
+                                error: LlmFailure {
+                                    message: "failed to persist assistant attempt".into(),
+                                    code: "SESSION_APPEND_FAILED".into(),
+                                    status: None,
+                                    provider_retry_after_ms: None,
+                                    request_id: None,
+                                    offload_images: None,
+                                },
+                            });
+                            break;
+                        }
                         let action = scoped_ctx
                             .waterfall(
                                 "agent/request-error",
@@ -580,24 +734,6 @@ impl ReactLoopAgent {
                     }
                 };
 
-                let attempt_num_id = self.attempt_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let attempt_id =
-                    LlmAttemptId::new(format!("{}:{}", self.session.id().as_str(), attempt_num_id));
-                let agent_dyn: Arc<dyn Agent> = Arc::clone(self) as Arc<dyn Agent>;
-
-                scoped_ctx.emit(
-                    "agent/assistant-stream",
-                    &AgentAssistantStreamEvent {
-                        agent: Arc::clone(&agent_dyn),
-                        frame: AssistantStreamFrame::Start {
-                            attempt_id: attempt_id.clone(),
-                            revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
-                            turn,
-                            step,
-                        },
-                    },
-                );
-
                 let mut acc = AssistantStreamAccumulator::new();
                 let mut asm = BlockAssembler::new();
                 let mut stream_err: Option<LlmError> = None;
@@ -615,7 +751,9 @@ impl ReactLoopAgent {
                                     agent: Arc::clone(&agent_dyn),
                                     frame: AssistantStreamFrame::Chunk {
                                         attempt_id: attempt_id.clone(),
-                                        revision: self.stream_revision.fetch_add(1, Ordering::Relaxed)
+                                        revision: self
+                                            .stream_revision
+                                            .fetch_add(1, Ordering::Relaxed)
                                             + 1,
                                         index: frame_index,
                                         time: t,
@@ -630,6 +768,10 @@ impl ReactLoopAgent {
                             break;
                         }
                     }
+                }
+
+                if stream_err.is_none() && cancel.is_cancelled() {
+                    stream_err = Some(LlmError::new("stream cancelled", "ABORTED"));
                 }
 
                 if let Some(err) = stream_err {
@@ -777,7 +919,20 @@ impl ReactLoopAgent {
                         event_type: "assistant/message",
                         seq: ev.seq,
                     },
-                    Err(_) => StreamEndOutcome::Abandoned,
+                    Err(error) => {
+                        self.emit_error(turn, step, error.to_string());
+                        step_abort_or_err = Some(TurnEndReason::Error {
+                            error: LlmFailure {
+                                message: error.to_string(),
+                                code: "SESSION_APPEND_FAILED".into(),
+                                status: None,
+                                provider_retry_after_ms: None,
+                                request_id: None,
+                                offload_images: None,
+                            },
+                        });
+                        StreamEndOutcome::Abandoned
+                    }
                 };
                 scoped_ctx.emit(
                     "agent/assistant-stream",
@@ -787,10 +942,13 @@ impl ReactLoopAgent {
                             attempt_id,
                             revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
                             index: frame_index,
-                            outcome,
+                            outcome: outcome.clone(),
                         },
                     },
                 );
+                if matches!(outcome, StreamEndOutcome::Abandoned) {
+                    break;
+                }
 
                 step_tool_calls = assistant_msg
                     .content
@@ -830,8 +988,8 @@ impl ReactLoopAgent {
                         None,
                         None,
                     );
-                    let parsed_args = serde_json::from_str(&arguments)
-                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let parsed_args =
+                        serde_json::from_str(&arguments).unwrap_or_else(|_| serde_json::json!({}));
                     batch.push(ToolExecution {
                         call_id,
                         name,
@@ -863,11 +1021,8 @@ impl ReactLoopAgent {
                 };
 
                 for res in results {
-                    let msg = dsh_llm::create_tool_result_message(
-                        res.call_id,
-                        res.content,
-                        res.is_error,
-                    );
+                    let msg =
+                        dsh_llm::create_tool_result_message(res.call_id, res.content, res.is_error);
                     let _ = self.session.append(
                         SessionEventData::ToolResult {
                             turn,
@@ -949,11 +1104,13 @@ impl ReactLoopAgent {
                 break TurnEndReason::MaxTokens;
             }
             match step_finish {
-                Some(FinishReason::Error { failure }) => break TurnEndReason::Error { error: failure },
+                Some(FinishReason::Error { failure }) => {
+                    break TurnEndReason::Error { error: failure };
+                }
                 Some(FinishReason::Aborted { .. }) => {
                     break TurnEndReason::Aborted {
                         reason: AgentCancelCause::User.into(),
-                    }
+                    };
                 }
                 _ => break TurnEndReason::Completed,
             }
@@ -1038,6 +1195,7 @@ impl Agent for ReactLoopAgent {
             None,
             None,
         );
+        self.input_notify.notify_one();
         if wakeup {
             self.start_if_idle();
         }
@@ -1096,6 +1254,31 @@ impl Agent for ReactLoopAgent {
                 None,
             );
         }
+    }
+
+    fn has_pending_input(&self) -> bool {
+        let st = self.state.lock();
+        !st.next_turn.is_empty() || !st.next_step.is_empty()
+    }
+
+    fn wait_for_input<'a>(&'a self, timeout: Duration) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let notified = self.input_notify.notified();
+                if self.has_pending_input() {
+                    return true;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(remaining) => return false,
+                }
+            }
+        })
     }
 
     fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>> {
@@ -1247,16 +1430,51 @@ impl Plugin for AgentLoopPlugin {
         &["agents"]
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let registry = ctx
                 .get::<AgentRegistry>()
                 .ok_or_else(|| anyhow::anyhow!("agents service not available"))?;
             registry.set_factory(Arc::new(ReactLoopFactory { ctx: ctx.clone() }));
+            if let (Some(prompt), Some(tools)) =
+                (ctx.get::<SystemPromptService>(), ctx.get::<ToolsService>())
+            {
+                let executor = dsh_tools::get_tool_executor(ctx);
+                let provider = prompt.add_tool_provider(ctx, move |_| {
+                    let schemas = executor.describe(&tools.schemas());
+                    ToolProviderResult {
+                        known_names: Some(schemas.iter().map(|tool| tool.name.clone()).collect()),
+                        schemas,
+                    }
+                });
+                ctx.fiber().add_disposer(provider);
+            }
+            let ctx_answer = ctx.clone();
+            let answer_disposer = ctx.on_emit::<dsh_interaction::UserQuestionAnsweredEvent, _>(
+                "user-question/answered",
+                move |ev| {
+                    let Some(agent) = ctx_answer
+                        .get::<AgentRegistry>()
+                        .and_then(|registry| registry.get(&SessionId::new(ev.session_id.clone())))
+                    else {
+                        return;
+                    };
+                    let source = serde_json::json!({
+                        "kind": "answer_to_pending_question",
+                        "callId": ev.call_id,
+                        "questions": ev.questions,
+                        "answers": ev.answers,
+                    });
+                    let message = create_user_message(
+                        vec![ContentBlock::Text {
+                            text: serde_json::to_string(&source).unwrap_or_default(),
+                        }],
+                        MessageSource::Other(source),
+                    );
+                    agent.followup(message);
+                },
+            );
+            ctx.fiber().add_disposer(answer_disposer);
             Ok(())
         })
     }
@@ -1271,11 +1489,7 @@ impl Plugin for LlmRetryPlugin {
         "llm-retry"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             ctx.on_waterfall::<AgentRequestErrorInput, RequestErrorAction, _>(
                 "agent/request-error",
@@ -1284,19 +1498,18 @@ impl Plugin for LlmRetryPlugin {
                     Box::pin(async move {
                         let policy: ResolvedRetryPolicy =
                             inp.retry_policy.clone().unwrap_or_default();
-                        let err = LlmError::from_failure(&inp.failure);
-                        if !err.is_retryable() || inp.attempt > policy.max_retries {
+                        if inp.attempt > policy.max_retries
+                            || !policy.allows(&inp.failure.code)
+                        {
                             return next(inp).await;
                         }
-                        let exp = policy
-                            .base_delay_ms
-                            .saturating_mul(1u64 << inp.attempt.saturating_sub(1).min(10))
-                            .min(policy.max_delay_ms);
-                        let delay_ms = inp
-                            .failure
-                            .provider_retry_after_ms
-                            .map(|d| d.min(policy.max_delay_ms))
-                            .unwrap_or(exp);
+                        let Some(delay_ms) = retry_delay_ms(
+                            &policy,
+                            inp.attempt,
+                            inp.failure.provider_retry_after_ms,
+                        ) else {
+                            return next(inp).await;
+                        };
                         tokio::select! {
                             _ = inp.cancel.cancelled() => RequestErrorAction::Terminal,
                             _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => RequestErrorAction::Retry,
@@ -1307,6 +1520,33 @@ impl Plugin for LlmRetryPlugin {
             Ok(())
         })
     }
+}
+
+fn retry_delay_ms(
+    policy: &ResolvedRetryPolicy,
+    attempt: u32,
+    provider_delay_ms: Option<u64>,
+) -> Option<u64> {
+    let exponent = attempt.saturating_sub(1).min(10);
+    let local = policy
+        .base_delay_ms
+        .saturating_mul(1u64 << exponent)
+        .min(policy.max_delay_ms);
+    let base = match provider_delay_ms {
+        Some(delay) if delay > policy.max_delay_ms && policy.mode == dsh_llm::RetryMode::Normal => {
+            return None;
+        }
+        Some(delay) => delay.min(policy.max_delay_ms),
+        None => local,
+    };
+    if policy.jitter_ratio <= 0.0 || base == 0 {
+        return Some(base);
+    }
+    let seed =
+        now_millis() ^ (u64::from(attempt) << 32) ^ provider_delay_ms.unwrap_or(0);
+    let fraction = (seed % 1000) as f64 / 1000.0;
+    let jitter = (base as f64 * policy.jitter_ratio * fraction) as u64;
+    Some(base.saturating_add(jitter))
 }
 
 /// Semantic durability checkpoints for model requests, top-level tool dispatch,
@@ -1357,7 +1597,9 @@ impl Plugin for SessionCheckpointPolicyPlugin {
                         {
                             return dsh_tools::ToolExecutionResult::err_text(
                                 exec.call_id,
-                                format!("session checkpoint flush failed before tool dispatch: {e}"),
+                                format!(
+                                    "session checkpoint flush failed before tool dispatch: {e}"
+                                ),
                             );
                         }
                         if exec.cancel.is_cancelled() {
@@ -1391,5 +1633,46 @@ impl Plugin for SessionCheckpointPolicyPlugin {
             ctx.fiber().add_disposer(d3);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use dsh_llm::RetryMode;
+
+    #[test]
+    fn normal_mode_stops_on_provider_delay_above_cap() {
+        let policy = ResolvedRetryPolicy {
+            jitter_ratio: 0.0,
+            ..ResolvedRetryPolicy::default()
+        };
+        assert_eq!(
+            retry_delay_ms(&policy, 1, Some(policy.max_delay_ms + 1)),
+            None
+        );
+        let always = ResolvedRetryPolicy {
+            mode: RetryMode::Always,
+            ..policy
+        };
+        assert_eq!(
+            retry_delay_ms(&always, 1, Some(always.max_delay_ms + 1)),
+            Some(always.max_delay_ms)
+        );
+    }
+
+    #[test]
+    fn policy_controls_retryable_codes() {
+        let policy = ResolvedRetryPolicy {
+            retryable_codes: vec!["CUSTOM".into()],
+            ..ResolvedRetryPolicy::default()
+        };
+        assert!(policy.allows("CUSTOM"));
+        assert!(!policy.allows("SERVER"));
+        let always = ResolvedRetryPolicy {
+            mode: RetryMode::Always,
+            ..policy
+        };
+        assert!(always.allows("SERVER"));
     }
 }
