@@ -32,6 +32,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct InboxState {
+    selection: ModelSelection,
     next_turn: VecDeque<UserMessage>,
     next_step: VecDeque<UserMessage>,
     running: bool,
@@ -47,7 +48,6 @@ pub struct ReactLoopAgent {
     scoped_ctx: Context,
     scope: ScopeId,
     session: Arc<Session>,
-    selection: ModelSelection,
     state: Mutex<InboxState>,
     idle_notify: Notify,
     attempt_counter: AtomicU64,
@@ -68,8 +68,8 @@ impl ReactLoopAgent {
             scoped_ctx,
             scope,
             session,
-            selection,
             state: Mutex::new(InboxState {
+                selection,
                 next_turn: VecDeque::new(),
                 next_step: VecDeque::new(),
                 running: false,
@@ -162,13 +162,13 @@ impl ReactLoopAgent {
     }
 
     async fn run_turn(self: &Arc<Self>, initial_messages: Vec<UserMessage>) -> TurnEndReason {
-        let (turn, cancel) = {
+        let (turn, cancel, selection) = {
             let mut st = self.state.lock();
             st.last_turn += 1;
             let cancel = CancellationToken::new();
             st.active_cancel = Some(cancel.clone());
             st.cancel_cause = None;
-            (st.last_turn, cancel)
+            (st.last_turn, cancel, st.selection.clone())
         };
 
         if let Err(e) = self
@@ -217,7 +217,7 @@ impl ReactLoopAgent {
                         turn,
                         step,
                         messages: pending_messages,
-                        selection: self.selection.clone(),
+                        selection: selection.clone(),
                     },
                     |inp| {
                         Box::pin(async move {
@@ -269,10 +269,10 @@ impl ReactLoopAgent {
             loop {
                 attempt_num += 1;
                 let seed_config = LlmCallConfig {
-                    provider: self.selection.provider.clone(),
-                    model: self.selection.model.clone(),
+                    provider: selection.provider.clone(),
+                    model: selection.model.clone(),
                     controls: LlmCallControls {
-                        reasoning_effort: self.selection.reasoning_effort.clone(),
+                        reasoning_effort: selection.reasoning_effort.clone(),
                         temperature: None,
                         max_tokens: None,
                         stop: None,
@@ -305,9 +305,9 @@ impl ReactLoopAgent {
                     break;
                 }
 
-                if proposed_config.provider != self.selection.provider
-                    || proposed_config.model != self.selection.model
-                    || proposed_config.controls.reasoning_effort != self.selection.reasoning_effort
+                if proposed_config.provider != selection.provider
+                    || proposed_config.model != selection.model
+                    || proposed_config.controls.reasoning_effort != selection.reasoning_effort
                 {
                     let msg = "agent/request cannot change provider, model, or reasoningEffort after step preparation";
                     self.emit_error(turn, step, msg);
@@ -328,7 +328,7 @@ impl ReactLoopAgent {
                     if !has_active_system_head(&self.session) {
                         let sys_text = scoped_ctx
                             .get::<SystemPromptService>()
-                            .map(|sp| sp.assemble(&self.selection.model))
+                            .map(|sp| sp.assemble(&selection.model))
                             .unwrap_or_default();
                         let sys_msg = create_system_message(&sys_text);
                         let _ = self.session.append(
@@ -634,8 +634,8 @@ impl ReactLoopAgent {
                         let outcome = if !partial_blocks.is_empty() {
                             let partial_msg = dsh_llm::create_assistant_message(
                                 partial_blocks,
-                                &self.selection.provider,
-                                &self.selection.model,
+                                &selection.provider,
+                                &selection.model,
                                 None,
                             );
                             match self.session.append(
@@ -751,7 +751,7 @@ impl ReactLoopAgent {
                     break;
                 }
 
-                let assistant_msg = asm.message(&self.selection.provider, &self.selection.model);
+                let assistant_msg = asm.message(&selection.provider, &selection.model);
                 let usage = asm.usage().cloned();
                 let finish = asm.finish();
                 let records = acc.snapshot();
@@ -835,8 +835,8 @@ impl ReactLoopAgent {
                         session_id: self.session.id().clone(),
                         scope: Some(self.scope),
                         cancel: cancel.clone(),
-                        model_provider: Some(self.selection.provider.clone()),
-                        model_name: Some(self.selection.model.clone()),
+                        model_provider: Some(selection.provider.clone()),
+                        model_name: Some(selection.model.clone()),
                     });
                 }
 
@@ -1036,6 +1036,15 @@ impl Agent for ReactLoopAgent {
         if wakeup {
             self.start_if_idle();
         }
+    }
+
+    fn select_model(&self, selection: ModelSelection) -> anyhow::Result<()> {
+        let mut state = self.state.lock();
+        if state.running {
+            anyhow::bail!("cannot change models while the agent is running");
+        }
+        state.selection = selection;
+        Ok(())
     }
 
     fn cancel_with_options(&self, cause: AgentCancelCause, keep_inbox: bool) {

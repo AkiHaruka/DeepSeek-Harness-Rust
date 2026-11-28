@@ -24,7 +24,7 @@ use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
 use dsh_llm::{ContentBlock, LlmRuntime, MessageSource, extract_text_content, create_user_message};
 use dsh_sandbox::{ApprovalOutcome, ApprovalRequest};
 use dsh_session::{
-    AgentCancelCause, SessionEvent, SessionEventData, SessionEventNotification,
+    AgentCancelCause, ModelSelectionRecord, SessionEvent, SessionEventData, SessionEventNotification,
     SessionHeaderMeta, SessionStore, TurnEndReason,
 };
 use dsh_util::SessionId;
@@ -192,7 +192,6 @@ impl AcpPeer {
 
 struct AcpSessionState {
     agent: Arc<dyn Agent>,
-    selection: RwLock<ModelSelection>,
     last_error: RwLock<Option<String>>,
 }
 
@@ -455,7 +454,6 @@ impl AcpServer {
                     sid.clone(),
                     Arc::new(AcpSessionState {
                         agent,
-                        selection: RwLock::new(sel),
                         last_error: RwLock::new(None),
                     }),
                 );
@@ -486,8 +484,11 @@ impl AcpServer {
                     .ctx
                     .get::<AgentRegistry>()
                     .ok_or_else(|| (-32603, "agent registry unavailable".to_string()))?;
+                let canonical_cwd = std::fs::canonicalize(cwd)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| cwd.to_owned());
                 let sess = store
-                    .resume(&sid, Some(cwd))
+                    .resume(&sid, Some(&canonical_cwd))
                     .await
                     .map_err(|e| (-32602, format!("session is not resumable: {e}")))?;
                 if sess.header().origin.as_deref() == Some("subagent") {
@@ -499,12 +500,17 @@ impl AcpServer {
                     return Err((-32602, format!("session cwd does not match: {cwd}")));
                 }
                 let sel = sess
-                    .latest_request_context()
+                    .latest_model_selection()
                     .map(|r| ModelSelection {
                         provider: r.provider,
                         model: r.model,
-                        reasoning_effort: None,
+                        reasoning_effort: r.reasoning_effort,
                     })
+                    .or_else(|| sess.latest_request_context().map(|r| ModelSelection {
+                        provider: r.provider,
+                        model: r.model,
+                        reasoning_effort: None,
+                    }))
                     .unwrap_or_else(|| ModelSelection {
                         provider: self.config.provider.clone(),
                         model: self.config.model.clone(),
@@ -519,7 +525,6 @@ impl AcpServer {
                     sid,
                     Arc::new(AcpSessionState {
                         agent,
-                        selection: RwLock::new(sel),
                         last_error: RwLock::new(None),
                     }),
                 );
@@ -637,7 +642,28 @@ impl AcpServer {
                     model: model.to_string(),
                     reasoning_effort: None,
                 };
-                *st.selection.write() = next_sel.clone();
+                let llm = self.ctx.get::<LlmRuntime>()
+                    .ok_or_else(|| (-32603, "llm service unavailable".to_owned()))?;
+                let adapter = llm.get_adapter(prov)
+                    .ok_or_else(|| (-32602, format!("unknown model provider: {prov}")))?;
+                if !adapter.list_models().await.map_err(|err| (-32603, err.to_string()))?
+                    .iter().any(|candidate| candidate.id == model)
+                {
+                    return Err((-32602, format!("unknown model: {value}")));
+                }
+                st.agent.select_model(next_sel.clone()).map_err(|err| (-32602, err.to_string()))?;
+                st.agent.session().append(
+                    SessionEventData::ModelSelection(ModelSelectionRecord {
+                        provider: next_sel.provider.clone(),
+                        model: next_sel.model.clone(),
+                        reasoning_effort: next_sel.reasoning_effort.clone(),
+                    }),
+                    None,
+                    None,
+                ).map_err(|err| (-32603, err.to_string()))?;
+                if let Some(store) = self.ctx.get::<SessionStore>() {
+                    store.flush(&sid).await.map_err(|err| (-32603, err.to_string()))?;
+                }
                 let opts = self.build_config_options(&next_sel).await;
                 Ok(json!({ "configOptions": opts }))
             }

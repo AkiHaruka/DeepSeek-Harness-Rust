@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 
 use crate::store::SessionEventNotification;
 use crate::types::{
-    validate_session_event_data, EpochHeader, RequestContext, SessionEvent, SessionEventData,
+    validate_session_event_data, EpochHeader, ModelSelectionRecord, RequestContext, SessionEvent, SessionEventData,
     SessionHeader, SurfaceOp,
 };
 
@@ -187,6 +187,13 @@ impl Session {
             }
         }
         None
+    }
+
+    pub fn latest_model_selection(&self) -> Option<ModelSelectionRecord> {
+        self.events.read().iter().rev().find_map(|event| match &event.payload {
+            SessionEventData::ModelSelection(selection) => Some(selection.clone()),
+            _ => None,
+        })
     }
 
     pub fn last_turn_number(&self) -> u64 {

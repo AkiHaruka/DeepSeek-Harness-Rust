@@ -146,6 +146,10 @@ pub trait Agent: Send + Sync + 'static {
 
     fn status(&self) -> AgentStatus;
 
+    fn select_model(&self, _selection: ModelSelection) -> anyhow::Result<()> {
+        anyhow::bail!("this agent does not support changing models")
+    }
+
     fn send(&self, message: UserMessage, target: InboxTarget, wakeup: bool);
 
     fn followup(&self, message: UserMessage) {
