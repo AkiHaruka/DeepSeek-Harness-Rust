@@ -32,6 +32,8 @@ struct ContextEntry {
 
 pub struct SystemPromptService {
     persona_prefix: RwLock<String>,
+    complete_prompt: RwLock<Option<String>>,
+    suppress_runtime_context: RwLock<bool>,
     sections: RwLock<Vec<PromptSection>>,
     contexts: RwLock<Vec<ContextEntry>>,
 }
@@ -40,6 +42,8 @@ impl SystemPromptService {
     pub fn new(ctx: Context, config: SystemPromptConfig) -> Arc<Self> {
         let svc = Arc::new(Self {
             persona_prefix: RwLock::new(config.persona_prefix),
+            complete_prompt: RwLock::new(None),
+            suppress_runtime_context: RwLock::new(false),
             sections: RwLock::new(Vec::new()),
             contexts: RwLock::new(Vec::new()),
         });
@@ -49,6 +53,14 @@ impl SystemPromptService {
 
     pub fn set_persona_prefix(&self, prefix: impl Into<String>) {
         *self.persona_prefix.write() = prefix.into();
+    }
+
+    pub fn set_complete_prompt(&self, complete: Option<String>) {
+        *self.complete_prompt.write() = complete;
+    }
+
+    pub fn set_suppress_runtime_context(&self, suppress: bool) {
+        *self.suppress_runtime_context.write() = suppress;
     }
 
     pub fn add_section(&self, ctx: &Context, section: PromptSection) -> Disposer {
@@ -91,6 +103,9 @@ impl SystemPromptService {
     }
 
     pub fn assemble_context(&self, session_id: &SessionId) -> String {
+        if *self.suppress_runtime_context.read() {
+            return String::new();
+        }
         let mut entries = self.contexts.read().clone();
         entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         let mut parts = Vec::new();
@@ -105,6 +120,9 @@ impl SystemPromptService {
     }
 
     pub fn assemble(&self, model: &str) -> String {
+        if let Some(ref complete) = *self.complete_prompt.read() {
+            return complete.replace("{{model}}", model);
+        }
         let mut parts = Vec::new();
         let prefix = self.persona_prefix.read().replace("{{model}}", model);
         if !prefix.trim().is_empty() {
@@ -113,8 +131,9 @@ impl SystemPromptService {
         let mut secs = self.sections.read().clone();
         secs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         for s in secs {
-            if !s.text.trim().is_empty() {
-                parts.push(s.text);
+            let rendered = s.text.replace("{{model}}", model);
+            if !rendered.trim().is_empty() {
+                parts.push(rendered);
             }
         }
         parts.join("\n\n")

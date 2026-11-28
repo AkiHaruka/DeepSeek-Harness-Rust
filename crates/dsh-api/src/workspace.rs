@@ -50,7 +50,19 @@ impl Plugin for WorkspaceControllerPlugin {
                     Box::pin(async move {
                         let reg = get_service::<WorkspaceRegistryService>(&ctx_c, "workspaceRegistry")
                             .ok_or_else(|| RpcFailure::new("unavailable", "workspaceRegistry not mounted"))?;
-                        Ok(json!({ "workspaces": reg.list() }))
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
+                        let list: Vec<_> = reg
+                            .list()
+                            .into_iter()
+                            .filter(|ws| {
+                                ra.as_ref().is_none_or(|r| {
+                                    r.allows(&dsh_gateway::RemoteAccessResource::Workspace {
+                                        id: ws.id.clone(),
+                                    })
+                                })
+                            })
+                            .collect();
+                        Ok(json!({ "workspaces": list }))
                     })
                 });
             }

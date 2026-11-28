@@ -1,16 +1,20 @@
-//! Working directory, sandbox policy, filesystem containment, and user approval
-//! services aligned with `@deepseek-ai/dsh-working-directory`,
-//! `@deepseek-ai/dsh-sandbox-policy`, `@deepseek-ai/dsh-fs-sandbox`,
-//! `@deepseek-ai/dsh-user-approval`, and `@deepseek-ai/dsh-permission-presets`.
+//! Working directory, sandbox policy, filesystem containment, OS-level
+//! process confinement, user approval, and permission presets aligned with
+//! `@deepseek-ai/dsh-working-directory`, `@deepseek-ai/dsh-sandbox-policy`,
+//! `@deepseek-ai/dsh-fs-sandbox`, `@deepseek-ai/dsh-user-approval`, and
+//! `@deepseek-ai/dsh-permission-presets`.
 
-use std::collections::HashMap;
+pub mod os;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_session::{Session, SessionStore};
+use dsh_session::{Session, SessionEvent, SessionEventData, SessionHeader, SessionStore};
+use dsh_session_projection::{ProjectionDefinition, SessionProjectionRegistry};
 use dsh_system_prompt::SystemPromptService;
-use dsh_util::SessionId;
+use dsh_util::{SessionId, ToolCallId};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,8 +138,78 @@ impl Default for SandboxPolicyConfig {
     }
 }
 
+const PROJECTION_SANDBOX_MODE: &str = "sandboxMode";
+const PROJECTION_APPROVAL_POLICY: &str = "approvalPolicy";
+const PROJECTION_PERMISSION_PRESET: &str = "permissionPreset";
+
+struct SandboxModeProjection {
+    default_mode: SandboxMode,
+}
+
+impl ProjectionDefinition for SandboxModeProjection {
+    fn key(&self) -> &'static str {
+        PROJECTION_SANDBOX_MODE
+    }
+
+    fn init(&self, _header: &SessionHeader, _inherited_event_count: u64) -> Value {
+        Value::String(self.default_mode.as_str().to_string())
+    }
+
+    fn apply(&self, _state: &Value, event: &SessionEvent) -> Option<Value> {
+        if let SessionEventData::SandboxMode { mode, .. } = &event.payload
+            && SandboxMode::parse_str(mode).is_ok()
+        {
+            return Some(Value::String(mode.clone()));
+        }
+        None
+    }
+}
+
+struct ApprovalPolicyProjection {
+    default_policy: ApprovalPolicy,
+}
+
+impl ProjectionDefinition for ApprovalPolicyProjection {
+    fn key(&self) -> &'static str {
+        PROJECTION_APPROVAL_POLICY
+    }
+
+    fn init(&self, _header: &SessionHeader, _inherited_event_count: u64) -> Value {
+        Value::String(self.default_policy.as_str().to_string())
+    }
+
+    fn apply(&self, _state: &Value, event: &SessionEvent) -> Option<Value> {
+        if let SessionEventData::ApprovalPolicy { policy, .. } = &event.payload
+            && ApprovalPolicy::parse_str(policy).is_ok()
+        {
+            return Some(Value::String(policy.clone()));
+        }
+        None
+    }
+}
+
+struct PermissionPresetProjection;
+
+impl ProjectionDefinition for PermissionPresetProjection {
+    fn key(&self) -> &'static str {
+        PROJECTION_PERMISSION_PRESET
+    }
+
+    fn init(&self, _header: &SessionHeader, _inherited_event_count: u64) -> Value {
+        Value::Null
+    }
+
+    fn apply(&self, _state: &Value, event: &SessionEvent) -> Option<Value> {
+        if let SessionEventData::PermissionPreset { preset } = &event.payload {
+            return Some(Value::String(preset.clone()));
+        }
+        None
+    }
+}
+
 /// Single owner of the deployment's sandbox fallbacks and per-session overrides.
 pub struct SandboxPolicyService {
+    ctx: Context,
     default_mode: RwLock<SandboxMode>,
     workspace_root: RwLock<PathBuf>,
     additional_writable_roots: RwLock<Vec<PathBuf>>,
@@ -167,7 +241,13 @@ impl SandboxPolicyService {
                 }
             }
         }
+        if let Some(proj) = ctx.get::<SessionProjectionRegistry>() {
+            let _ = proj.register(Arc::new(SandboxModeProjection {
+                default_mode: config.mode,
+            }));
+        }
         let svc = Arc::new(Self {
+            ctx: ctx.clone(),
             default_mode: RwLock::new(config.mode),
             workspace_root: RwLock::new(workspace_root),
             additional_writable_roots: RwLock::new(extra),
@@ -181,6 +261,40 @@ impl SandboxPolicyService {
         self.session_overrides
             .write()
             .insert(session_id.clone(), mode);
+        if let Some(store) = self.ctx.get::<SessionStore>()
+            && let Some(session) = store.get(session_id)
+        {
+            let _ = session.append(
+                SessionEventData::SandboxMode {
+                    mode: mode.as_str().to_string(),
+                    source: Some("override".into()),
+                },
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn set_session_mode_in(
+        &self,
+        session: Option<&Arc<Session>>,
+        mode: SandboxMode,
+        source: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if let Some(s) = session {
+            self.session_overrides.write().insert(s.id().clone(), mode);
+            s.append(
+                SessionEventData::SandboxMode {
+                    mode: mode.as_str().to_string(),
+                    source: source.map(str::to_string),
+                },
+                None,
+                None,
+            )?;
+        } else {
+            *self.default_mode.write() = mode;
+        }
+        Ok(())
     }
 
     pub fn resolve(
@@ -188,7 +302,14 @@ impl SandboxPolicyService {
         session: Option<&Session>,
         explicit_override: Option<SandboxMode>,
     ) -> SandboxExecutionPolicy {
+        let projected_mode = session.and_then(|s| {
+            self.ctx
+                .get::<SessionProjectionRegistry>()
+                .and_then(|proj| proj.state_of(s, PROJECTION_SANDBOX_MODE))
+                .and_then(|v| v.as_str().and_then(|st| SandboxMode::parse_str(st).ok()))
+        });
         let mode = explicit_override
+            .or(projected_mode)
             .or_else(|| {
                 session.and_then(|s| self.session_overrides.read().get(s.id()).copied())
             })
@@ -397,6 +518,23 @@ pub enum ApprovalPolicy {
     Never,
 }
 
+impl ApprovalPolicy {
+    pub fn parse_str(s: &str) -> anyhow::Result<Self> {
+        match s.trim() {
+            "ask" => Ok(Self::Ask),
+            "never" => Ok(Self::Never),
+            other => anyhow::bail!("invalid approval policy {other:?}; expected ask or never"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserApprovalConfig {
@@ -404,27 +542,149 @@ pub struct UserApprovalConfig {
     pub policy: ApprovalPolicy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecisionKind {
+    AllowOnce,
+    AllowAlwaysPrefix,
+    Reject,
+    Cancelled,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalOutcome {
+    pub decision: ApprovalDecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl ApprovalOutcome {
+    pub fn allow_once() -> Self {
+        Self {
+            decision: ApprovalDecisionKind::AllowOnce,
+            note: None,
+        }
+    }
+
+    pub fn allow_always_prefix(note: Option<String>) -> Self {
+        Self {
+            decision: ApprovalDecisionKind::AllowAlwaysPrefix,
+            note,
+        }
+    }
+
+    pub fn reject(note: Option<String>) -> Self {
+        Self {
+            decision: ApprovalDecisionKind::Reject,
+            note,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            decision: ApprovalDecisionKind::Cancelled,
+            note: Some("cancelled".into()),
+        }
+    }
+
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            decision: ApprovalDecisionKind::Unavailable,
+            note: Some(reason.into()),
+        }
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        matches!(
+            self.decision,
+            ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowAlwaysPrefix
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: Option<SessionId>,
+    pub tool_name: String,
+    pub call_id: Option<ToolCallId>,
+    pub reason: Option<String>,
+    pub command_preview: Option<String>,
+    pub requested_mode: Option<SandboxMode>,
+}
+
 pub struct UserApprovalService {
-    policy: ApprovalPolicy,
+    ctx: Context,
+    policy: RwLock<ApprovalPolicy>,
+    session_overrides: RwLock<HashMap<SessionId, ApprovalPolicy>>,
+    always_allowed_prefixes: RwLock<HashMap<SessionId, HashSet<String>>>,
 }
 
 impl UserApprovalService {
     pub fn new(ctx: &Context, config: UserApprovalConfig) -> Arc<Self> {
+        if let Some(proj) = ctx.get::<SessionProjectionRegistry>() {
+            let _ = proj.register(Arc::new(ApprovalPolicyProjection {
+                default_policy: config.policy,
+            }));
+        }
         let svc = Arc::new(Self {
-            policy: config.policy,
+            ctx: ctx.clone(),
+            policy: RwLock::new(config.policy),
+            session_overrides: RwLock::new(HashMap::new()),
+            always_allowed_prefixes: RwLock::new(HashMap::new()),
         });
         ctx.provide_named("approval", Arc::clone(&svc));
         svc
     }
 
     pub fn policy(&self) -> ApprovalPolicy {
-        self.policy
+        *self.policy.read()
     }
 
-    /// In headless mode, `Never` auto-approves escalation, while `Ask` denies
-    /// unattended escalation so the model receives clear guidance.
+    pub fn resolve_policy(&self, session: Option<&Session>) -> ApprovalPolicy {
+        if let Some(s) = session
+            && let Some(proj) = self.ctx.get::<SessionProjectionRegistry>()
+            && let Some(val) = proj.state_of(s, PROJECTION_APPROVAL_POLICY)
+            && let Some(st) = val.as_str()
+            && let Ok(parsed) = ApprovalPolicy::parse_str(st)
+        {
+            return parsed;
+        }
+        if let Some(s) = session
+            && let Some(over) = self.session_overrides.read().get(s.id()).copied()
+        {
+            return over;
+        }
+        *self.policy.read()
+    }
+
+    pub fn set_session_policy(
+        &self,
+        session: Option<&Arc<Session>>,
+        policy: ApprovalPolicy,
+        source: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if let Some(s) = session {
+            self.session_overrides.write().insert(s.id().clone(), policy);
+            s.append(
+                SessionEventData::ApprovalPolicy {
+                    policy: policy.as_str().to_string(),
+                    source: source.map(str::to_string),
+                },
+                None,
+                None,
+            )?;
+        } else {
+            *self.policy.write() = policy;
+        }
+        Ok(())
+    }
+
+    /// Synchronous escalation check retained for non-interactive paths and unit checks.
     pub fn check_escalation(&self, justification: Option<&str>) -> Result<(), String> {
-        match self.policy {
+        match *self.policy.read() {
             ApprovalPolicy::Never => Ok(()),
             ApprovalPolicy::Ask => {
                 let why = justification.unwrap_or("").trim();
@@ -439,6 +699,271 @@ impl UserApprovalService {
             }
         }
     }
+
+    /// Interactive approval flow emitting durable `approval/asked` and `approval/decided`
+    /// events and dispatching through the `"approval/request"` waterfall hook.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_approval(
+        &self,
+        dispatch_ctx: Option<&Context>,
+        session: Option<&Arc<Session>>,
+        tool_name: &str,
+        call_id: Option<&ToolCallId>,
+        reason: Option<&str>,
+        command_preview: Option<&str>,
+        requested_mode: Option<SandboxMode>,
+    ) -> ApprovalOutcome {
+        if self.resolve_policy(session.map(|s| s.as_ref())) == ApprovalPolicy::Never {
+            return ApprovalOutcome::allow_once();
+        }
+
+        if let (Some(s), Some(cmd)) = (session, command_preview)
+            && let Some(prefixes) = self.always_allowed_prefixes.read().get(s.id())
+        {
+            let trimmed = cmd.trim();
+            if prefixes
+                .iter()
+                .any(|p| trimmed == p || trimmed.starts_with(&format!("{p} ")))
+            {
+                return ApprovalOutcome::allow_once();
+            }
+        }
+
+        let approval_id = format!("apr_{}", uuid::Uuid::new_v4());
+        if let Some(s) = session {
+            let _ = s.append(
+                SessionEventData::ApprovalAsked {
+                    id: approval_id.clone(),
+                    tool_name: tool_name.to_string(),
+                    call_id: call_id.cloned(),
+                    reason: reason.map(str::to_string),
+                },
+                None,
+                None,
+            );
+        }
+
+        let req = ApprovalRequest {
+            id: approval_id.clone(),
+            session_id: session.map(|s| s.id().clone()),
+            tool_name: tool_name.to_string(),
+            call_id: call_id.cloned(),
+            reason: reason.map(str::to_string),
+            command_preview: command_preview.map(str::to_string),
+            requested_mode,
+        };
+
+        let why = reason.unwrap_or("").trim().to_string();
+        let bus_ctx = dispatch_ctx.unwrap_or(&self.ctx);
+        let outcome = bus_ctx
+            .waterfall::<ApprovalRequest, ApprovalOutcome, _>("approval/request", req, move |_| {
+                Box::pin(async move {
+                    let suffix = if why.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (justification: {why})")
+                    };
+                    ApprovalOutcome::unavailable(format!(
+                        "User approval required under 'ask' policy{suffix}; headless mode cannot prompt interactively. Use --permission-mode danger-full-access or --add-dir to grant access."
+                    ))
+                })
+            })
+            .await;
+
+        if outcome.decision == ApprovalDecisionKind::AllowAlwaysPrefix
+            && let (Some(s), Some(cmd)) = (session, command_preview)
+            && let Some(prefix) = extract_command_prefix(cmd)
+        {
+            self.always_allowed_prefixes
+                .write()
+                .entry(s.id().clone())
+                .or_default()
+                .insert(prefix);
+        }
+
+        if let Some(s) = session {
+            let _ = s.append(
+                SessionEventData::ApprovalDecided {
+                    id: approval_id,
+                    outcome: serde_json::to_value(&outcome).unwrap_or(Value::Null),
+                },
+                None,
+                None,
+            );
+        }
+
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_escalation_async(
+        &self,
+        dispatch_ctx: Option<&Context>,
+        session: Option<&Arc<Session>>,
+        tool_name: &str,
+        call_id: Option<&ToolCallId>,
+        justification: Option<&str>,
+        command_preview: Option<&str>,
+        requested_mode: Option<SandboxMode>,
+    ) -> Result<(), String> {
+        let outcome = self
+            .request_approval(
+                dispatch_ctx,
+                session,
+                tool_name,
+                call_id,
+                justification,
+                command_preview,
+                requested_mode,
+            )
+            .await;
+        if outcome.is_allowed() {
+            Ok(())
+        } else {
+            Err(outcome
+                .note
+                .unwrap_or_else(|| "User rejected tool escalation request".into()))
+        }
+    }
+}
+
+fn extract_command_prefix(cmd: &str) -> Option<String> {
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next();
+    Some(match second {
+        Some(s) if !s.starts_with('-') && s.len() <= 32 => format!("{first} {s}"),
+        _ => first.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPresetDefinition {
+    pub name: String,
+    pub mode: SandboxMode,
+    pub approval: ApprovalPolicy,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPresetsConfig {
+    #[serde(default)]
+    pub default_preset: Option<String>,
+    #[serde(default)]
+    pub presets: Vec<PermissionPresetDefinition>,
+}
+
+pub struct PermissionPresetsService {
+    ctx: Context,
+    presets: RwLock<Vec<PermissionPresetDefinition>>,
+    default_preset: RwLock<Option<String>>,
+}
+
+impl PermissionPresetsService {
+    pub fn new(ctx: &Context, config: PermissionPresetsConfig) -> Arc<Self> {
+        if let Some(proj) = ctx.get::<SessionProjectionRegistry>() {
+            let _ = proj.register(Arc::new(PermissionPresetProjection));
+        }
+
+        let mut list = default_permission_presets();
+        for custom in config.presets {
+            if let Some(slot) = list.iter_mut().find(|p| p.name == custom.name) {
+                *slot = custom;
+            } else {
+                list.push(custom);
+            }
+        }
+
+        let svc = Arc::new(Self {
+            ctx: ctx.clone(),
+            presets: RwLock::new(list),
+            default_preset: RwLock::new(config.default_preset),
+        });
+        ctx.provide_named("permissionPresets", Arc::clone(&svc));
+        svc
+    }
+
+    pub fn list(&self) -> Vec<PermissionPresetDefinition> {
+        self.presets.read().clone()
+    }
+
+    pub fn get(&self, name: &str) -> Option<PermissionPresetDefinition> {
+        self.presets.read().iter().find(|p| p.name == name).cloned()
+    }
+
+    pub fn default_preset_name(&self) -> Option<String> {
+        self.default_preset.read().clone()
+    }
+
+    pub fn apply_preset(
+        &self,
+        session: Option<&Arc<Session>>,
+        preset_name: &str,
+    ) -> anyhow::Result<PermissionPresetDefinition> {
+        let def = self
+            .get(preset_name)
+            .ok_or_else(|| anyhow::anyhow!("unknown permission preset {preset_name:?}"))?;
+        if let Some(sp) = self.ctx.get::<SandboxPolicyService>() {
+            sp.set_session_mode_in(session, def.mode, Some(&format!("preset:{}", def.name)))?;
+        }
+        if let Some(ap) = self.ctx.get::<UserApprovalService>() {
+            ap.set_session_policy(session, def.approval, Some(&format!("preset:{}", def.name)))?;
+        }
+        if let Some(s) = session {
+            s.append(
+                SessionEventData::PermissionPreset {
+                    preset: def.name.clone(),
+                },
+                None,
+                None,
+            )?;
+        }
+        Ok(def)
+    }
+}
+
+fn default_permission_presets() -> Vec<PermissionPresetDefinition> {
+    vec![
+        PermissionPresetDefinition {
+            name: "default".into(),
+            mode: SandboxMode::ReadOnly,
+            approval: ApprovalPolicy::Ask,
+            description: "Read-only sandbox with interactive approval on escalations".into(),
+        },
+        PermissionPresetDefinition {
+            name: "acceptEdits".into(),
+            mode: SandboxMode::WorkspaceWrite,
+            approval: ApprovalPolicy::Ask,
+            description: "Workspace write allowed; outside writes require approval".into(),
+        },
+        PermissionPresetDefinition {
+            name: "workspace-write".into(),
+            mode: SandboxMode::WorkspaceWrite,
+            approval: ApprovalPolicy::Ask,
+            description: "Workspace write allowed; outside writes require approval".into(),
+        },
+        PermissionPresetDefinition {
+            name: "bypassPermissions".into(),
+            mode: SandboxMode::DangerFullAccess,
+            approval: ApprovalPolicy::Never,
+            description: "Full access with automatic approval".into(),
+        },
+        PermissionPresetDefinition {
+            name: "danger-full-access".into(),
+            mode: SandboxMode::DangerFullAccess,
+            approval: ApprovalPolicy::Never,
+            description: "Full access with automatic approval".into(),
+        },
+        PermissionPresetDefinition {
+            name: "plan".into(),
+            mode: SandboxMode::ReadOnly,
+            approval: ApprovalPolicy::Never,
+            description: "Read-only planning preset".into(),
+        },
+    ]
 }
 
 pub struct WorkingDirectoryPlugin;
@@ -521,7 +1046,16 @@ impl Plugin for PermissionPresetsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            ctx.provide_named("permission", Arc::new(config));
+            ctx.provide_named("permission", Arc::new(config.clone()));
+            let cfg: PermissionPresetsConfig = if config.is_null() {
+                PermissionPresetsConfig::default()
+            } else {
+                serde_json::from_value(config).unwrap_or_default()
+            };
+            let svc = PermissionPresetsService::new(ctx, cfg);
+            if let Some(default_name) = svc.default_preset_name() {
+                let _ = svc.apply_preset(None, &default_name);
+            }
             Ok(())
         })
     }
@@ -543,6 +1077,7 @@ impl Plugin for FsSandboxPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsh_cordis::EventOptions;
 
     #[test]
     fn sandbox_containment_enforces_modes_and_extra_roots() {
@@ -598,5 +1133,89 @@ mod tests {
             },
         );
         assert!(never.check_escalation(None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn approval_waterfall_and_permission_presets_persist_durable_projections() {
+        let ctx = Context::root();
+        let proj = SessionProjectionRegistry::new(&ctx);
+        let store = SessionStore::new(ctx.clone());
+        let sp = SandboxPolicyService::new(&ctx, SandboxPolicyConfig::default()).unwrap();
+        let ap = UserApprovalService::new(
+            &ctx,
+            UserApprovalConfig {
+                policy: ApprovalPolicy::Ask,
+            },
+        );
+        let presets = PermissionPresetsService::new(&ctx, PermissionPresetsConfig::default());
+
+        let session = store
+            .create(
+                SessionId::new("s1"),
+                dsh_session::SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        // Without a handler, ask mode fails closed and persists asked+decided events.
+        let denied = ap
+            .request_approval(
+                None,
+                Some(&session),
+                "bash",
+                None,
+                Some("write outside workspace"),
+                Some("git push"),
+                Some(SandboxMode::DangerFullAccess),
+            )
+            .await;
+        assert!(!denied.is_allowed());
+        assert_eq!(denied.decision, ApprovalDecisionKind::Unavailable);
+
+        // Register interactive handler returning allowAlwaysPrefix once.
+        let disp = ctx.on_waterfall::<ApprovalRequest, ApprovalOutcome, _>(
+            "approval/request",
+            EventOptions::default(),
+            |_req, _next| Box::pin(async { ApprovalOutcome::allow_always_prefix(None) }),
+        );
+        let allowed = ap
+            .request_approval(
+                None,
+                Some(&session),
+                "bash",
+                None,
+                Some("allow git push"),
+                Some("git push origin main"),
+                Some(SandboxMode::DangerFullAccess),
+            )
+            .await;
+        assert!(allowed.is_allowed());
+        disp.dispose();
+
+        // Cached prefix now permits `git push` even without active waterfall responder.
+        let cached = ap
+            .request_approval(
+                None,
+                Some(&session),
+                "bash",
+                None,
+                None,
+                Some("git push --tags"),
+                Some(SandboxMode::DangerFullAccess),
+            )
+            .await;
+        assert!(cached.is_allowed());
+
+        // Applying permission preset updates both projections + sandbox/approval state.
+        presets
+            .apply_preset(Some(&session), "bypassPermissions")
+            .unwrap();
+        assert_eq!(
+            sp.resolve(Some(&session), None).mode,
+            SandboxMode::DangerFullAccess
+        );
+        assert_eq!(ap.resolve_policy(Some(&session)), ApprovalPolicy::Never);
+        assert_eq!(
+            proj.state_of(&session, PROJECTION_PERMISSION_PRESET),
+            Some(Value::String("bypassPermissions".into()))
+        );
     }
 }

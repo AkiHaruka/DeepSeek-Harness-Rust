@@ -20,10 +20,12 @@ dsh-mcp = { path = "../dsh-mcp" }
 dsh-sandbox = { path = "../dsh-sandbox" }
 dsh-schedule = { path = "../dsh-schedule" }
 dsh-session = { path = "../dsh-session" }
+dsh-session-query = { path = "../dsh-session-query" }
 dsh-storage = { path = "../dsh-storage" }
 dsh-subprocess = { path = "../dsh-subprocess" }
 dsh-terminal = { path = "../dsh-terminal" }
 dsh-util = { path = "../dsh-util" }
+futures.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,7 +37,6 @@ tracing.workspace = true
 axum.workspace = true
 dsh-agent-loop = { path = "../dsh-agent-loop" }
 dsh-session-persistence-jsonl = { path = "../dsh-session-persistence-jsonl" }
-futures.workspace = true
 reqwest.workspace = true
 tempfile = "3"
 tokio-tungstenite.workspace = true

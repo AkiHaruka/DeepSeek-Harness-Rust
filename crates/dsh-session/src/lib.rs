@@ -16,12 +16,13 @@ pub use repair::{
 };
 pub use session::{derive_messages_from_events, Session};
 pub use store::{
-    OpenedSession, SessionCreatedEvent, SessionEventNotification, SessionPersistence, SessionPlugin,
-    SessionStore,
+    OpenedSession, SessionCreatedEvent, SessionDisposedEvent, SessionEventNotification,
+    SessionPersistence, SessionPlugin, SessionStore,
 };
 pub use types::{
     decode_seq_ranges, encode_seq_ranges, validate_session_event_data, AgentCancelCause,
-    EpochHeader, InboxTargetKind, ModelSelectionRecord, RequestContext, RequestHeaderReason,
+    CompactionSummaryData, EpochHeader, ImageOffloadTarget, InboxTargetKind,
+    ModelSelectionRecord, PresentedFileRecord, RequestContext, RequestHeaderReason, SeqRange,
     SessionEvent, SessionEventData, SessionHeader, SessionHeaderMeta, SurfaceOp,
     TurnEndCancelCause, TurnEndReason, SESSION_FORMAT_VERSION,
 };

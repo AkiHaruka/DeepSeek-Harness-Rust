@@ -11,7 +11,7 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message, extract_text_content};
 use dsh_session::{SessionEventData, SessionHeaderMeta, SessionStore, SurfaceOp};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
-use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
+use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult};
 use dsh_util::{SessionId, random_uuid};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -131,17 +131,14 @@ impl SubagentService {
 
         if let Some(ref p_sess) = parent_sess {
             let _ = p_sess.append(
-                SessionEventData::KnownOpaque {
-                    event_type: "subagent/descriptor".into(),
-                    data: json!({
-                        "childSessionId": child_sid.as_str(),
-                        "provider": provider_name,
-                        "mode": match provider.mode {
-                            SubagentMode::Spawn => "spawn",
-                            SubagentMode::Fork => "fork",
-                        },
-                    }),
-                },
+                SessionEventData::SubagentDescriptor(json!({
+                    "childSessionId": child_sid.as_str(),
+                    "provider": provider_name,
+                    "mode": match provider.mode {
+                        SubagentMode::Spawn => "spawn",
+                        SubagentMode::Fork => "fork",
+                    },
+                })),
                 None,
                 None,
             );
@@ -231,6 +228,13 @@ fn last_assistant_reply(session: &dsh_session::Session) -> String {
     "(subagent completed with no text output)".into()
 }
 
+pub mod control;
+pub use control::{
+    DEFAULT_MAX_ACTIVE_SUBAGENTS, ROOT_AGENT_NAME, SubagentActivationHandle,
+    SubagentActivationSpec, SubagentCapacity, SubagentDeliveryTarget, SubagentDescendantEntry,
+    SubagentError, SubagentMemberNames, SubagentTree, SubagentWaitResult,
+};
+
 // ── Plugins ─────────────────────────────────────────────────────────────────
 
 pub struct SubagentPlugin;
@@ -241,6 +245,7 @@ impl Plugin for SubagentPlugin {
     fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             SubagentService::new(ctx);
+            control::SubagentTree::new(ctx);
             Ok(())
         })
     }
@@ -317,6 +322,12 @@ pub struct ToolSubagentConfig {
     pub tool_name: String,
     #[serde(default = "default_max_depth")]
     pub max_depth: u32,
+    #[serde(default)]
+    pub model_selection: bool,
+    #[serde(default)]
+    pub model_discovery: bool,
+    #[serde(default)]
+    pub agent_preset: Option<String>,
 }
 
 fn default_tool_name() -> String {
@@ -334,9 +345,6 @@ impl Plugin for ToolSubagentPlugin {
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolSubagentConfig = serde_json::from_value(config)?;
-            let tools = ctx
-                .get::<ToolsService>()
-                .ok_or_else(|| anyhow::anyhow!("tool-subagent requires tools service"))?;
             let sub = ctx
                 .get::<SubagentService>()
                 .ok_or_else(|| anyhow::anyhow!("tool-subagent requires subagents service"))?;
@@ -344,11 +352,7 @@ impl Plugin for ToolSubagentPlugin {
                 .get_provider(&cfg.provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown subagent provider {:?}", cfg.provider))?;
             let inherits = provider.mode == SubagentMode::Fork;
-            let d = tools.register(Arc::new(SubagentDelegationTool {
-                sub,
-                cfg: cfg.clone(),
-                inherits_parent_context: inherits,
-            }));
+            let d = control::register_delegation_tool(ctx, sub, &cfg, inherits)?;
             ctx.fiber().add_disposer(d);
 
             if let Some(sp) = ctx.get::<SystemPromptService>() {
@@ -369,6 +373,7 @@ impl Plugin for ToolSubagentPlugin {
     }
 }
 
+#[allow(dead_code)]
 struct SubagentDelegationTool {
     sub: Arc<SubagentService>,
     cfg: ToolSubagentConfig,
@@ -439,21 +444,22 @@ impl Plugin for ToolSubagentControlPlugin {
     fn name(&self) -> &'static str {
         "tool-subagent-control"
     }
-    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let tools = ctx
-                .get::<ToolsService>()
-                .ok_or_else(|| anyhow::anyhow!("tool-subagent-control requires tools service"))?;
             let sub = ctx
                 .get::<SubagentService>()
                 .ok_or_else(|| anyhow::anyhow!("tool-subagent-control requires subagents service"))?;
-            let d = tools.register(Arc::new(SendMessageTool { sub }));
-            ctx.fiber().add_disposer(d);
+            let enable_interrupt = config
+                .get("interrupt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            control::register_control_tools(ctx, sub, enable_interrupt)?;
             Ok(())
         })
     }
 }
 
+#[allow(dead_code)]
 struct SendMessageTool {
     sub: Arc<SubagentService>,
 }

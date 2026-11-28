@@ -1,16 +1,25 @@
 pub mod manager;
+pub mod oauth;
 pub mod transport;
 
 use std::sync::Arc;
 
+use axum::http::{Method, StatusCode};
+use axum::response::IntoResponse;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_credentials::CredentialsService;
+use dsh_gateway::TypertGatewayService;
 use dsh_tools::ToolsService;
 pub use manager::{
-    McpLoadToolsTool, McpManagerConfig, McpManagerService, McpServerConfig, McpServerStatus,
-    McpToolInfo,
+    ListMcpResourceTemplatesTool, ListMcpResourcesTool, McpLoadToolsTool, McpManagerConfig,
+    McpManagerService, McpServerConfig, McpServerStatus, McpToolInfo, ReadMcpResourceTool,
+    render_mcp_resource_result,
 };
-pub use transport::{McpClient, McpRemoteTool};
+pub use oauth::{
+    MCP_OAUTH_CALLBACK_PATH, McpOAuthState, OAuthCallbackResult, PkcePair,
+    handle_oauth_callback_query, oauth_error_response,
+};
+pub use transport::{McpClient, McpRemoteTool, McpResource, McpResourceTemplate};
 
 pub struct McpManagerPlugin;
 
@@ -37,18 +46,74 @@ impl Plugin for McpManagerPlugin {
                 .get_named("credentials")
                 .and_then(|v| v.downcast::<CredentialsService>().ok());
             let has_on_demand = cfg.servers.values().any(|s| s.is_enabled() && s.is_on_demand());
-            let service = Arc::new(McpManagerService::new(cfg, tools.clone(), credentials));
+            let service = Arc::new(McpManagerService::new(cfg, tools.clone(), credentials.clone()));
+            service.spawn_notification_listener();
             service.connect_eager().await;
 
-            let loader_disposer = if has_on_demand {
-                Some(tools.register(Arc::new(McpLoadToolsTool::new(service.clone()))))
-            } else {
-                None
-            };
+            let mut disposers = vec![
+                tools.register(Arc::new(ListMcpResourcesTool::new(service.clone()))),
+                tools.register(Arc::new(ListMcpResourceTemplatesTool::new(service.clone()))),
+                tools.register(Arc::new(ReadMcpResourceTool::new(service.clone()))),
+            ];
+            if has_on_demand {
+                disposers.push(tools.register(Arc::new(McpLoadToolsTool::new(service.clone()))));
+            }
+
+            let oauth = Arc::new(McpOAuthState::default());
+            ctx.provide_named("mcpOAuth", Arc::clone(&oauth));
+            if let Some(gw) = ctx
+                .get_named("typertGateway")
+                .and_then(|v| v.downcast::<TypertGatewayService>().ok())
+            {
+                let oauth_c = Arc::clone(&oauth);
+                let creds_c = credentials.clone();
+                gw.register_http_endpoint(
+                    Method::GET,
+                    MCP_OAUTH_CALLBACK_PATH,
+                    false,
+                    move |ep_ctx| {
+                        let oauth_c = Arc::clone(&oauth_c);
+                        let creds_c = creds_c.clone();
+                        Box::pin(async move {
+                            if !ep_ctx.principal.is_owner() {
+                                return oauth_error_response(
+                                    StatusCode::FORBIDDEN,
+                                    "owner access required",
+                                );
+                            }
+                            let (state, code, err) = handle_oauth_callback_query(&ep_ctx.query);
+                            if let Some(e) = err {
+                                return oauth_error_response(StatusCode::BAD_REQUEST, &e);
+                            }
+                            let (Some(state), Some(code)) = (state, code) else {
+                                return oauth_error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "missing state or code query parameters",
+                                );
+                            };
+                            match oauth_c
+                                .complete_callback(&state, &code, creds_c.as_ref())
+                                .await
+                            {
+                                Ok(res) => axum::Json(serde_json::json!({
+                                    "ok": true,
+                                    "server": res.server_name,
+                                    "credentialRef": res.credential_ref,
+                                    "hasToken": res.has_token,
+                                }))
+                                .into_response(),
+                                Err(e) => {
+                                    oauth_error_response(StatusCode::BAD_REQUEST, &e.to_string())
+                                }
+                            }
+                        })
+                    },
+                );
+            }
 
             ctx.provide_named("mcpManager", service.clone());
             ctx.effect(move || {
-                if let Some(d) = loader_disposer {
+                for d in disposers {
                     d.dispose();
                 }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -204,5 +269,134 @@ done"#
             "stdio MCP tool mcp__local__hello should be registered"
         );
         mgr.disconnect_all().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_resources_blob_rendering_and_oauth_pkce_callback() {
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                    }),
+                    "tools/list" => json!({ "tools": [] }),
+                    "resources/list" => json!({
+                        "resources": [{
+                            "uri": "file:///doc.txt",
+                            "name": "Doc",
+                            "mimeType": "text/plain"
+                        }]
+                    }),
+                    "resources/templates/list" => json!({
+                        "resourceTemplates": [{
+                            "uriTemplate": "repo://{owner}/{repo}",
+                            "name": "Repo",
+                            "mimeType": "application/json"
+                        }]
+                    }),
+                    "resources/read" => json!({
+                        "contents": [
+                            { "uri": "file:///doc.txt", "text": "hello resource" },
+                            { "uri": "file:///img.png", "mimeType": "image/png", "blob": "AAAA" }
+                        ]
+                    }),
+                    _ => json!({}),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ctx = Context::root();
+        dsh_tools::ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        McpManagerPlugin
+            .apply(
+                &ctx,
+                json!({ "servers": { "docs": { "url": format!("http://{addr}/mcp") } } }),
+            )
+            .await
+            .unwrap();
+
+        let tools = ctx.get::<ToolsService>().unwrap();
+        let list_res = tools
+            .execute_one(ToolExecution {
+                call_id: dsh_util::ToolCallId::new("r1"),
+                name: "list_mcp_resources".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "server": "docs" }),
+                session_id: dsh_util::SessionId::new("s1"),
+                scope: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!list_res.is_error);
+        assert!(format!("{:?}", list_res.content).contains("file:///doc.txt"));
+
+        let tmpl_res = tools
+            .execute_one(ToolExecution {
+                call_id: dsh_util::ToolCallId::new("r2"),
+                name: "list_mcp_resource_templates".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({}),
+                session_id: dsh_util::SessionId::new("s1"),
+                scope: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!tmpl_res.is_error);
+        assert!(format!("{:?}", tmpl_res.content).contains("repo://{owner}/{repo}"));
+
+        let read_res = tools
+            .execute_one(ToolExecution {
+                call_id: dsh_util::ToolCallId::new("r3"),
+                name: "read_mcp_resource".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "server": "docs", "uri": "file:///doc.txt" }),
+                session_id: dsh_util::SessionId::new("s1"),
+                scope: None,
+                cancel: tokio_util::sync::CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!read_res.is_error);
+        let rendered_txt = format!("{:?}", read_res.content);
+        assert!(rendered_txt.contains("hello resource"));
+        assert!(rendered_txt.contains("binary blob omitted"));
+        assert!(!rendered_txt.contains("\"blob\""));
+
+        // PKCE S256 verification + state completion
+        let oauth = McpOAuthState::default();
+        let (auth_url, state, pkce) = oauth.begin_flow(
+            "linear",
+            "https://example.com/oauth/authorize",
+            None,
+            "cid-1",
+            "http://127.0.0.1:3080/api/mcp/oauth/callback",
+        );
+        assert!(auth_url.contains("code_challenge_method=S256"));
+        assert_eq!(pkce.challenge_method, "S256");
+        let tmp = tempfile::tempdir().unwrap();
+        let creds = CredentialsService::new(&ctx, Some(tmp.path().join(".creds.yaml")), None);
+        let res = oauth
+            .complete_callback(&state, "auth-code-99", Some(&creds))
+            .await
+            .unwrap();
+        assert_eq!(res.server_name, "linear");
+        assert_eq!(creds.resolve("MCP_OAUTH_LINEAR").unwrap().value, "auth-code-99");
+        // Replay blocked
+        assert!(oauth.complete_callback(&state, "auth-code-99", Some(&creds)).await.is_err());
+
+        ctx.dispose();
     }
 }

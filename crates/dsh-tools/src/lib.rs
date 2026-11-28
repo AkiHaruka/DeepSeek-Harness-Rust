@@ -179,6 +179,86 @@ impl ToolsService {
     }
 }
 
+/// Model-facing tool schema projection & batch scheduler strategy (`ToolExecutor`).
+pub trait ToolExecutor: Send + Sync + 'static {
+    fn name(&self) -> &str;
+
+    fn describe(&self, visible_tools: &[ToolSchema]) -> Vec<ToolSchema>;
+
+    fn prompt_sections(&self, visible_tools: &[ToolSchema]) -> Vec<(String, i32, String)> {
+        let _ = visible_tools;
+        Vec::new()
+    }
+
+    fn execute_batch<'a>(
+        &'a self,
+        tools_svc: &'a ToolsService,
+        batch: Vec<ToolExecution>,
+    ) -> BoxFuture<'a, Vec<ToolExecutionResult>>;
+}
+
+/// Sized wrapper around `Arc<dyn ToolExecutor>` stored in Cordis under `"toolExecutor"`.
+#[derive(Clone)]
+pub struct ToolExecutorHandle(pub Arc<dyn ToolExecutor>);
+
+pub fn register_tool_executor(ctx: &Context, executor: Arc<dyn ToolExecutor>) -> Disposer {
+    let handle = Arc::new(ToolExecutorHandle(executor));
+    ctx.provide_named("toolExecutor", handle);
+    let ctx_c = ctx.clone();
+    Disposer::new(move || {
+        let _ = &ctx_c;
+    })
+}
+
+pub fn get_tool_executor(ctx: &Context) -> Arc<dyn ToolExecutor> {
+    if let Some(h) = ctx.get::<ToolExecutorHandle>() {
+        Arc::clone(&h.0)
+    } else {
+        Arc::new(NativeToolExecutor)
+    }
+}
+
+/// Default executor exposing all registered tools directly.
+pub struct NativeToolExecutor;
+
+impl ToolExecutor for NativeToolExecutor {
+    fn name(&self) -> &str {
+        "native"
+    }
+
+    fn describe(&self, visible_tools: &[ToolSchema]) -> Vec<ToolSchema> {
+        visible_tools.to_vec()
+    }
+
+    fn execute_batch<'a>(
+        &'a self,
+        tools_svc: &'a ToolsService,
+        batch: Vec<ToolExecution>,
+    ) -> BoxFuture<'a, Vec<ToolExecutionResult>> {
+        Box::pin(async move { tools_svc.execute_batch(batch).await })
+    }
+}
+
+pub struct NativeToolExecutorPlugin;
+
+impl Plugin for NativeToolExecutorPlugin {
+    fn name(&self) -> &'static str {
+        "tool-executor-native"
+    }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let d = register_tool_executor(ctx, Arc::new(NativeToolExecutor));
+            ctx.fiber().add_disposer(d);
+            Ok(())
+        })
+    }
+}
+
 pub struct ToolsPlugin;
 
 impl Plugin for ToolsPlugin {

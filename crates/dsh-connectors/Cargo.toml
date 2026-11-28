@@ -1,0 +1,18 @@
+[package]
+name = "dsh-connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dsh-cordis.workspace = true
+dsh-skill.workspace = true
+dsh-system-prompt.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

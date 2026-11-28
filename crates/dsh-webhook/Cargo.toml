@@ -1,0 +1,30 @@
+[package]
+name = "dsh-webhook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+dsh-agent.workspace = true
+dsh-cordis.workspace = true
+dsh-credentials.workspace = true
+dsh-gateway.workspace = true
+dsh-llm.workspace = true
+dsh-session.workspace = true
+dsh-storage.workspace = true
+dsh-util.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

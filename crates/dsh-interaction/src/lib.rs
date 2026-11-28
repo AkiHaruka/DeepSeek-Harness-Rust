@@ -52,6 +52,12 @@ pub struct UserQuestionAskedEvent {
     pub questions: Vec<UserQuestionItem>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UserQuestionWaterfallRequest {
+    pub session_id: String,
+    pub questions: Vec<UserQuestionItem>,
+}
+
 pub struct UserQuestionsService {
     ctx: Context,
     pending: Mutex<HashMap<String, oneshot::Sender<Vec<UserQuestionAnswer>>>>,
@@ -73,6 +79,22 @@ impl UserQuestionsService {
         questions: Vec<UserQuestionItem>,
         timeout: Option<Duration>,
     ) -> anyhow::Result<Vec<UserQuestionAnswer>> {
+        let wf_req = UserQuestionWaterfallRequest {
+            session_id: session_id.to_string(),
+            questions: questions.clone(),
+        };
+        if let Some(answers) = self
+            .ctx
+            .waterfall::<UserQuestionWaterfallRequest, Option<Vec<UserQuestionAnswer>>, _>(
+                "user-questions/request",
+                wf_req,
+                |_| Box::pin(async { None }),
+            )
+            .await
+        {
+            return Ok(answers);
+        }
+
         let qid = format!("uq-{}", random_uuid());
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(qid.clone(), tx);

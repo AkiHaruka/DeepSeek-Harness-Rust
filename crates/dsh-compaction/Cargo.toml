@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 dsh-agent.workspace = true
+dsh-commands.workspace = true
 dsh-cordis.workspace = true
 dsh-llm.workspace = true
 dsh-session.workspace = true
+dsh-session-projection.workspace = true
 dsh-tools.workspace = true
 dsh-util.workspace = true
 anyhow.workspace = true

@@ -1,12 +1,15 @@
 //! Local filesystem service (`ctx.fs`), file manipulation tools (`read`, `write`, `edit`),
 //! and ripgrep-backed search tools (`glob`, `grep`).
 
+pub mod observation;
 pub mod tool_fs;
 pub mod tool_search;
+pub mod tool_str_replace;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dsh_attachment::AttachmentStore;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_sandbox::{
     SandboxExecutionPolicy, SandboxMode, SandboxPolicyService, WorkingDirectoryService,
@@ -16,8 +19,10 @@ use dsh_session::SessionStore;
 use dsh_util::SessionId;
 use serde_json::Value;
 
+pub use observation::{FsObservationError, FsObservationPolicyPlugin, FsObservationService};
 pub use tool_fs::{ToolFsConfig, ToolFsPlugin};
 pub use tool_search::{ToolFsSearchConfig, ToolFsSearchPlugin};
+pub use tool_str_replace::{StrReplaceEditorConfig, ToolStrReplaceEditorPlugin};
 
 /// Local filesystem capability (`ctx.fs`) bound to `WorkingDirectoryService`
 /// and `SandboxPolicyService`.
@@ -82,6 +87,30 @@ impl FsLocalService {
     pub fn check_write(&self, session_id: &SessionId, target: &Path) -> anyhow::Result<()> {
         let policy = self.policy_for(session_id);
         check_write_access(&policy, target).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    pub fn observe_path(&self, session_id: &SessionId, target: &Path) {
+        if let Some(obs) = self.ctx.get::<FsObservationService>() {
+            obs.record_path(session_id, target);
+        }
+    }
+
+    pub fn check_observed_write(
+        &self,
+        session_id: &SessionId,
+        target: &Path,
+        must_exist_prior: bool,
+    ) -> anyhow::Result<()> {
+        if let Some(obs) = self.ctx.get::<FsObservationService>() {
+            obs.verify_for_write(session_id, target, must_exist_prior)
+                .map_err(Into::into)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn attachment_store(&self) -> Option<Arc<AttachmentStore>> {
+        self.ctx.get::<AttachmentStore>()
     }
 }
 

@@ -1,6 +1,7 @@
 //! Profile composition, `cordis.patch.yml` patching, fail-loud `!!js` expression evaluation,
 //! and dependency-ordered plugin mounting aligned with `@deepseek-ai/dsh-app-boot`.
 
+pub mod config_editor;
 pub mod js_eval;
 pub mod patch;
 #[cfg(test)]
@@ -14,11 +15,12 @@ use dsh_cordis::{Context, Plugin};
 use dsh_util::resolve_dsh_home;
 use serde_json::Value;
 
+pub use config_editor::{ConfigEditorPlugin, ConfigEditorService};
 pub use js_eval::eval_js_value;
 pub use patch::{apply_patches, normalize_js_tags, parse_patch_yaml, EntryOptions, PatchOptions};
 
 /// Registry of statically compiled built-in Cordis plugins.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PluginRegistry {
     plugins: HashMap<String, Arc<dyn Plugin>>,
 }
@@ -48,6 +50,16 @@ impl PluginRegistry {
             }
             if let Some(api_short) = s.strip_prefix("api-")
                 && let Some(p) = self.plugins.get(api_short)
+            {
+                return Some(p);
+            }
+            if let Some(exp_short) = s.strip_prefix("experimental-")
+                && let Some(p) = self.plugins.get(exp_short)
+            {
+                return Some(p);
+            }
+            if let Some(host_short) = s.strip_prefix("host-")
+                && let Some(p) = self.plugins.get(host_short)
             {
                 return Some(p);
             }

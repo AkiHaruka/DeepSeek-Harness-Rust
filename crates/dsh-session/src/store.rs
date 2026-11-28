@@ -66,6 +66,10 @@ impl SessionStore {
         *self.persistence.write() = Some(backend);
     }
 
+    pub fn persistence(&self) -> Option<Arc<dyn SessionPersistence>> {
+        self.persistence.read().clone()
+    }
+
     pub fn create(&self, id: SessionId, meta: SessionHeaderMeta) -> anyhow::Result<Arc<Session>> {
         self.create_with_seed(id, meta, Vec::new())
     }

@@ -1,0 +1,22 @@
+[package]
+name = "dsh-worktree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dsh-cordis.workspace = true
+dsh-llm.workspace = true
+dsh-session.workspace = true
+dsh-tools.workspace = true
+dsh-util.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -44,6 +44,7 @@ struct InboxState {
 pub struct ReactLoopAgent {
     weak_self: Weak<Self>,
     ctx: Context,
+    scoped_ctx: Context,
     scope: ScopeId,
     session: Arc<Session>,
     selection: ModelSelection,
@@ -56,10 +57,15 @@ pub struct ReactLoopAgent {
 impl ReactLoopAgent {
     pub fn spawn(ctx: Context, session: Arc<Session>, selection: ModelSelection) -> Arc<Self> {
         let scope = ScopeId::next();
+        if let Some(parent_scope) = ctx.scope() {
+            let _ = ctx.event_bus().bind_scope_parent(scope, parent_scope);
+        }
+        let scoped_ctx = ctx.with_scope(scope);
         let last_turn = session.last_turn_number();
         Arc::new_cyclic(|weak| Self {
             weak_self: weak.clone(),
             ctx,
+            scoped_ctx,
             scope,
             session,
             selection,
@@ -185,11 +191,7 @@ impl ReactLoopAgent {
         let scoped_ctx = self.ctx.with_scope(self.scope);
         let mut step: u64 = 0;
         let mut pending_messages = initial_messages;
-        let mut system_sent = self
-            .session
-            .snapshot_events()
-            .iter()
-            .any(|e| matches!(e.payload, SessionEventData::SystemMessage { .. }));
+        let mut system_ever_sent = has_active_system_head(&self.session);
         let mut request_header_logged = false;
         let mut sticky_max_tokens = false;
 
@@ -240,7 +242,7 @@ impl ReactLoopAgent {
                 };
             }
 
-            let (entered, starts_series_from_prestep) = match pre {
+            let (entered, mut starts_series_from_prestep) = match pre {
                 PreStepDecision::Reject => break TurnEndReason::Blocked,
                 PreStepDecision::Enter {
                     messages,
@@ -323,9 +325,8 @@ impl ReactLoopAgent {
                 }
 
                 if first_attempt_in_step {
-                    if !system_sent {
-                        let sys_text = self
-                            .ctx
+                    if !has_active_system_head(&self.session) {
+                        let sys_text = scoped_ctx
                             .get::<SystemPromptService>()
                             .map(|sp| sp.assemble(&self.selection.model))
                             .unwrap_or_default();
@@ -339,7 +340,10 @@ impl ReactLoopAgent {
                             Some(SurfaceOp::append()),
                             None,
                         );
-                        system_sent = true;
+                        if system_ever_sent {
+                            starts_series_from_prestep = true;
+                        }
+                        system_ever_sent = true;
                     }
                     for um in &entered {
                         let _ = self.session.append(
@@ -351,8 +355,10 @@ impl ReactLoopAgent {
                     first_attempt_in_step = false;
                 }
 
-                let tools_svc = self.ctx.get::<ToolsService>();
-                let tool_schemas = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
+                let tools_svc = scoped_ctx.get::<ToolsService>();
+                let executor = dsh_tools::get_tool_executor(&scoped_ctx);
+                let visible_tools = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
+                let tool_schemas = executor.describe(&visible_tools);
 
                 let header = EpochHeader {
                     config: proposed_config.clone(),
@@ -453,7 +459,7 @@ impl ReactLoopAgent {
                     }
                 }
 
-                let llm = match self.ctx.get::<LlmRuntime>() {
+                let llm = match scoped_ctx.get::<LlmRuntime>() {
                     Some(l) => l,
                     None => {
                         let msg = "no LLM runtime available";
@@ -500,7 +506,7 @@ impl ReactLoopAgent {
                     .into_iter()
                     .map(RequestMessage::Durable)
                     .collect();
-                if let Some(sp) = self.ctx.get::<SystemPromptService>() {
+                if let Some(sp) = scoped_ctx.get::<SystemPromptService>() {
                     let dyn_ctx = sp.assemble_context(self.session.id());
                     if !dyn_ctx.is_empty() {
                         history.push(RequestMessage::Input(dsh_llm::RequestUserInput {
@@ -834,8 +840,12 @@ impl ReactLoopAgent {
                     });
                 }
 
-                let results = match self.ctx.get::<ToolsService>() {
-                    Some(svc) => svc.execute_batch(batch).await,
+                let results = match scoped_ctx.get::<ToolsService>() {
+                    Some(svc) => {
+                        dsh_tools::get_tool_executor(&scoped_ctx)
+                            .execute_batch(&svc, batch)
+                            .await
+                    }
                     None => batch
                         .into_iter()
                         .map(|e| {
@@ -1088,6 +1098,17 @@ impl Agent for ReactLoopAgent {
             }
         })
     }
+
+    fn agent_ctx(&self) -> Option<&Context> {
+        Some(&self.scoped_ctx)
+    }
+}
+
+fn has_active_system_head(session: &Session) -> bool {
+    session
+        .derive_messages()
+        .iter()
+        .any(|m| matches!(m, dsh_llm::Message::System(_)))
 }
 
 struct ReactLoopFactory {
@@ -1102,6 +1123,17 @@ impl AgentFactory for ReactLoopFactory {
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
         Box::pin(async move {
             Ok(ReactLoopAgent::spawn(self.ctx.clone(), session, selection) as Arc<dyn Agent>)
+        })
+    }
+
+    fn create_in_ctx<'a>(
+        &'a self,
+        ctx: &'a Context,
+        session: Arc<Session>,
+        selection: ModelSelection,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
+        Box::pin(async move {
+            Ok(ReactLoopAgent::spawn(ctx.clone(), session, selection) as Arc<dyn Agent>)
         })
     }
 }

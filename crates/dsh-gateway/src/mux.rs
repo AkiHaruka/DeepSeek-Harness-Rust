@@ -68,6 +68,21 @@ pub async fn handle_mux_socket(
     gateway: Arc<TypertGatewayService>,
     heartbeat_ms: u64,
 ) {
+    handle_mux_socket_for_principal(
+        socket,
+        gateway,
+        heartbeat_ms,
+        crate::remote_access::PeerPrincipal::Owner,
+    )
+    .await;
+}
+
+pub async fn handle_mux_socket_for_principal(
+    socket: WebSocket,
+    gateway: Arc<TypertGatewayService>,
+    heartbeat_ms: u64,
+    principal: crate::remote_access::PeerPrincipal,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOX_CAPACITY);
     let active_streams: Arc<Mutex<HashMap<String, CancellationToken>>> =
@@ -150,6 +165,20 @@ pub async fn handle_mux_socket(
                             .await;
                             continue;
                         }
+                        if let Some(ra) = gateway.remote_access()
+                            && let crate::remote_access::RemoteAccessDecision::Deny { reason } =
+                                ra.decide_rpc(&principal, &endpoint, &payload)
+                        {
+                            send_server_frame(
+                                &out_tx,
+                                &ServerMuxFrame::Error {
+                                    stream_id,
+                                    error: RpcFailure::new("remote-access/denied", reason),
+                                },
+                            )
+                            .await;
+                            continue;
+                        }
                         let Some(opener) = gateway.get_stream(&endpoint) else {
                             send_server_frame(
                                 &out_tx,
@@ -173,8 +202,25 @@ pub async fn handle_mux_socket(
                         let (item_tx, mut item_rx) = mpsc::unbounded_channel::<Value>();
                         let out_fwd = out_tx.clone();
                         let sid_fwd = stream_id.clone();
+                        let endpoint_fwd = endpoint.clone();
+                        let ra_fwd = gateway.remote_access();
+                        let principal_fwd = principal.clone();
                         let fwd_handle = tokio::spawn(async move {
                             while let Some(val) = item_rx.recv().await {
+                                if endpoint_fwd == "$events"
+                                    && let Some(ref ra) = ra_fwd
+                                    && val.get("type").and_then(|v| v.as_str()) == Some("emit")
+                                {
+                                    let ev_name =
+                                        val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                                    let ev_args = val.get("args").unwrap_or(&Value::Null);
+                                    if matches!(
+                                        ra.decide_event(&principal_fwd, ev_name, ev_args),
+                                        crate::remote_access::RemoteAccessDecision::Deny { .. }
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 send_server_frame(
                                     &out_fwd,
                                     &ServerMuxFrame::Item {
@@ -189,8 +235,15 @@ pub async fn handle_mux_socket(
                         let out_end = out_tx.clone();
                         let sid_end = stream_id.clone();
                         let streams_ref = Arc::clone(&active_streams);
+                        let principal_run = principal.clone();
+                        let endpoint_run = endpoint.clone();
                         tokio::spawn(async move {
-                            let res = opener(payload, item_tx, stream_cancel).await;
+                            let res = crate::remote_access::with_invocation(
+                                principal_run,
+                                endpoint_run,
+                                opener(payload, item_tx, stream_cancel),
+                            )
+                            .await;
                             // Wait for all buffered items to flush to `out_tx` BEFORE sending `End`/`Error`.
                             let _ = fwd_handle.await;
                             streams_ref.lock().remove(&sid_end);

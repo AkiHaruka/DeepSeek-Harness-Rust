@@ -1,0 +1,1451 @@
+#![forbid(unsafe_code)]
+//! Generic multi-protocol LLM adapter (`"llm-pi-ai"`) supporting:
+//! - OpenAI Chat Completions (`/chat/completions`)
+//! - OpenAI Responses API (`/responses`)
+//! - Anthropic Messages API (`/messages`)
+//!   aligned with `@deepseek-ai/dsh-llm-pi-ai`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use dsh_attachment::AttachmentStore;
+use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
+use dsh_credentials::CredentialsService;
+use dsh_llm::runtime::StreamResult;
+use dsh_llm::types::ContentBlockType;
+use dsh_llm::{
+    ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmModelContext,
+    LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, Message, RequestMessage,
+    ResolvedRetryPolicy, StreamChunk, SystemPromptUpdate, TokenUsage, ToolUpdate,
+};
+use dsh_util::ToolCallId;
+use futures::{Stream, StreamExt};
+use parking_lot::RwLock;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
+
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
+pub const DEFAULT_MAX_TOKENS: u32 = 128_000;
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProtocolKind {
+    #[serde(
+        rename = "openai-chat-completions",
+        alias = "open-ai-chat-completions",
+        alias = "openai-completions",
+        alias = "openai"
+    )]
+    OpenAiChatCompletions,
+    #[serde(rename = "openai-responses", alias = "open-ai-responses")]
+    OpenAiResponses,
+    #[serde(alias = "anthropic")]
+    AnthropicMessages,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiAiModelProfile {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    pub system_prompt_update: Option<SystemPromptUpdate>,
+    #[serde(default)]
+    pub tool_update: Option<ToolUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiAiProviderProfile {
+    #[serde(default, alias = "api")]
+    pub protocol: Option<ProtocolKind>,
+    #[serde(default, rename = "baseURL", alias = "baseUrl")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub credential: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub models: Vec<PiAiModelProfile>,
+    #[serde(default)]
+    pub stream_idle_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub default_context_window: Option<u64>,
+    #[serde(default)]
+    pub default_max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiAiConfig {
+    #[serde(default)]
+    pub providers: HashMap<String, PiAiProviderProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PiAiRequestHeadersInput {
+    pub provider: String,
+    pub model: String,
+    pub protocol: ProtocolKind,
+    pub headers: BTreeMap<String, String>,
+}
+
+struct PiAiRouteAdapter {
+    ctx: Context,
+    provider_id: String,
+    profile: PiAiProviderProfile,
+    client: Client,
+}
+
+fn builtin_route_defaults(provider_id: &str) -> Option<(ProtocolKind, &'static str)> {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Some((ProtocolKind::OpenAiChatCompletions, "https://openrouter.ai/api/v1")),
+        "openai" => Some((ProtocolKind::OpenAiChatCompletions, "https://api.openai.com/v1")),
+        "anthropic" => Some((ProtocolKind::AnthropicMessages, "https://api.anthropic.com")),
+        "deepseek" => Some((ProtocolKind::AnthropicMessages, "https://api.deepseek.com/anthropic")),
+        _ => None,
+    }
+}
+
+impl PiAiRouteAdapter {
+    fn resolved_protocol(&self) -> ProtocolKind {
+        self.profile
+            .protocol
+            .or_else(|| builtin_route_defaults(&self.provider_id).map(|(p, _)| p))
+            .unwrap_or(ProtocolKind::OpenAiChatCompletions)
+    }
+
+    fn resolved_base_url(&self) -> Result<String, LlmError> {
+        if let Some(ref b) = self.profile.base_url
+            && !b.trim().is_empty()
+        {
+            return Ok(b.trim().to_string());
+        }
+        if let Some((_, b)) = builtin_route_defaults(&self.provider_id) {
+            return Ok(b.to_string());
+        }
+        Err(LlmError::new(
+            format!(
+                "pi-ai provider {:?}: missing baseURL for custom route",
+                self.provider_id
+            ),
+            "CONFIGURATION_ERROR",
+        ))
+    }
+
+    fn resolve_api_key(&self) -> Result<Option<String>, LlmError> {
+        if let Some(ref k) = self.profile.api_key
+            && !k.trim().is_empty()
+        {
+            return Ok(Some(k.trim().to_string()));
+        }
+        let creds = self.ctx.get::<CredentialsService>();
+        if let Some(ref r) = self.profile.credential {
+            if let Some(ref c) = creds
+                && let Some(res) = c.resolve(r)
+                && !res.value.trim().is_empty()
+            {
+                return Ok(Some(res.value.trim().to_string()));
+            }
+            if let Ok(v) = std::env::var(r)
+                && !v.trim().is_empty()
+            {
+                return Ok(Some(v.trim().to_string()));
+            }
+            return Err(LlmError::new(
+                format!(
+                    "pi-ai provider {:?}: missing required credential {r:?}",
+                    self.provider_id
+                ),
+                "MISSING_CREDENTIAL",
+            ));
+        }
+        if let Some(ref env_name) = self.profile.api_key_env {
+            if let Some(ref c) = creds
+                && let Some(res) = c.resolve(env_name)
+                && !res.value.trim().is_empty()
+            {
+                return Ok(Some(res.value.trim().to_string()));
+            }
+            if let Ok(v) = std::env::var(env_name)
+                && !v.trim().is_empty()
+            {
+                return Ok(Some(v.trim().to_string()));
+            }
+            return Err(LlmError::new(
+                format!(
+                    "pi-ai provider {:?}: missing credential {env_name:?}",
+                    self.provider_id
+                ),
+                "MISSING_CREDENTIAL",
+            ));
+        }
+        Ok(None)
+    }
+
+    async fn prepare_headers(&self, model: &str, api_key: Option<&str>) -> Result<HeaderMap, LlmError> {
+        let protocol = self.resolved_protocol();
+        let mut raw = BTreeMap::new();
+        for (k, v) in &self.profile.headers {
+            raw.insert(k.to_lowercase(), v.clone());
+        }
+        if let Some(key) = api_key {
+            match protocol {
+                ProtocolKind::AnthropicMessages => {
+                    raw.entry("x-api-key".into()).or_insert_with(|| key.to_string());
+                }
+                ProtocolKind::OpenAiChatCompletions | ProtocolKind::OpenAiResponses => {
+                    raw.entry("authorization".into())
+                        .or_insert_with(|| format!("Bearer {key}"));
+                }
+            }
+        }
+        let wf = self
+            .ctx
+            .waterfall(
+                "llm-pi-ai/request-headers",
+                PiAiRequestHeadersInput {
+                    provider: self.provider_id.clone(),
+                    model: model.to_string(),
+                    protocol,
+                    headers: raw,
+                },
+                |inp| Box::pin(async move { inp }),
+            )
+            .await;
+
+        let mut hdrs = HeaderMap::new();
+        for (k, v) in wf.headers {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
+            {
+                hdrs.insert(hn, hv);
+            }
+        }
+        hdrs.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("text/event-stream"),
+        );
+        if protocol == ProtocolKind::AnthropicMessages {
+            hdrs.entry("anthropic-version")
+                .or_insert(HeaderValue::from_static("2023-06-01"));
+        }
+        Ok(hdrs)
+    }
+
+    fn endpoint_url(&self) -> Result<String, LlmError> {
+        let resolved_base = self.resolved_base_url()?;
+        let base = resolved_base.trim_end_matches('/');
+        let endpoint = match self.resolved_protocol() {
+            ProtocolKind::OpenAiChatCompletions => {
+                if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else {
+                    format!("{base}/chat/completions")
+                }
+            }
+            ProtocolKind::OpenAiResponses => {
+                if base.ends_with("/responses") {
+                    base.to_string()
+                } else {
+                    format!("{base}/responses")
+                }
+            }
+            ProtocolKind::AnthropicMessages => {
+                if base.ends_with("/messages") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
+        };
+        Ok(endpoint)
+    }
+
+    fn inline_image_base64(&self, att: &Value, remaining_budget: &mut usize) -> Option<(String, String)> {
+        let store = self.ctx.get::<AttachmentStore>()?;
+        let att_id = att
+            .get("attachmentId")
+            .or_else(|| att.get("id"))
+            .and_then(|v| v.as_str())?;
+        let media_type = att
+            .get("mediaType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("image/png")
+            .to_string();
+        let bytes = store.read_blob(att_id).ok()?;
+        let b64 = STANDARD.encode(bytes);
+        if b64.len() > *remaining_budget {
+            return None;
+        }
+        *remaining_budget -= b64.len();
+        Some((media_type, b64))
+    }
+
+    fn build_request_body(&self, opts: &GenerateOptions) -> Value {
+        let max_tokens = opts
+            .max_tokens
+            .or(self.profile.default_max_tokens)
+            .unwrap_or(DEFAULT_MAX_TOKENS);
+        let mut image_budget = self
+            .profile
+            .max_image_bytes
+            .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+
+        match self.resolved_protocol() {
+            ProtocolKind::OpenAiChatCompletions => {
+                let mut msgs = Vec::new();
+                if let Some(ref sys) = opts.system
+                    && !sys.trim().is_empty()
+                {
+                    msgs.push(json!({ "role": "system", "content": sys }));
+                }
+                for rm in &opts.messages {
+                    msgs.extend(self.serialize_openai_chat_message(rm, &mut image_budget));
+                }
+                let mut body = json!({
+                    "model": opts.model,
+                    "messages": msgs,
+                    "stream": true,
+                    "max_tokens": max_tokens,
+                    "stream_options": { "include_usage": true },
+                });
+                if let Some(t) = opts.temperature {
+                    body["temperature"] = json!(t);
+                }
+                if let Some(ref stop) = opts.stop {
+                    body["stop"] = json!(stop);
+                }
+                if let Some(ref eff) = opts.reasoning_effort
+                    && eff.as_str() != "off"
+                {
+                    body["reasoning_effort"] = json!(eff.as_str());
+                }
+                if let Some(ref tools) = opts.tools
+                    && !tools.is_empty()
+                {
+                    body["tools"] = Value::Array(
+                        tools
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": t.name,
+                                        "description": t.description,
+                                        "parameters": t.parameters,
+                                    }
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                body
+            }
+            ProtocolKind::OpenAiResponses => {
+                let mut input_items = Vec::new();
+                for rm in &opts.messages {
+                    input_items.extend(self.serialize_openai_responses_items(rm, &mut image_budget));
+                }
+                let mut body = json!({
+                    "model": opts.model,
+                    "input": input_items,
+                    "stream": true,
+                    "max_output_tokens": max_tokens,
+                });
+                if let Some(ref sys) = opts.system
+                    && !sys.trim().is_empty()
+                {
+                    body["instructions"] = json!(sys);
+                }
+                if let Some(t) = opts.temperature {
+                    body["temperature"] = json!(t);
+                }
+                if let Some(ref eff) = opts.reasoning_effort
+                    && eff.as_str() != "off"
+                {
+                    body["reasoning"] = json!({ "effort": eff.as_str() });
+                }
+                if let Some(ref tools) = opts.tools
+                    && !tools.is_empty()
+                {
+                    body["tools"] = Value::Array(
+                        tools
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "type": "function",
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "parameters": t.parameters,
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                body
+            }
+            ProtocolKind::AnthropicMessages => {
+                let mut msgs = Vec::new();
+                for rm in &opts.messages {
+                    msgs.extend(self.serialize_anthropic_messages(rm, &mut image_budget));
+                }
+                let mut body = json!({
+                    "model": opts.model,
+                    "messages": msgs,
+                    "stream": true,
+                    "max_tokens": max_tokens,
+                });
+                if let Some(ref sys) = opts.system
+                    && !sys.trim().is_empty()
+                {
+                    body["system"] = json!(sys);
+                }
+                if let Some(t) = opts.temperature {
+                    body["temperature"] = json!(t);
+                }
+                if let Some(ref stop) = opts.stop {
+                    body["stop_sequences"] = json!(stop);
+                }
+                if let Some(ref tools) = opts.tools
+                    && !tools.is_empty()
+                {
+                    body["tools"] = Value::Array(
+                        tools
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "input_schema": t.parameters,
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                body
+            }
+        }
+    }
+
+    fn serialize_openai_chat_message(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+        match rm {
+            RequestMessage::Durable(Message::System(s)) => {
+                vec![json!({ "role": "system", "content": extract_text(&s.content) })]
+            }
+            RequestMessage::Durable(Message::Developer(d)) => {
+                vec![json!({ "role": "developer", "content": extract_text(&d.content) })]
+            }
+            RequestMessage::Durable(Message::Tool(tr)) => {
+                vec![json!({
+                    "role": "tool",
+                    "tool_call_id": tr.tool_call_id.as_str(),
+                    "content": extract_text(&tr.content),
+                })]
+            }
+            RequestMessage::Durable(Message::Assistant(a)) => {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut tool_calls = Vec::new();
+                for b in &a.content {
+                    match b {
+                        ContentBlock::Text { text: t } => text.push_str(t),
+                        ContentBlock::Reasoning { text: r } => reasoning.push_str(r),
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => tool_calls.push(json!({
+                            "id": id.as_str(),
+                            "type": "function",
+                            "function": { "name": name, "arguments": arguments },
+                        })),
+                        _ => {}
+                    }
+                }
+                let mut obj = Map::new();
+                obj.insert("role".into(), json!("assistant"));
+                if text.is_empty() && !tool_calls.is_empty() {
+                    obj.insert("content".into(), Value::Null);
+                } else {
+                    obj.insert("content".into(), json!(text));
+                }
+                if !reasoning.is_empty() {
+                    obj.insert("reasoning_content".into(), json!(reasoning));
+                }
+                if !tool_calls.is_empty() {
+                    obj.insert("tool_calls".into(), Value::Array(tool_calls));
+                }
+                vec![Value::Object(obj)]
+            }
+            RequestMessage::Durable(Message::User(u)) => {
+                vec![json!({
+                    "role": "user",
+                    "content": self.openai_user_parts(&u.content, img_budget),
+                })]
+            }
+            RequestMessage::Input(i) => {
+                vec![json!({
+                    "role": i.role,
+                    "content": self.openai_user_parts(&i.content, img_budget),
+                })]
+            }
+        }
+    }
+
+    fn openai_user_parts(&self, content: &[ContentBlock], img_budget: &mut usize) -> Value {
+        let mut parts = Vec::new();
+        for b in content {
+            match b {
+                ContentBlock::Text { text } => {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                ContentBlock::Image {
+                    attachment,
+                    offloaded,
+                } => {
+                    if *offloaded == Some(true) {
+                        parts.push(json!({ "type": "text", "text": "[image omitted]" }));
+                    } else if let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget) {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if parts.len() == 1
+            && parts[0].get("type").and_then(|v| v.as_str()) == Some("text")
+        {
+            return parts[0].get("text").cloned().unwrap_or(json!(""));
+        }
+        Value::Array(parts)
+    }
+
+    fn serialize_openai_responses_items(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+        match rm {
+            RequestMessage::Durable(Message::Tool(tr)) => {
+                vec![json!({
+                    "type": "function_call_output",
+                    "call_id": tr.tool_call_id.as_str(),
+                    "output": extract_text(&tr.content),
+                })]
+            }
+            RequestMessage::Durable(Message::Assistant(a)) => {
+                let mut items = Vec::new();
+                let mut text = String::new();
+                for b in &a.content {
+                    match b {
+                        ContentBlock::Text { text: t } => text.push_str(t),
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => items.push(json!({
+                            "type": "function_call",
+                            "call_id": id.as_str(),
+                            "name": name,
+                            "arguments": arguments,
+                        })),
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() {
+                    items.insert(0, json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    }));
+                }
+                items
+            }
+            other => {
+                let role = other.role();
+                let mut parts = Vec::new();
+                for b in other.content() {
+                    if let ContentBlock::Text { text } = b {
+                        parts.push(json!({ "type": "input_text", "text": text }));
+                    } else if let ContentBlock::Image {
+                        attachment,
+                        offloaded,
+                    } = b
+                        && *offloaded != Some(true)
+                        && let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget)
+                    {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{mime};base64,{b64}")
+                        }));
+                    }
+                }
+                vec![json!({ "type": "message", "role": role, "content": parts })]
+            }
+        }
+    }
+
+    fn serialize_anthropic_messages(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+        match rm {
+            RequestMessage::Durable(Message::System(_)) => Vec::new(),
+            RequestMessage::Durable(Message::Developer(d)) => vec![json!({
+                "role": "user",
+                "content": [{ "type": "text", "text": extract_text(&d.content) }],
+            })],
+            RequestMessage::Durable(Message::Tool(tr)) => vec![json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": tr.tool_call_id.as_str(),
+                    "content": extract_text(&tr.content),
+                    "is_error": tr.is_error.unwrap_or(false),
+                }],
+            })],
+            RequestMessage::Durable(Message::Assistant(a)) => {
+                let mut blocks = Vec::new();
+                for b in &a.content {
+                    match b {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            let input: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": id.as_str(),
+                                "name": name,
+                                "input": input,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                vec![json!({ "role": "assistant", "content": blocks })]
+            }
+            other => {
+                let mut blocks = Vec::new();
+                for b in other.content() {
+                    if let ContentBlock::Text { text } = b {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    } else if let ContentBlock::Image {
+                        attachment,
+                        offloaded,
+                    } = b
+                        && *offloaded != Some(true)
+                        && let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget)
+                    {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": mime, "data": b64 },
+                        }));
+                    }
+                }
+                vec![json!({ "role": "user", "content": blocks })]
+            }
+        }
+    }
+}
+
+fn extract_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl LlmAdapter for PiAiRouteAdapter {
+    fn info(&self) -> LlmProviderInfo {
+        LlmProviderInfo {
+            id: self.provider_id.clone(),
+            name: self
+                .profile
+                .display_name
+                .clone()
+                .unwrap_or_else(|| self.provider_id.clone()),
+        }
+    }
+
+    fn retry_policy(&self) -> Option<ResolvedRetryPolicy> {
+        Some(ResolvedRetryPolicy::default())
+    }
+
+    fn list_models<'a>(&'a self) -> BoxFuture<'a, Result<Vec<LlmModelInfo>, LlmError>> {
+        Box::pin(async move {
+            let _ = self.resolve_api_key()?;
+            Ok(self
+                .profile
+                .models
+                .iter()
+                .map(|m| LlmModelInfo {
+                    provider: self.provider_id.clone(),
+                    id: m.id.clone(),
+                    name: m.name.clone().unwrap_or_else(|| m.id.clone()),
+                    description: m.description.clone(),
+                    input_modalities: Some(
+                        m.input_modalities
+                            .clone()
+                            .unwrap_or_else(|| vec!["text".into()]),
+                    ),
+                })
+                .collect())
+        })
+    }
+
+    fn resolve_model<'a>(
+        &'a self,
+        model: &'a str,
+    ) -> BoxFuture<'a, Result<LlmResolvedModelInfo, LlmError>> {
+        let model_id = model.to_string();
+        Box::pin(async move {
+            let found = self.profile.models.iter().find(|m| m.id == model_id);
+            Ok(LlmResolvedModelInfo {
+                provider: self.provider_id.clone(),
+                id: model_id.clone(),
+                name: found
+                    .and_then(|m| m.name.clone())
+                    .unwrap_or(model_id),
+                context: Some(LlmModelContext {
+                    context_window: found
+                        .and_then(|m| m.context_window)
+                        .or(self.profile.default_context_window)
+                        .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                }),
+                default_max_tokens: Some(
+                    found
+                        .and_then(|m| m.max_tokens)
+                        .or(self.profile.default_max_tokens)
+                        .unwrap_or(DEFAULT_MAX_TOKENS),
+                ),
+                system_prompt_update: found.and_then(|m| m.system_prompt_update),
+                tool_update: found.and_then(|m| m.tool_update),
+            })
+        })
+    }
+
+    fn stream<'a>(&'a self, options: GenerateOptions) -> BoxFuture<'a, StreamResult> {
+        Box::pin(async move {
+            let api_key = self.resolve_api_key()?;
+            let headers = self
+                .prepare_headers(&options.model, api_key.as_deref())
+                .await?;
+            let url = self.endpoint_url()?;
+            let body = self.build_request_body(&options);
+            let cancel = options.cancel.clone();
+            let protocol = self.resolved_protocol();
+            let idle_ms = self
+                .profile
+                .stream_idle_timeout_ms
+                .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+
+            let req = self.client.post(&url).headers(headers).json(&body);
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(LlmError::new("pi-ai request aborted", "ABORTED"));
+                }
+                res = req.send() => {
+                    res.map_err(|e| LlmError::new(format!("pi-ai HTTP failed: {e}"), "TRANSPORT"))?
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                let err_code = match code {
+                    401 | 403 => "AUTH",
+                    429 => "RATE_LIMIT",
+                    400 | 413 => "INVALID_REQUEST",
+                    500..=599 => "SERVER",
+                    _ => "PROVIDER_ERROR",
+                };
+                return Err(LlmError {
+                    code: err_code.to_string(),
+                    message: format!("pi-ai HTTP {code}: {txt}"),
+                    status: Some(code),
+                    provider_retry_after_ms: None,
+                    request_id: None,
+                });
+            }
+
+            let byte_stream = resp.bytes_stream().map(|r| {
+                r.map_err(|e| LlmError::new(format!("pi-ai stream read error: {e}"), "TRANSPORT"))
+            });
+            Ok(spawn_sse_translator(protocol, byte_stream, cancel, idle_ms))
+        })
+    }
+}
+
+fn spawn_sse_translator<S>(
+    protocol: ProtocolKind,
+    mut byte_stream: S,
+    cancel: tokio_util::sync::CancellationToken,
+    idle_ms: u64,
+) -> Pin<Box<dyn Stream<Item = Result<StreamChunk, LlmError>> + Send>>
+where
+    S: Stream<Item = Result<bytes::Bytes, LlmError>> + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::unbounded_channel::<Result<StreamChunk, LlmError>>();
+    tokio::spawn(async move {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut text_started = false;
+        let mut reasoning_started = false;
+        let mut tool_calls: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut next_block_idx = 0usize;
+        let mut text_block_idx = 0usize;
+        let mut reasoning_block_idx = 0usize;
+        let mut finish_reason: Option<FinishReason> = None;
+
+        loop {
+            let chunk_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = tx.send(Err(LlmError::new("pi-ai stream aborted", "ABORTED")));
+                    return;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(idle_ms)) => {
+                    let _ = tx.send(Err(LlmError::new("pi-ai stream idle timeout", "TIMEOUT")));
+                    return;
+                }
+                next = byte_stream.next() => next,
+            };
+
+            let Some(item) = chunk_res else {
+                break;
+            };
+            let bytes = match item {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            buf.extend_from_slice(&bytes);
+
+            while let Some(pos) = find_sse_event_boundary(&buf) {
+                let raw_frame = buf.drain(..pos.0).collect::<Vec<u8>>();
+                buf.drain(..pos.1);
+                let frame_str = String::from_utf8_lossy(&raw_frame);
+                let mut event_name: Option<String> = None;
+                let mut data_lines = Vec::new();
+                for line in frame_str.lines() {
+                    let l = line.trim_end_matches('\r');
+                    if let Some(ev) = l.strip_prefix("event:") {
+                        event_name = Some(ev.trim().to_string());
+                    } else if let Some(d) = l.strip_prefix("data:") {
+                        data_lines.push(d.trim_start());
+                    }
+                }
+                if data_lines.is_empty() {
+                    continue;
+                }
+                let data_str = data_lines.join("\n");
+                if data_str == "[DONE]" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&data_str) else {
+                    continue;
+                };
+
+                match protocol {
+                    ProtocolKind::OpenAiChatCompletions => {
+                        if let Some(usage) = val.get("usage")
+                            && usage.is_object()
+                        {
+                            let _ = tx.send(Ok(StreamChunk::Usage {
+                                usage: TokenUsage {
+                                    input_tokens: usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    output_tokens: usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    total_tokens: usage.get("total_tokens").and_then(|v| v.as_u64()),
+                                    cache_read_tokens: None,
+                                    cache_write_tokens: None,
+                                    reasoning_tokens: None,
+                                },
+                            }));
+                        }
+                        if let Some(choices) = val.get("choices").and_then(|v| v.as_array())
+                            && let Some(c0) = choices.first()
+                        {
+                            if let Some(delta) = c0.get("delta") {
+                                if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                                    && !r.is_empty()
+                                {
+                                    if !reasoning_started {
+                                        reasoning_started = true;
+                                        reasoning_block_idx = next_block_idx;
+                                        next_block_idx += 1;
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: reasoning_block_idx,
+                                            block_type: ContentBlockType::Reasoning,
+                                        }));
+                                    }
+                                    let _ = tx.send(Ok(StreamChunk::ReasoningDelta {
+                                        index: reasoning_block_idx,
+                                        text: r.to_string(),
+                                    }));
+                                }
+                                if let Some(t) = delta.get("content").and_then(|v| v.as_str())
+                                    && !t.is_empty()
+                                {
+                                    if !text_started {
+                                        text_started = true;
+                                        text_block_idx = next_block_idx;
+                                        next_block_idx += 1;
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: text_block_idx,
+                                            block_type: ContentBlockType::Text,
+                                        }));
+                                    }
+                                    let _ = tx.send(Ok(StreamChunk::TextDelta {
+                                        index: text_block_idx,
+                                        text: t.to_string(),
+                                    }));
+                                }
+                                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                                    for tc in tcs {
+                                        let tc_idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                        let entry = tool_calls.entry(tc_idx).or_insert_with(|| {
+                                            let bidx = next_block_idx;
+                                            next_block_idx += 1;
+                                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+                                            let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                                index: bidx,
+                                                block_type: ContentBlockType::ToolCall,
+                                            }));
+                                            (id, String::new(), bidx.to_string())
+                                        });
+                                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                            entry.0 = id.to_string();
+                                        }
+                                        if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) {
+                                            entry.1 = name.to_string();
+                                        }
+                                        let delta_args = tc
+                                            .get("function")
+                                            .and_then(|f| f.get("arguments"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        if let Ok(bidx) = entry.2.parse::<usize>() {
+                                            let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
+                                                index: bidx,
+                                                id: ToolCallId::new(entry.0.clone()),
+                                                name: if entry.1.is_empty() { None } else { Some(entry.1.clone()) },
+                                                arguments_delta: delta_args.to_string(),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(fr) = c0.get("finish_reason").and_then(|v| v.as_str()) {
+                                finish_reason = Some(match fr {
+                                    "tool_calls" => FinishReason::ToolCalls,
+                                    "length" => FinishReason::MaxTokens,
+                                    _ => FinishReason::Stop,
+                                });
+                            }
+                        }
+                    }
+                    ProtocolKind::OpenAiResponses => {
+                        let ev_type = event_name
+                            .as_deref()
+                            .or_else(|| val.get("type").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        match ev_type {
+                            "response.output_text.delta" => {
+                                if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                                    if !text_started {
+                                        text_started = true;
+                                        text_block_idx = next_block_idx;
+                                        next_block_idx += 1;
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: text_block_idx,
+                                            block_type: ContentBlockType::Text,
+                                        }));
+                                    }
+                                    let _ = tx.send(Ok(StreamChunk::TextDelta {
+                                        index: text_block_idx,
+                                        text: d.to_string(),
+                                    }));
+                                }
+                            }
+                            "response.reasoning_summary_text.delta" => {
+                                if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                                    if !reasoning_started {
+                                        reasoning_started = true;
+                                        reasoning_block_idx = next_block_idx;
+                                        next_block_idx += 1;
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: reasoning_block_idx,
+                                            block_type: ContentBlockType::Reasoning,
+                                        }));
+                                    }
+                                    let _ = tx.send(Ok(StreamChunk::ReasoningDelta {
+                                        index: reasoning_block_idx,
+                                        text: d.to_string(),
+                                    }));
+                                }
+                            }
+                            "response.output_item.added" => {
+                                if let Some(item) = val.get("item")
+                                    && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                                {
+                                    let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                    let bidx = next_block_idx;
+                                    next_block_idx += 1;
+                                    let cid = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+                                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    tool_calls.insert(out_idx, (cid.clone(), name.clone(), bidx.to_string()));
+                                    let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                        index: bidx,
+                                        block_type: ContentBlockType::ToolCall,
+                                    }));
+                                    let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
+                                        index: bidx,
+                                        id: ToolCallId::new(cid),
+                                        name: Some(name),
+                                        arguments_delta: String::new(),
+                                    }));
+                                }
+                            }
+                            "response.function_call_arguments.delta" => {
+                                let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let d = val.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some((cid, name, bidx_s)) = tool_calls.get(&out_idx)
+                                    && let Ok(bidx) = bidx_s.parse::<usize>()
+                                {
+                                    let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
+                                        index: bidx,
+                                        id: ToolCallId::new(cid.clone()),
+                                        name: Some(name.clone()),
+                                        arguments_delta: d.to_string(),
+                                    }));
+                                }
+                            }
+                            "response.completed" => {
+                                if let Some(u) = val.get("response").and_then(|r| r.get("usage")) {
+                                    let _ = tx.send(Ok(StreamChunk::Usage {
+                                        usage: TokenUsage {
+                                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                            total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()),
+                                            cache_read_tokens: None,
+                                            cache_write_tokens: None,
+                                            reasoning_tokens: None,
+                                        },
+                                    }));
+                                }
+                                finish_reason = Some(if tool_calls.is_empty() {
+                                    FinishReason::Stop
+                                } else {
+                                    FinishReason::ToolCalls
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    ProtocolKind::AnthropicMessages => {
+                        let ev_type = event_name
+                            .as_deref()
+                            .or_else(|| val.get("type").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        match ev_type {
+                            "content_block_start" => {
+                                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let cb = val.get("content_block").unwrap_or(&Value::Null);
+                                match cb.get("type").and_then(|v| v.as_str()) {
+                                    Some("thinking") => {
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: idx,
+                                            block_type: ContentBlockType::Reasoning,
+                                        }));
+                                    }
+                                    Some("tool_use") => {
+                                        let cid = cb.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+                                        let name = cb.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        tool_calls.insert(idx, (cid.clone(), name.clone(), idx.to_string()));
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: idx,
+                                            block_type: ContentBlockType::ToolCall,
+                                        }));
+                                        let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
+                                            index: idx,
+                                            id: ToolCallId::new(cid),
+                                            name: Some(name),
+                                            arguments_delta: String::new(),
+                                        }));
+                                    }
+                                    _ => {
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: idx,
+                                            block_type: ContentBlockType::Text,
+                                        }));
+                                    }
+                                }
+                            }
+                            "content_block_delta" => {
+                                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let d = val.get("delta").unwrap_or(&Value::Null);
+                                match d.get("type").and_then(|v| v.as_str()) {
+                                    Some("text_delta") => {
+                                        if let Some(t) = d.get("text").and_then(|v| v.as_str()) {
+                                            let _ = tx.send(Ok(StreamChunk::TextDelta {
+                                                index: idx,
+                                                text: t.to_string(),
+                                            }));
+                                        }
+                                    }
+                                    Some("thinking_delta") => {
+                                        if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
+                                            let _ = tx.send(Ok(StreamChunk::ReasoningDelta {
+                                                index: idx,
+                                                text: t.to_string(),
+                                            }));
+                                        }
+                                    }
+                                    Some("input_json_delta") => {
+                                        if let Some(pj) = d.get("partial_json").and_then(|v| v.as_str())
+                                            && let Some((cid, name, _)) = tool_calls.get(&idx)
+                                        {
+                                            let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
+                                                index: idx,
+                                                id: ToolCallId::new(cid.clone()),
+                                                name: Some(name.clone()),
+                                                arguments_delta: pj.to_string(),
+                                            }));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            "message_delta" => {
+                                if let Some(u) = val.get("usage") {
+                                    let _ = tx.send(Ok(StreamChunk::Usage {
+                                        usage: TokenUsage {
+                                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                            total_tokens: None,
+                                            cache_read_tokens: None,
+                                            cache_write_tokens: None,
+                                            reasoning_tokens: None,
+                                        },
+                                    }));
+                                }
+                                if let Some(sr) = val
+                                    .get("delta")
+                                    .and_then(|d| d.get("stop_reason"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    finish_reason = Some(match sr {
+                                        "tool_use" => FinishReason::ToolCalls,
+                                        "max_tokens" => FinishReason::MaxTokens,
+                                        _ => FinishReason::Stop,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = tx.send(Ok(StreamChunk::Finish {
+            reason: finish_reason.unwrap_or({
+                if tool_calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                }
+            }),
+            replay_state: None,
+        }));
+    });
+
+    Box::pin(tokio_stream_from_rx(rx))
+}
+
+fn tokio_stream_from_rx(
+    mut rx: mpsc::UnboundedReceiver<Result<StreamChunk, LlmError>>,
+) -> impl Stream<Item = Result<StreamChunk, LlmError>> {
+    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..buf.len() {
+        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, 4));
+        }
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+            return Some((i, 2));
+        }
+    }
+    None
+}
+
+/// Multi-provider `llm-pi-ai` plugin registering every configured route on `ctx.llm`.
+pub struct LlmPiAiPlugin;
+
+impl Plugin for LlmPiAiPlugin {
+    fn name(&self) -> &'static str {
+        "llm-pi-ai"
+    }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["llm"]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let cfg: PiAiConfig = if config.is_null() {
+                PiAiConfig::default()
+            } else {
+                serde_json::from_value(config)?
+            };
+            let runtime = ctx
+                .get::<LlmRuntime>()
+                .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
+
+            let disposers: Arc<RwLock<Vec<Disposer>>> = Arc::new(RwLock::new(Vec::new()));
+            let client = Client::new();
+            for (provider_id, profile) in cfg.providers {
+                let adapter = Arc::new(PiAiRouteAdapter {
+                    ctx: ctx.clone(),
+                    provider_id,
+                    profile,
+                    client: client.clone(),
+                });
+                let d = runtime.register_adapter(adapter)?;
+                disposers.write().push(d);
+            }
+            ctx.fiber().add_disposer(Disposer::new(move || {
+                for d in disposers.write().drain(..) {
+                    d.dispose();
+                }
+            }));
+            Ok(())
+        })
+    }
+}
+
+pub fn subscribe_request_headers<F>(ctx: &Context, f: F) -> Disposer
+where
+    F: Fn(&PiAiRequestHeadersInput, BTreeMap<String, String>) -> BTreeMap<String, String>
+        + Send
+        + Sync
+        + 'static,
+{
+    let handler = Arc::new(f);
+    ctx.on_waterfall::<PiAiRequestHeadersInput, PiAiRequestHeadersInput, _>(
+        "llm-pi-ai/request-headers",
+        EventOptions::default(),
+        move |mut input, next| {
+            let h = Arc::clone(&handler);
+            Box::pin(async move {
+                let hdrs = std::mem::take(&mut input.headers);
+                let next_hdrs = h(&input, hdrs);
+                input.headers = next_hdrs;
+                next(input).await
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use axum::{body::Body, response::IntoResponse, Router};
+    use dsh_llm::RequestUserInput;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn streams_openai_chat_completions_responses_and_anthropic_protocols() {
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hi openai\"}}]}\n\n",
+                        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], Body::from(sse))
+                        .into_response()
+                }),
+            )
+            .route(
+                "/responses",
+                post(|| async {
+                    let sse = concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi responses\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                    );
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], Body::from(sse))
+                        .into_response()
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|| async {
+                    let sse = concat!(
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi anthropic\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n"
+                    );
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], Body::from(sse))
+                        .into_response()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "providers": {
+                        "openai": {
+                            "protocol": "openai-chat-completions",
+                            "baseURL": base,
+                            "apiKey": "sk-oai",
+                            "models": [{ "id": "gpt-4o" }]
+                        },
+                        "openai-resp": {
+                            "protocol": "openai-responses",
+                            "baseURL": base,
+                            "apiKey": "sk-resp",
+                            "models": [{ "id": "o3" }]
+                        },
+                        "anthropic": {
+                            "protocol": "anthropic-messages",
+                            "baseURL": base,
+                            "apiKey": "sk-ant",
+                            "models": [{ "id": "claude-sonnet" }]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        for (prov, model, expected) in [
+            ("openai", "gpt-4o", "hi openai"),
+            ("openai-resp", "o3", "hi responses"),
+            ("anthropic", "claude-sonnet", "hi anthropic"),
+        ] {
+            let mut stream = llm
+                .stream(GenerateOptions {
+                    provider: prov.into(),
+                    model: model.into(),
+                    reasoning_effort: None,
+                    messages: vec![RequestMessage::Input(RequestUserInput {
+                        role: "user".into(),
+                        content: vec![ContentBlock::Text { text: "yo".into() }],
+                    })],
+                    system: None,
+                    tools: None,
+                    tool_history: None,
+                    temperature: None,
+                    max_tokens: None,
+                    stop: None,
+                    cancel: CancellationToken::new(),
+                    session_id: None,
+                    purpose: None,
+                })
+                .await
+                .unwrap();
+
+            let mut acc = String::new();
+            while let Some(chunk) = stream.next().await {
+                if let StreamChunk::TextDelta { text, .. } = chunk.unwrap() {
+                    acc.push_str(&text);
+                }
+            }
+            assert_eq!(acc, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_upstream_api_field_and_builtin_catalog_route_defaults() {
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "providers": {
+                        "openrouter": {
+                            "apiKeyEnv": "OPENROUTER_API_KEY",
+                            "models": [{ "id": "inclusionai/ling-3.0-flash", "contextWindow": 1000000 }]
+                        },
+                        "openrouter1": {
+                            "api": "openai-responses",
+                            "baseURL": "https://openrouter.ai/api",
+                            "apiKeyEnv": "OPENROUTER1_API_KEY",
+                            "models": [{ "id": "stealth/ox-alpha" }]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        let resolved = llm.resolve_model("openrouter", "inclusionai/ling-3.0-flash").await.unwrap();
+        assert_eq!(resolved.context.unwrap().context_window, 1_000_000);
+    }
+}

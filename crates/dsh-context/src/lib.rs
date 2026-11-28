@@ -1,5 +1,32 @@
 //! Workspace instruction loader (`agent-instructions`), durable task list
-//! (`tool-todo`), and plan mode (`plan-mode`).
+//! (`tool-todo`), plan mode (`plan-mode`), and Phase 6C context & session
+//! metadata plugins (`time-context`, `file-reference-local`, `session-reference`,
+//! `tmux-context`, `session-title`, `session-stats`, `session-turn-outline`,
+//! `tool-session-control`).
+
+pub mod file_reference;
+pub mod session_meta;
+pub mod session_reference;
+pub mod time_context;
+pub mod tmux_context;
+
+pub use file_reference::{
+    FileReferenceCandidate, FileReferenceConfig, FileReferenceLocalPlugin, FileReferenceService,
+    FILE_REFERENCE_PROMPT,
+};
+pub use session_meta::{
+    fallback_session_title, normalize_session_title, truncate_title_utf8, SessionStatsPlugin,
+    SessionStatsProjection, SessionTitleConfig, SessionTitlePlugin, SessionTitleService,
+    SessionTurnOutlinePlugin, ToolSessionControlPlugin, TurnOutlineEntry,
+};
+pub use session_reference::{
+    decode_session_reference_uri, encode_session_reference_uri, format_session_reference_mention,
+    parse_session_reference_text, ParsedSessionReferenceText, SessionReferenceInput,
+    SessionReferencePlugin, SessionReferenceService, SessionReferenceSnapshot,
+    SESSION_REFERENCE_SCHEME,
+};
+pub use time_context::{format_elapsed_duration, TimeContextConfig, TimeContextPlugin};
+pub use tmux_context::{TmuxContextConfig, TmuxContextInfo, TmuxContextPlugin};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -322,10 +349,8 @@ pub fn fold_session_todos(session: &dsh_session::Session) -> Option<Vec<TodoItem
             SessionEventData::TurnStart { .. } => {
                 current = None;
             }
-            SessionEventData::KnownOpaque { event_type, data } if event_type == "todo/write" => {
-                if let Some(raw) = data.get("todos")
-                    && let Ok(parsed) = serde_json::from_value::<Vec<TodoItem>>(raw.clone())
-                {
+            SessionEventData::TodoWrite { todos } => {
+                if let Ok(parsed) = serde_json::from_value::<Vec<TodoItem>>(todos.clone()) {
                     current = Some(parsed);
                 }
             }
@@ -448,9 +473,8 @@ impl ToolDefinition for TodoWriteTool {
                 .and_then(|s| s.get(&exec.session_id))
             {
                 let _ = session.append(
-                    SessionEventData::KnownOpaque {
-                        event_type: "todo/write".into(),
-                        data: json!({ "todos": items }),
+                    SessionEventData::TodoWrite {
+                        todos: json!(items),
                     },
                     None,
                     None,
@@ -514,11 +538,8 @@ impl PlanModeController {
         };
         let mut active = false;
         for ev in session.snapshot_events() {
-            if let SessionEventData::KnownOpaque { event_type, data } = &ev.payload
-                && event_type == "plan/mode"
-                && let Some(a) = data.get("active").and_then(|v| v.as_bool())
-            {
-                active = a;
+            if let SessionEventData::PlanMode { active: a } = &ev.payload {
+                active = *a;
             }
         }
         active
@@ -531,10 +552,7 @@ impl PlanModeController {
             .and_then(|s| s.get(session_id))
             .ok_or_else(|| anyhow::anyhow!("session not found: {}", session_id.as_str()))?;
         session.append(
-            SessionEventData::KnownOpaque {
-                event_type: "plan/mode".into(),
-                data: json!({ "active": active }),
-            },
+            SessionEventData::PlanMode { active },
             None,
             None,
         )?;
@@ -782,6 +800,292 @@ mod tests {
         assert_eq!(folded[0].content, "Run cargo test");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave6c_context_references_time_titles_stats_and_session_control() {
+        use dsh_agent::{
+            Agent, AgentFactory, AgentPlugin, AgentRegistry, AgentStatus, InboxTarget,
+            ModelSelection,
+        };
+        use dsh_commands::CommandsPlugin;
+        use dsh_llm::assistant_stream::AssistantStreamRecord;
+        use dsh_llm::{create_assistant_message, create_tool_result_message, StreamChunk, TokenUsage};
+        use dsh_session::{AgentCancelCause, TurnEndReason};
+        use dsh_session_projection::{SessionProjectionPlugin, SessionProjectionRegistry};
+        use dsh_system_prompt::SystemPromptPlugin;
+
+        struct StubAgent {
+            id: SessionId,
+            sess: Arc<dsh_session::Session>,
+            inbox: parking_lot::Mutex<Vec<dsh_llm::UserMessage>>,
+        }
+        impl Agent for StubAgent {
+            fn id(&self) -> &SessionId {
+                &self.id
+            }
+            fn session(&self) -> &Arc<dsh_session::Session> {
+                &self.sess
+            }
+            fn status(&self) -> AgentStatus {
+                AgentStatus::Idle
+            }
+            fn send(&self, message: dsh_llm::UserMessage, _target: InboxTarget, _wakeup: bool) {
+                self.inbox.lock().push(message);
+            }
+            fn cancel_with_options(&self, _cause: AgentCancelCause, _abort: bool) {}
+            fn when_idle(&self) -> BoxFuture<'_, Option<TurnEndReason>> {
+                Box::pin(async { Some(TurnEndReason::Completed) })
+            }
+        }
+        struct StubFactory(Arc<StubAgent>);
+        impl AgentFactory for StubFactory {
+            fn create<'a>(
+                &'a self,
+                _session: Arc<dsh_session::Session>,
+                _selection: ModelSelection,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
+                let a: Arc<dyn Agent> = Arc::clone(&self.0) as Arc<dyn Agent>;
+                Box::pin(async move { Ok(a) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg/index.js"), "").unwrap();
+
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        AgentPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        CommandsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
+        init_working_dir_for_test(&ctx, dir.path());
+
+        TimeContextPlugin
+            .apply(&ctx, json!({ "timeZone": "UTC", "refreshIntervalMs": 0 }))
+            .await
+            .unwrap();
+        FileReferenceLocalPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        SessionReferencePlugin.apply(&ctx, Value::Null).await.unwrap();
+        TmuxContextPlugin
+            .apply(&ctx, json!({ "tmuxPane": "%1" }))
+            .await
+            .unwrap();
+        SessionTitlePlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionStatsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionTurnOutlinePlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolSessionControlPlugin.apply(&ctx, Value::Null).await.unwrap();
+
+        // File discovery ignores node_modules and scores src/main.rs.
+        let fr = ctx.get::<FileReferenceService>().unwrap();
+        let hits = fr.list(dir.path(), "main.rs");
+        assert_eq!(hits[0].path, "src/main.rs");
+        assert!(!hits.iter().any(|h| h.path.contains("node_modules")));
+
+        // Canonical session URI & mention roundtrip.
+        let mention = format_session_reference_mention("sess/a+b", Some("Auth]Bug"));
+        let parsed = parse_session_reference_text(&format!("Compare with {mention}")).unwrap();
+        assert_eq!(parsed.references[0].session_id, "sess/a+b");
+        assert_eq!(parsed.references[0].label, "Auth]Bug");
+
+        // Projections: title fallback, stats, turn outline.
+        let store = ctx.get::<SessionStore>().unwrap();
+        let projs = ctx.get::<SessionProjectionRegistry>().unwrap();
+        let s1 = store
+            .create(SessionId::new("c-main"), SessionHeaderMeta::default())
+            .unwrap();
+        let s2 = store
+            .create(SessionId::new("c-peer"), SessionHeaderMeta::default())
+            .unwrap();
+        let s_sub = store
+            .create(
+                SessionId::new("c-sub"),
+                SessionHeaderMeta {
+                    origin: Some("subagent".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        s1.append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+        s1.append(
+            SessionEventData::StepStart { turn: 1, step: 1 },
+            None,
+            None,
+        )
+        .unwrap();
+        s1.append(
+            SessionEventData::UserMessage(create_user_message(
+                vec![ContentBlock::Text {
+                    text: "\u{001B}[31mRefactor\u{001B}[0m authentication pipeline quickly".into(),
+                }],
+                MessageSource::User,
+            )),
+            Some(dsh_session::SurfaceOp::append()),
+            None,
+        )
+        .unwrap();
+        s1.append(
+            SessionEventData::AssistantMessage {
+                turn: 1,
+                step: 1,
+                message: create_assistant_message(
+                    vec![ContentBlock::Text {
+                        text: "Done refactoring".into(),
+                    }],
+                    "deepseek-official",
+                    "deepseek-flash",
+                    None,
+                ),
+                stream: vec![AssistantStreamRecord::Chunk {
+                    time: dsh_util::now_millis(),
+                    chunk: StreamChunk::TextDelta {
+                        index: 0,
+                        text: "Done".into(),
+                    },
+                }],
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 42,
+                    total_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                }),
+                interrupted: None,
+            },
+            Some(dsh_session::SurfaceOp::append()),
+            None,
+        )
+        .unwrap();
+        s1.append(
+            SessionEventData::ToolCall {
+                turn: 1,
+                step: 1,
+                call_id: ToolCallId::new("tc1"),
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        s1.append(
+            SessionEventData::ToolResult {
+                turn: 1,
+                step: 1,
+                message: create_tool_result_message(
+                    ToolCallId::new("tc1"),
+                    vec![ContentBlock::Text { text: "ok".into() }],
+                    false,
+                ),
+                error: None,
+                meta: None,
+            },
+            Some(dsh_session::SurfaceOp::append()),
+            None,
+        )
+        .unwrap();
+        s1.append(SessionEventData::StepEnd { turn: 1, step: 1 }, None, None)
+            .unwrap();
+        s1.append(
+            SessionEventData::TurnEnd {
+                turn: 1,
+                reason: TurnEndReason::Completed,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            projs.view_of(&s1, "title"),
+            Some(json!("Refactor authentication pipeline quickly"))
+        );
+        let stats: SessionStatsProjection =
+            serde_json::from_value(projs.view_of(&s1, "sessionStats").unwrap()).unwrap();
+        assert_eq!(stats.turns, 1);
+        assert_eq!(stats.steps, 1);
+        assert_eq!(stats.decode_tokens, 42);
+        let outline: Vec<TurnOutlineEntry> =
+            serde_json::from_value(projs.view_of(&s1, "turnOutline").unwrap()).unwrap();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].response, "Done refactoring");
+
+        // Inter-session control tool: blocks self & subagent, delivers to peer.
+        let tools = ctx.get::<ToolsService>().unwrap();
+        let peer_agent = Arc::new(StubAgent {
+            id: SessionId::new("c-peer"),
+            sess: Arc::clone(&s2),
+            inbox: parking_lot::Mutex::new(Vec::new()),
+        });
+        let agents = ctx.get::<AgentRegistry>().unwrap();
+        agents.set_factory(Arc::new(StubFactory(Arc::clone(&peer_agent))));
+        agents
+            .create(
+                s2,
+                ModelSelection {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    reasoning_effort: None,
+                },
+            )
+            .await
+            .unwrap();
+        let _keep_sub = s_sub;
+
+        let ok_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("c_ok"),
+                name: "session_send_message".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "session_id": "c-peer", "message": "please check logs" }),
+                session_id: SessionId::new("c-main"),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!ok_res.is_error);
+        assert_eq!(peer_agent.inbox.lock().len(), 1);
+
+        let self_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("c_self"),
+                name: "session_send_message".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "session_id": "c-main", "message": "hi" }),
+                session_id: SessionId::new("c-main"),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(self_res.is_error);
+        let sub_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("c_sub"),
+                name: "session_send_message".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "session_id": "c-sub", "message": "hi" }),
+                session_id: SessionId::new("c-main"),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(sub_res.is_error);
     }
 
     fn init_working_dir_for_test(ctx: &Context, root: &Path) {

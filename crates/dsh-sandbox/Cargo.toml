@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 dsh-cordis.workspace = true
 dsh-session.workspace = true
+dsh-session-projection.workspace = true
 dsh-system-prompt.workspace = true
 dsh-util.workspace = true
 anyhow.workspace = true
@@ -14,7 +15,15 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
-uuid.workspace = true
+tempfile = "3"

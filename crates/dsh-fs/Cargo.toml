@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dsh-attachment.workspace = true
 dsh-cordis.workspace = true
 dsh-llm.workspace = true
 dsh-sandbox.workspace = true
@@ -12,6 +13,9 @@ dsh-session.workspace = true
 dsh-system-prompt.workspace = true
 dsh-tools.workspace = true
 dsh-util.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 anyhow.workspace = true
 globset.workspace = true
 grep-regex.workspace = true

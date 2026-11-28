@@ -41,6 +41,30 @@ pub struct LspDiagnostic {
     pub source: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspError {
+    pub code: String,
+    pub message: String,
+}
+
+impl LspError {
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            code: "LSP_UNAVAILABLE".to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for LspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for LspError {}
+
 pub trait LspBackend: Send + Sync {
     fn definition<'a>(
         &'a self,
@@ -68,6 +92,18 @@ pub trait LspBackend: Send + Sync {
     fn workspace_symbol<'a>(&'a self, query: &'a str) -> BoxFuture<'a, anyhow::Result<Value>>;
 
     fn diagnostics<'a>(&'a self, file_path: &'a str) -> BoxFuture<'a, anyhow::Result<Value>>;
+
+    fn notify_change<'a>(
+        &'a self,
+        _file_path: &'a str,
+        _content: Option<&'a str>,
+    ) -> BoxFuture<'a, anyhow::Result<i32>> {
+        Box::pin(async { Ok(1) })
+    }
+
+    fn close_document<'a>(&'a self, _file_path: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()>;
 }

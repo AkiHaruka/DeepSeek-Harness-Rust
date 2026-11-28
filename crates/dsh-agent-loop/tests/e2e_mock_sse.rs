@@ -103,6 +103,7 @@ async fn setup_runtime(
             api_key: Some("test-key".into()),
             max_tokens: 4096,
             stream_idle_timeout_ms: 5_000,
+            ..Default::default()
         },
     )))
     .unwrap();

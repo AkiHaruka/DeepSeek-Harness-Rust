@@ -55,7 +55,7 @@ struct SessionControllerState {
     selected_models: RwLock<HashMap<SessionId, ModelSelection>>,
 }
 
-fn serialize_stream_frame(frame: &AssistantStreamFrame) -> Value {
+pub(crate) fn serialize_stream_frame(frame: &AssistantStreamFrame) -> Value {
     match frame {
         AssistantStreamFrame::Start {
             attempt_id,
@@ -304,8 +304,68 @@ impl Plugin for SessionControllerPlugin {
             let state = Arc::new(SessionControllerState::default());
             let (stream_tx, _) = broadcast::channel::<SessionStreamPayload>(512);
 
-            // Bridge internal Cordis events to Typert `$events` and `session/follow` with disposer cleanup.
-            {
+            let has_central_remotes = ctx.get_named("apiRemotes").is_some();
+            if let Some(ra) = get_service::<dsh_gateway::RemoteAccessService>(ctx, "remoteAccess") {
+                for ep in [
+                    "session/get",
+                    "session/events",
+                    "session/send",
+                    "session/abort",
+                    "session/answer",
+                    "session/follow",
+                    "session/attachment",
+                ] {
+                    let ctx_ext = ctx.clone();
+                    ra.register_resource_extractor(
+                        ep,
+                        Arc::new(move |_act, params| {
+                            let mut out = Vec::new();
+                            if let Some(ws_id) = params
+                                .get("workspaceId")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                out.push(dsh_gateway::RemoteAccessResource::Workspace {
+                                    id: ws_id.trim().to_string(),
+                                });
+                            }
+                            let sid_opt = params
+                                .get("sessionId")
+                                .or_else(|| params.get("id"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            if let Some(ref sid) = sid_opt {
+                                if out.is_empty()
+                                    && let Some(store) = get_service::<SessionStore>(&ctx_ext, "sessions")
+                                    && let Some(sess) = store.get(&SessionId::new(sid))
+                                    && let (Some(ws_id), _, _) = workspace_flags(
+                                        &ctx_ext,
+                                        sid,
+                                        sess.header().cwd.as_deref(),
+                                    )
+                                {
+                                    out.push(dsh_gateway::RemoteAccessResource::Workspace {
+                                        id: ws_id,
+                                    });
+                                }
+                                if out.is_empty() {
+                                    out.push(dsh_gateway::RemoteAccessResource::Session {
+                                        id: sid.clone(),
+                                    });
+                                }
+                            }
+                            if out.is_empty() {
+                                out.push(dsh_gateway::RemoteAccessResource::Global);
+                            }
+                            out
+                        }),
+                    );
+                }
+            }
+
+            // Bridge internal Cordis events to Typert `$events` (unless `api-remotes` owns forwarding) and `session/follow`.
+            if !has_central_remotes {
                 let gw = Arc::clone(&gateway);
                 let d = ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
                     gw.emit_remote_event(
@@ -324,13 +384,15 @@ impl Plugin for SessionControllerPlugin {
                 let tx = stream_tx.clone();
                 let d = ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
                     let sid = ev.session.id().as_str().to_string();
-                    gw.emit_remote_event(
-                        "session/event",
-                        json!({
-                            "sessionId": sid,
-                            "event": ev.event,
-                        }),
-                    );
+                    if !has_central_remotes {
+                        gw.emit_remote_event(
+                            "session/event",
+                            json!({
+                                "sessionId": sid,
+                                "event": ev.event,
+                            }),
+                        );
+                    }
                     let _ = tx.send(SessionStreamPayload::Event {
                         session_id: sid,
                         event: Box::new(ev.event.clone()),
@@ -343,13 +405,15 @@ impl Plugin for SessionControllerPlugin {
                 let tx = stream_tx.clone();
                 let d = ctx.on_emit("agent/status", move |ev: &AgentStatusEvent| {
                     let sid = ev.agent.id().as_str().to_string();
-                    gw.emit_remote_event(
-                        "agent/status",
-                        json!({
-                            "sessionId": sid,
-                            "status": ev.status,
-                        }),
-                    );
+                    if !has_central_remotes {
+                        gw.emit_remote_event(
+                            "agent/status",
+                            json!({
+                                "sessionId": sid,
+                                "status": ev.status,
+                            }),
+                        );
+                    }
                     let _ = tx.send(SessionStreamPayload::Status {
                         session_id: sid,
                         status: ev.status,
@@ -363,13 +427,15 @@ impl Plugin for SessionControllerPlugin {
                 let d = ctx.on_emit("agent/assistant-stream", move |ev: &AgentAssistantStreamEvent| {
                     let sid = ev.agent.id().as_str().to_string();
                     let frame = serialize_stream_frame(&ev.frame);
-                    gw.emit_remote_event(
-                        "agent/assistant-stream",
-                        json!({
-                            "sessionId": sid,
-                            "frame": frame,
-                        }),
-                    );
+                    if !has_central_remotes {
+                        gw.emit_remote_event(
+                            "agent/assistant-stream",
+                            json!({
+                                "sessionId": sid,
+                                "frame": frame,
+                            }),
+                        );
+                    }
                     let _ = tx.send(SessionStreamPayload::AssistantStream {
                         session_id: sid,
                         frame,
@@ -377,7 +443,7 @@ impl Plugin for SessionControllerPlugin {
                 });
                 ctx.fiber().add_disposer(d);
             }
-            {
+            if !has_central_remotes {
                 let gw = Arc::clone(&gateway);
                 let d = ctx.on_emit("agent/error", move |ev: &AgentErrorEvent| {
                     gw.emit_remote_event(
@@ -403,17 +469,27 @@ impl Plugin for SessionControllerPlugin {
                     Box::pin(async move {
                         let store = get_service::<SessionStore>(&ctx_c, "sessions")
                             .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
+                            &ctx_c,
+                            "remoteAccess",
+                        );
                         let titles = load_titles(&ctx_c);
                         let mut seen = HashSet::new();
                         let mut list = Vec::new();
                         for s in store.list() {
                             seen.insert(s.id().as_str().to_string());
-                            list.push(session_summary_json(&s, &st, &ctx_c, &titles));
+                            let summary = session_summary_json(&s, &st, &ctx_c, &titles);
+                            if session_summary_allowed(ra.as_deref(), &summary) {
+                                list.push(summary);
+                            }
                         }
                         if let Ok(headers) = store.list_persisted_headers().await {
                             for hdr in headers {
                                 if seen.insert(hdr.id.as_str().to_string()) {
-                                    list.push(cold_header_summary_json(&hdr, &ctx_c, &titles));
+                                    let summary = cold_header_summary_json(&hdr, &ctx_c, &titles);
+                                    if session_summary_allowed(ra.as_deref(), &summary) {
+                                        list.push(summary);
+                                    }
                                 }
                             }
                         }
@@ -437,17 +513,27 @@ impl Plugin for SessionControllerPlugin {
                             .to_lowercase();
                         let store = get_service::<SessionStore>(&ctx_c, "sessions")
                             .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
+                            &ctx_c,
+                            "remoteAccess",
+                        );
                         let titles = load_titles(&ctx_c);
                         let mut seen = HashSet::new();
                         let mut all = Vec::new();
                         for s in store.list() {
                             seen.insert(s.id().as_str().to_string());
-                            all.push(session_summary_json(&s, &st, &ctx_c, &titles));
+                            let summary = session_summary_json(&s, &st, &ctx_c, &titles);
+                            if session_summary_allowed(ra.as_deref(), &summary) {
+                                all.push(summary);
+                            }
                         }
                         if let Ok(headers) = store.list_persisted_headers().await {
                             for hdr in headers {
                                 if seen.insert(hdr.id.as_str().to_string()) {
-                                    all.push(cold_header_summary_json(&hdr, &ctx_c, &titles));
+                                    let summary = cold_header_summary_json(&hdr, &ctx_c, &titles);
+                                    if session_summary_allowed(ra.as_deref(), &summary) {
+                                        all.push(summary);
+                                    }
                                 }
                             }
                         }
@@ -1052,4 +1138,28 @@ impl Plugin for SessionControllerPlugin {
             Ok(())
         })
     }
+}
+
+fn session_summary_allowed(
+    ra: Option<&dsh_gateway::RemoteAccessService>,
+    summary: &Value,
+) -> bool {
+    let Some(ra) = ra else {
+        return true;
+    };
+    if let Some(ws_id) = summary.get("workspaceId").and_then(|v| v.as_str())
+        && ra.allows(&dsh_gateway::RemoteAccessResource::Workspace {
+            id: ws_id.to_string(),
+        })
+    {
+        return true;
+    }
+    if let Some(sid) = summary.get("sessionId").and_then(|v| v.as_str())
+        && ra.allows(&dsh_gateway::RemoteAccessResource::Session {
+            id: sid.to_string(),
+        })
+    {
+        return true;
+    }
+    ra.allows(&dsh_gateway::RemoteAccessResource::Global)
 }

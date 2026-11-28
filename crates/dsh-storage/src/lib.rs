@@ -1,5 +1,8 @@
-//! Durable JSON domain storage (`dsh-storage`), workspace registry
-//! (`dsh-workspace`), and session projection cache (`session-projection-cache`).
+//! Durable JSON domain storage (`dsh-storage`), backend hub (`StorageHub`),
+//! workspace registry (`dsh-workspace`), and session projection cache (`session-projection-cache`).
+
+pub mod backend;
+pub use backend::*;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -144,9 +147,14 @@ impl Plugin for StoragePlugin {
     fn name(&self) -> &'static str {
         "storage"
     }
-    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            ctx.provide_named("storageHub", Arc::new(()));
+            let hub = StorageHub::new(ctx);
+            let root = config
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from);
+            let _ = hub.register_backend(JsonBackendAdapter::new(root));
             Ok(())
         })
     }
@@ -517,10 +525,8 @@ impl SessionProjectionCacheService {
         match &ev.event.payload {
             SessionEventData::TurnStart { .. } => entry.turn_count += 1,
             SessionEventData::StepStart { .. } => entry.step_count += 1,
-            SessionEventData::KnownOpaque { event_type, data } if event_type == "session/title" => {
-                if let Some(t) = data.get("title").and_then(|v| v.as_str()) {
-                    entry.title = Some(t.to_string());
-                }
+            SessionEventData::SessionTitle { title, .. } => {
+                entry.title = Some(title.clone());
             }
             _ => {}
         }

@@ -1,0 +1,28 @@
+[package]
+name = "dsh-preset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dsh-agent.workspace = true
+dsh-boot.workspace = true
+dsh-commands.workspace = true
+dsh-cordis.workspace = true
+dsh-scope.workspace = true
+dsh-session.workspace = true
+dsh-session-projection.workspace = true
+dsh-system-prompt.workspace = true
+dsh-tools.workspace = true
+dsh-util.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+dsh-llm.workspace = true
+dsh-sandbox.workspace = true
+tokio-util.workspace = true

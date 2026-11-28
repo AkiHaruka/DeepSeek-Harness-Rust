@@ -96,7 +96,7 @@ impl BlockAssembler {
                     ContentBlock::ToolAddition { .. } => ContentBlockType::ToolAddition,
                     ContentBlock::ToolRemoval { .. } => ContentBlockType::ToolRemoval,
                     ContentBlock::Image { .. } => ContentBlockType::Image,
-                    ContentBlock::File { .. } => ContentBlockType::File,
+                    ContentBlock::File { .. } | ContentBlock::Other(_) => ContentBlockType::File,
                 };
                 let p = self.ensure(*index, bt);
                 if p.block.is_none() {

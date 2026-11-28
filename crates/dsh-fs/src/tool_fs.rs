@@ -20,6 +20,8 @@ pub struct ToolFsConfig {
     #[serde(default = "default_true")]
     pub read: bool,
     #[serde(default = "default_true")]
+    pub read_image: bool,
+    #[serde(default = "default_true")]
     pub write: bool,
     #[serde(default = "default_true")]
     pub edit: bool,
@@ -50,6 +52,7 @@ impl Default for ToolFsConfig {
     fn default() -> Self {
         Self {
             read: true,
+            read_image: true,
             write: true,
             edit: true,
             apply_patch: false,
@@ -93,6 +96,12 @@ impl Plugin for ToolFsPlugin {
                 let d = tools.register(Arc::new(ReadTool {
                     fs: Arc::clone(&fs),
                     cfg: cfg.clone(),
+                }));
+                ctx.fiber().add_disposer(d);
+            }
+            if cfg.read_image {
+                let d = tools.register(Arc::new(ReadImageTool {
+                    fs: Arc::clone(&fs),
                 }));
                 ctx.fiber().add_disposer(d);
             }
@@ -200,6 +209,7 @@ impl ToolDefinition for ReadTool {
 
             let all_lines: Vec<&str> = text.lines().collect();
             let total_lines = all_lines.len();
+            self.fs.observe_path(&exec.session_id, &path);
             if total_lines == 0 {
                 return ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
@@ -293,6 +303,9 @@ impl ToolDefinition for WriteTool {
             if let Err(e) = self.fs.check_write(&exec.session_id, &path) {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
             }
+            if let Err(e) = self.fs.check_observed_write(&exec.session_id, &path, false) {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+            }
 
             if let Some(parent) = path.parent()
                 && let Err(e) = tokio::fs::create_dir_all(parent).await
@@ -315,6 +328,7 @@ impl ToolDefinition for WriteTool {
                     format!("Failed to write {}: {e}", path.display()),
                 );
             }
+            self.fs.observe_path(&exec.session_id, &path);
 
             ToolExecutionResult::ok_text(
                 exec.call_id.clone(),
@@ -397,6 +411,9 @@ impl ToolDefinition for EditTool {
             if let Err(e) = self.fs.check_write(&exec.session_id, &path) {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
             }
+            if let Err(e) = self.fs.check_observed_write(&exec.session_id, &path, true) {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+            }
 
             let original = match tokio::fs::read_to_string(&path).await {
                 Ok(s) => s,
@@ -445,6 +462,7 @@ impl ToolDefinition for EditTool {
                 );
             }
 
+            self.fs.observe_path(&exec.session_id, &path);
             let diff = TextDiff::from_lines(&original, &updated)
                 .unified_diff()
                 .context_radius(3)
@@ -544,6 +562,7 @@ async fn apply_codex_patch(
         if let Some(rel) = line.strip_prefix("*** Update File: ") {
             let path = fs.resolve_path(session_id, rel.trim())?;
             fs.check_write(session_id, &path)?;
+            fs.check_observed_write(session_id, &path, true)?;
             let mut content = tokio::fs::read_to_string(&path).await?;
             i += 1;
             let mut old_block = String::new();
@@ -579,10 +598,292 @@ async fn apply_codex_patch(
             }
             flush_hunk(&mut old_block, &mut new_block)?;
             tokio::fs::write(&path, content.as_bytes()).await?;
+            fs.observe_path(session_id, &path);
             changed.push(format!("M {}", path.display()));
             continue;
         }
         i += 1;
     }
     Ok(format!("Applied patch:\n{}", changed.join("\n")))
+}
+
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+struct ReadImageTool {
+    fs: Arc<FsLocalService>,
+}
+
+impl ToolDefinition for ReadImageTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "read_image".into(),
+            description: "Read a local image file (PNG, JPEG, GIF, WEBP, BMP) and return it as an image content block.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "Path to the image file" }
+                },
+                "required": ["file_path"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(file_path) = exec.arguments.get("file_path").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "read_image requires string parameter `file_path`",
+                );
+            };
+            let path = match self.fs.resolve_path(&exec.session_id, file_path) {
+                Ok(p) => p,
+                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            };
+            let meta = match tokio::fs::metadata(&path).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("Failed to stat {}: {e}", path.display()),
+                    );
+                }
+            };
+            if !meta.is_file() {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("{} is not a regular file", path.display()),
+                );
+            }
+            if meta.len() as usize > MAX_IMAGE_BYTES {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("Image {} exceeds {} byte limit", path.display(), MAX_IMAGE_BYTES),
+                );
+            }
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("Failed to read {}: {e}", path.display()),
+                    );
+                }
+            };
+            let mime = detect_image_mime(&path, &bytes);
+            let Some(mime) = mime else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("Unsupported or unrecognized image format for {}", path.display()),
+                );
+            };
+            self.fs.observe_path(&exec.session_id, &path);
+
+            let attachment = if let Some(store) = self.fs.attachment_store() {
+                let file_name = path.file_name().and_then(|n| n.to_str());
+                match store.save_image(&bytes, Some(mime), file_name) {
+                    Ok(att_ref) => serde_json::to_value(att_ref).unwrap_or_default(),
+                    Err(e) => {
+                        return ToolExecutionResult::err_text(
+                            exec.call_id.clone(),
+                            format!("Failed to persist image attachment: {e}"),
+                        );
+                    }
+                }
+            } else {
+                json!({
+                    "path": path.to_string_lossy(),
+                    "mimeType": mime,
+                    "byteSize": bytes.len(),
+                })
+            };
+
+            ToolExecutionResult {
+                call_id: exec.call_id.clone(),
+                content: vec![dsh_llm::ContentBlock::Image {
+                    attachment,
+                    offloaded: None,
+                }],
+                is_error: false,
+                meta: None,
+            }
+        })
+    }
+}
+
+fn detect_image_mime(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("bmp") => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FsLocalPlugin, FsObservationPolicyPlugin, ToolStrReplaceEditorPlugin,
+    };
+    use dsh_attachment::AttachmentLocalPlugin;
+    use dsh_cordis::Context;
+    use dsh_sandbox::{SandboxMode, SandboxPolicyConfig, SandboxPolicyService};
+    use dsh_session::{SessionHeaderMeta, SessionStore};
+    use dsh_tools::{ToolExecution, ToolsPlugin, ToolsService};
+    use dsh_util::{SessionId, ToolCallId};
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn observation_policy_blocks_unread_or_stale_edits_and_str_replace_undo_works() {
+        let dir = std::env::temp_dir().join(format!("dsh_fs_phase5_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let sid = SessionId::new("s_obs");
+        let _sess = store
+            .create(
+                sid.clone(),
+                SessionHeaderMeta {
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _sp = SandboxPolicyService::new(
+            &ctx,
+            SandboxPolicyConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                workspace_root: Some(dir.to_string_lossy().into_owned()),
+                additional_writable_roots: None,
+            },
+        )
+        .unwrap();
+
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        FsLocalPlugin.apply(&ctx, Value::Null).await.unwrap();
+        FsObservationPolicyPlugin.apply(&ctx, Value::Null).await.unwrap();
+        AttachmentLocalPlugin
+            .apply(&ctx, json!({ "root": dir.join("attachments").to_string_lossy() }))
+            .await
+            .unwrap();
+        ToolFsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolStrReplaceEditorPlugin.apply(&ctx, Value::Null).await.unwrap();
+
+        let tools = ctx.get::<ToolsService>().unwrap();
+        let exec = |call: &str, name: &str, args: Value| ToolExecution {
+            call_id: ToolCallId::new(call),
+            name: name.into(),
+            raw_arguments: args.to_string(),
+            arguments: args,
+            session_id: sid.clone(),
+            scope: None,
+            cancel: CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
+        };
+
+        // 1. Unread existing file edit is rejected with FS_NOT_OBSERVED.
+        let r_unobs = tools
+            .execute_one(exec(
+                "c1",
+                "edit",
+                json!({ "file_path": "note.txt", "old_string": "beta", "new_string": "BETA" }),
+            ))
+            .await;
+        assert!(r_unobs.is_error);
+        assert!(format!("{:?}", r_unobs.content).contains("FS_NOT_OBSERVED"));
+
+        // 2. View with str_replace_editor records observation -> str_replace succeeds -> undo_edit reverts!
+        let r_view = tools
+            .execute_one(exec(
+                "c2",
+                "str_replace_editor",
+                json!({ "command": "view", "path": "note.txt" }),
+            ))
+            .await;
+        assert!(!r_view.is_error, "{:?}", r_view.content);
+
+        let r_rep = tools
+            .execute_one(exec(
+                "c3",
+                "str_replace_editor",
+                json!({
+                    "command": "str_replace",
+                    "path": "note.txt",
+                    "old_str": "beta",
+                    "new_str": "BETA"
+                }),
+            ))
+            .await;
+        assert!(!r_rep.is_error, "{:?}", r_rep.content);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("BETA"));
+
+        let r_undo = tools
+            .execute_one(exec(
+                "c4",
+                "str_replace_editor",
+                json!({ "command": "undo_edit", "path": "note.txt" }),
+            ))
+            .await;
+        assert!(!r_undo.is_error, "{:?}", r_undo.content);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("beta"));
+
+        // 3. External disk write triggers FS_CONFLICT until re-read.
+        std::fs::write(&file, "external change\n").unwrap();
+        let r_conflict = tools
+            .execute_one(exec(
+                "c5",
+                "str_replace_editor",
+                json!({
+                    "command": "insert",
+                    "path": "note.txt",
+                    "insert_line": 0,
+                    "new_str": "top"
+                }),
+            ))
+            .await;
+        assert!(r_conflict.is_error);
+        assert!(format!("{:?}", r_conflict.content).contains("FS_CONFLICT"));
+
+        // 4. read_image returns an Image block persisted via AttachmentStore.
+        let img = dir.join("pixel.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let r_img = tools
+            .execute_one(exec("c6", "read_image", json!({ "file_path": "pixel.png" })))
+            .await;
+        assert!(!r_img.is_error, "{:?}", r_img.content);
+        assert!(matches!(
+            r_img.content.first(),
+            Some(dsh_llm::ContentBlock::Image { offloaded: None, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

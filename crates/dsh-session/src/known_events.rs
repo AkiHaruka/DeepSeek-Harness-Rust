@@ -66,6 +66,11 @@ pub const KNOWN_SESSION_EVENT_TYPES: &[&str] = &[
     "working-directory/change",
     "workspace-root/change",
     "workspace/changes",
+    "forge-session/binding",
+    "forge/review-changed",
+    "ralph/iteration",
+    "worktree/created",
+    "worktree/entered",
 ];
 
 pub fn is_known_session_event_type(event_type: &str) -> bool {

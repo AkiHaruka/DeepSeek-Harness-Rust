@@ -5,6 +5,7 @@
 
 pub mod auth;
 pub mod mux;
+pub mod remote_access;
 pub mod rpc;
 pub mod static_files;
 
@@ -16,8 +17,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use dsh_cordis::{BoxFuture, Context, Plugin};
@@ -30,7 +31,16 @@ use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
 pub use auth::{BrowserAuthService, HostOriginTrustPolicy, validate_bind_host, validate_trusted_host};
-pub use rpc::{ClientRequest, RpcFailure, ServerResponse, TypertGatewayService};
+pub use remote_access::{
+    PeerPrincipal, RemoteAccessBinding, RemoteAccessConditionFn, RemoteAccessConditionInput,
+    RemoteAccessDecision, RemoteAccessFrame, RemoteAccessGrant, RemoteAccessPlugin,
+    RemoteAccessPolicy, RemoteAccessRequest, RemoteAccessResource, RemoteAccessRole,
+    RemoteAccessService,
+};
+pub use rpc::{
+    ClientRequest, HttpEndpointContext, HttpEndpointHandlerFn, RpcFailure, ServerResponse,
+    TypertGatewayService,
+};
 pub use static_files::{ClientPackagesIndex, WebBootGraph, scan_client_packages};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,10 +171,13 @@ pub async fn start_webserver(
         .route("/connect", get(handle_connect_get).post(handle_connect_post))
         .route("/api/remote.mux", get(handle_ws_mux))
         .route("/api/file-upload", post(handle_file_upload_route))
-        .route("/api/{*endpoint}", post(handle_api_rpc))
+        .route("/api/session.export", get(handle_session_export_route))
+        .route("/api/session.markdown", get(handle_session_markdown_route))
+        .route("/api/{*endpoint}", get(handle_api_get).post(handle_api_rpc))
         .route("/plugins/{*rest}", get(handle_plugin_asset))
         .route("/", get(handle_root))
         .fallback(any(handle_fallback))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(CompressionLayer::new())
         .with_state(state);
 
@@ -325,11 +338,11 @@ async fn handle_file_upload_route(
     handler(headers, body).await
 }
 
-async fn handle_api_rpc(
-    State(st): State<GatewayState>,
+async fn handle_registered_get_route(
+    path: &'static str,
+    st: &GatewayState,
     headers: HeaderMap,
-    AxumPath(endpoint): AxumPath<String>,
-    axum::Json(req): axum::Json<ClientRequest>,
+    uri: Uri,
 ) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -337,6 +350,114 @@ async fn handle_api_rpc(
     if !st.auth.is_authenticated(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Some(handler) = st.gateway.get_http_route(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let query_bytes = axum::body::Bytes::from(uri.query().unwrap_or("").as_bytes().to_vec());
+    handler(headers, query_bytes).await
+}
+
+async fn handle_session_export_route(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    handle_registered_get_route("/api/session.export", &st, headers, uri).await
+}
+
+async fn handle_session_markdown_route(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    handle_registered_get_route("/api/session.markdown", &st, headers, uri).await
+}
+
+fn resolve_principal(
+    st: &GatewayState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<PeerPrincipal> {
+    if st.auth.is_authenticated(headers) {
+        return Some(PeerPrincipal::Owner);
+    }
+    st.gateway
+        .remote_access()
+        .and_then(|ra| ra.authenticate_peer(headers, query))
+}
+
+async fn handle_api_get(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+    AxumPath(endpoint): AxumPath<String>,
+) -> Response {
+    if !st.trust.is_trusted_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let query = uri.query().unwrap_or("").to_string();
+    let full_path = format!("/api/{endpoint}");
+    if let Some(ep_handler) = st.gateway.match_http_endpoint(&Method::GET, &full_path) {
+        let Some(principal) = resolve_principal(&st, &headers, Some(&query)) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let ep_ctx = HttpEndpointContext {
+            principal: principal.clone(),
+            method: Method::GET,
+            path: full_path,
+            query,
+            headers,
+            body: axum::body::Bytes::new(),
+        };
+        return remote_access::with_invocation(principal, endpoint, ep_handler(ep_ctx)).await;
+    }
+    if let Some(handler) = st.gateway.get_http_route(&full_path) {
+        let Some(principal) = resolve_principal(&st, &headers, Some(&query)) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if !principal.is_owner() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let query_bytes = axum::body::Bytes::from(query.into_bytes());
+        return handler(headers, query_bytes).await;
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn handle_api_rpc(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+    AxumPath(endpoint): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !st.trust.is_trusted_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let query = uri.query().unwrap_or("").to_string();
+    let Some(principal) = resolve_principal(&st, &headers, Some(&query)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let full_path = format!("/api/{endpoint}");
+    if let Some(ep_handler) = st.gateway.match_http_endpoint(&Method::POST, &full_path) {
+        let ep_ctx = HttpEndpointContext {
+            principal: principal.clone(),
+            method: Method::POST,
+            path: full_path,
+            query,
+            headers,
+            body,
+        };
+        return remote_access::with_invocation(principal, endpoint, ep_handler(ep_ctx)).await;
+    }
+
+    let Ok(req) = serde_json::from_slice::<ClientRequest>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({ "ok": false, "error": "invalid client-request JSON" })),
+        )
+            .into_response();
+    };
     if req.kind != "client-request" || req.method != endpoint {
         return axum::Json(ServerResponse::err(
             req.rpc_id,
@@ -346,6 +467,19 @@ async fn handle_api_rpc(
             ),
         ))
         .into_response();
+    }
+    if let Some(ra) = st.gateway.remote_access()
+        && let RemoteAccessDecision::Deny { reason } =
+            ra.decide_rpc(&principal, &endpoint, &req.payload)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(ServerResponse::err(
+                req.rpc_id,
+                RpcFailure::new("remote-access/denied", reason),
+            )),
+        )
+            .into_response();
     }
     let Some(handler) = st.gateway.get_rpc(&endpoint) else {
         return (
@@ -357,7 +491,8 @@ async fn handle_api_rpc(
         )
             .into_response();
     };
-    match handler(req.payload).await {
+    let res = remote_access::with_invocation(principal, endpoint, handler(req.payload)).await;
+    match res {
         Ok(val) => axum::Json(ServerResponse::ok(req.rpc_id, val)).into_response(),
         Err(err) => axum::Json(ServerResponse::err(req.rpc_id, err)).into_response(),
     }
@@ -366,17 +501,18 @@ async fn handle_api_rpc(
 async fn handle_ws_mux(
     State(st): State<GatewayState>,
     headers: HeaderMap,
+    uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !st.auth.is_authenticated(&headers) {
+    let Some(principal) = resolve_principal(&st, &headers, uri.query()) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let gw = Arc::clone(&st.gateway);
     let hb = st.heartbeat_ms;
-    ws.on_upgrade(move |socket| mux::handle_mux_socket(socket, gw, hb))
+    ws.on_upgrade(move |socket| mux::handle_mux_socket_for_principal(socket, gw, hb, principal))
 }
 
 async fn handle_plugin_asset(

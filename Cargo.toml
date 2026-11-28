@@ -2,12 +2,23 @@
 resolver = "3"
 members = [
     "crates/dsh-cordis",
+    "crates/dsh-scope",
     "crates/dsh-util",
     "crates/dsh-llm",
     "crates/dsh-llm-deepseek",
+    "crates/dsh-llm-pi-ai",
+    "crates/dsh-deepseek-extensions",
+    "crates/dsh-account",
     "crates/dsh-session",
+    "crates/dsh-session-format",
+    "crates/dsh-session-projection",
     "crates/dsh-session-persistence-jsonl",
+    "crates/dsh-session-persistence-sqlite",
+    "crates/dsh-session-query",
+    "crates/dsh-session-query-sqlite",
     "crates/dsh-tools",
+    "crates/dsh-commands",
+    "crates/dsh-preset",
     "crates/dsh-system-prompt",
     "crates/dsh-agent",
     "crates/dsh-agent-loop",
@@ -19,9 +30,14 @@ members = [
     "crates/dsh-tool-shell",
     "crates/dsh-compaction",
     "crates/dsh-context",
+    "crates/dsh-goal",
     "crates/dsh-subagent",
+    "crates/dsh-team",
+    "crates/dsh-deliverables",
     "crates/dsh-web",
     "crates/dsh-storage",
+    "crates/dsh-storage-sqlite",
+    "crates/dsh-storage-domain",
     "crates/dsh-gateway",
     "crates/dsh-api",
     "crates/dsh-credentials",
@@ -32,6 +48,24 @@ members = [
     "crates/dsh-lsp",
     "crates/dsh-schedule",
     "crates/dsh-skill",
+    "crates/dsh-sdk",
+    "crates/dsh-acp",
+    "crates/dsh-telemetry",
+    "crates/dsh-ssh",
+    "crates/dsh-plugin-spec",
+    "crates/dsh-plugin-runtime",
+    "crates/dsh-ptc-runtime",
+    "crates/dsh-workflow-ptc",
+    "crates/dsh-hooks",
+    "crates/dsh-worktree",
+    "crates/dsh-forge",
+    "crates/dsh-webhook",
+    "crates/dsh-connectors",
+    "crates/dsh-host",
+    "crates/dsh-browser-policy",
+    "crates/dsh-generative-ui",
+    "crates/dsh-office-preview",
+    "crates/dsh-speech",
     "apps/dsh-cli",
 ]
 
@@ -44,12 +78,23 @@ repository = "https://github.com/deepseek-ai/deepseek-harness"
 
 [workspace.dependencies]
 dsh-cordis = { path = "crates/dsh-cordis" }
+dsh-scope = { path = "crates/dsh-scope" }
 dsh-util = { path = "crates/dsh-util" }
 dsh-llm = { path = "crates/dsh-llm" }
 dsh-llm-deepseek = { path = "crates/dsh-llm-deepseek" }
+dsh-llm-pi-ai = { path = "crates/dsh-llm-pi-ai" }
+dsh-deepseek-extensions = { path = "crates/dsh-deepseek-extensions" }
+dsh-account = { path = "crates/dsh-account" }
 dsh-session = { path = "crates/dsh-session" }
+dsh-session-format = { path = "crates/dsh-session-format" }
+dsh-session-projection = { path = "crates/dsh-session-projection" }
 dsh-session-persistence-jsonl = { path = "crates/dsh-session-persistence-jsonl" }
+dsh-session-persistence-sqlite = { path = "crates/dsh-session-persistence-sqlite" }
+dsh-session-query = { path = "crates/dsh-session-query" }
+dsh-session-query-sqlite = { path = "crates/dsh-session-query-sqlite" }
 dsh-tools = { path = "crates/dsh-tools" }
+dsh-commands = { path = "crates/dsh-commands" }
+dsh-preset = { path = "crates/dsh-preset" }
 dsh-system-prompt = { path = "crates/dsh-system-prompt" }
 dsh-agent = { path = "crates/dsh-agent" }
 dsh-agent-loop = { path = "crates/dsh-agent-loop" }
@@ -61,9 +106,16 @@ dsh-subprocess = { path = "crates/dsh-subprocess" }
 dsh-tool-shell = { path = "crates/dsh-tool-shell" }
 dsh-compaction = { path = "crates/dsh-compaction" }
 dsh-context = { path = "crates/dsh-context" }
+dsh-goal = { path = "crates/dsh-goal" }
 dsh-subagent = { path = "crates/dsh-subagent" }
+dsh-team = { path = "crates/dsh-team" }
+dsh-deliverables = { path = "crates/dsh-deliverables" }
+dsh-sdk = { path = "crates/dsh-sdk" }
+dsh-acp = { path = "crates/dsh-acp" }
 dsh-web = { path = "crates/dsh-web" }
 dsh-storage = { path = "crates/dsh-storage" }
+dsh-storage-sqlite = { path = "crates/dsh-storage-sqlite" }
+dsh-storage-domain = { path = "crates/dsh-storage-domain" }
 dsh-gateway = { path = "crates/dsh-gateway" }
 dsh-api = { path = "crates/dsh-api" }
 dsh-credentials = { path = "crates/dsh-credentials" }
@@ -74,7 +126,32 @@ dsh-mcp = { path = "crates/dsh-mcp" }
 dsh-lsp = { path = "crates/dsh-lsp" }
 dsh-schedule = { path = "crates/dsh-schedule" }
 dsh-skill = { path = "crates/dsh-skill" }
+dsh-telemetry = { path = "crates/dsh-telemetry" }
+dsh-ssh = { path = "crates/dsh-ssh" }
+dsh-plugin-spec = { path = "crates/dsh-plugin-spec" }
+dsh-plugin-runtime = { path = "crates/dsh-plugin-runtime" }
+dsh-ptc-runtime = { path = "crates/dsh-ptc-runtime" }
+dsh-workflow-ptc = { path = "crates/dsh-workflow-ptc" }
+dsh-hooks = { path = "crates/dsh-hooks" }
+dsh-worktree = { path = "crates/dsh-worktree" }
+dsh-forge = { path = "crates/dsh-forge" }
+dsh-webhook = { path = "crates/dsh-webhook" }
+dsh-connectors = { path = "crates/dsh-connectors" }
+dsh-host = { path = "crates/dsh-host" }
+dsh-browser-policy = { path = "crates/dsh-browser-policy" }
+dsh-generative-ui = { path = "crates/dsh-generative-ui" }
+dsh-office-preview = { path = "crates/dsh-office-preview" }
+dsh-speech = { path = "crates/dsh-speech" }
+mlua = { version = "0.12", features = ["luau", "luau-jit", "serde", "async", "send"] }
+notify = "8"
+regex = "1"
+rquickjs = { version = "0.15", features = ["futures", "macro"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "serde"] }
 portable-pty = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "8.6", default-features = false, features = ["deflate", "zstd"] }
+twox-hash = "2.1"
+flate2 = "1.1"
 
 anyhow = "1"
 thiserror = "2"
@@ -106,6 +183,20 @@ grep-searcher = "0.1"
 grep-regex = "0.1"
 globset = "0.4"
 similar = "2"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+rrule = "0.14"
+url = "2.5"
+landlock = "0.4"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 lto = "thin"

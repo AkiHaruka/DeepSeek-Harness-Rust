@@ -6,18 +6,31 @@ license.workspace = true
 
 [dependencies]
 dsh-agent.workspace = true
+dsh-commands.workspace = true
 dsh-cordis.workspace = true
+dsh-gateway.workspace = true
 dsh-llm.workspace = true
 dsh-sandbox.workspace = true
 dsh-session.workspace = true
+dsh-session-projection.workspace = true
+dsh-session-query.workspace = true
+dsh-storage.workspace = true
+dsh-system-prompt.workspace = true
 dsh-tools.workspace = true
 dsh-util.workspace = true
 anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+ignore.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+dsh-subagent.workspace = true
+tempfile = "3"
 tokio-util.workspace = true
 uuid.workspace = true

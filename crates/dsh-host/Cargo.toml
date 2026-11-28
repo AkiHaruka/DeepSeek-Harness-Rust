@@ -1,0 +1,28 @@
+[package]
+name = "dsh-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+dsh-boot = { path = "../dsh-boot" }
+dsh-cordis.workspace = true
+dsh-gateway = { path = "../dsh-gateway" }
+dsh-plugin-runtime = { path = "../dsh-plugin-runtime" }
+dsh-sandbox = { path = "../dsh-sandbox" }
+dsh-util.workspace = true
+dirs.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dsh-storage = { path = "../dsh-storage" }
+dsh-tools = { path = "../dsh-tools" }
+reqwest.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["full"] }

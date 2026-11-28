@@ -167,6 +167,11 @@ pub trait Agent: Send + Sync + 'static {
     fn cancel_with_options(&self, cause: AgentCancelCause, keep_inbox: bool);
 
     fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>>;
+
+    /// Optional reference to this agent's scoped Cordis `Context`.
+    fn agent_ctx(&self) -> Option<&Context> {
+        None
+    }
 }
 
 /// Factory registered by `dsh-agent-loop` to instantiate Agents.
@@ -176,6 +181,15 @@ pub trait AgentFactory: Send + Sync + 'static {
         session: Arc<Session>,
         selection: ModelSelection,
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>>;
+
+    fn create_in_ctx<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        session: Arc<Session>,
+        selection: ModelSelection,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
+        self.create(session, selection)
+    }
 }
 
 pub struct AgentRegistry {
@@ -204,19 +218,27 @@ impl AgentRegistry {
         session: Arc<Session>,
         selection: ModelSelection,
     ) -> anyhow::Result<Arc<dyn Agent>> {
+        self.create_in_ctx(&self.ctx, session, selection).await
+    }
+
+    pub async fn create_in_ctx(
+        &self,
+        caller_ctx: &Context,
+        session: Arc<Session>,
+        selection: ModelSelection,
+    ) -> anyhow::Result<Arc<dyn Agent>> {
         let factory = self
             .factory
             .read()
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no AgentFactory registered (mount agent-loop)"))?;
-        let agent = factory.create(session, selection).await?;
+        let agent = factory.create_in_ctx(caller_ctx, session, selection).await?;
         let id = agent.id().clone();
         self.agents.write().insert(id, Arc::clone(&agent));
-        let _ = self
-            .ctx
+        let _ = caller_ctx
             .serial::<Arc<dyn Agent>, ()>("agent/created", Arc::new(Arc::clone(&agent)))
             .await;
-        self.ctx.emit("agent/created", &Arc::clone(&agent));
+        caller_ctx.emit("agent/created", &Arc::clone(&agent));
         Ok(agent)
     }
 

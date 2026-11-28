@@ -50,6 +50,8 @@ pub(crate) struct RootState {
     next_reg_id: AtomicU64,
     services_by_type: RwLock<HashMap<TypeId, RegisteredService>>,
     services_by_name: RwLock<HashMap<String, RegisteredService>>,
+    scoped_services_by_type: RwLock<HashMap<(ScopeId, TypeId), RegisteredService>>,
+    scoped_services_by_name: RwLock<HashMap<(ScopeId, String), RegisteredService>>,
     pub(crate) events: Arc<EventBus>,
 }
 
@@ -59,6 +61,8 @@ impl RootState {
             next_reg_id: AtomicU64::new(1),
             services_by_type: RwLock::new(HashMap::new()),
             services_by_name: RwLock::new(HashMap::new()),
+            scoped_services_by_type: RwLock::new(HashMap::new()),
+            scoped_services_by_name: RwLock::new(HashMap::new()),
             events: Arc::new(EventBus::new()),
         }
     }
@@ -71,6 +75,7 @@ pub struct Context {
     root: Arc<RootState>,
     fiber: Arc<Fiber>,
     scope: Option<ScopeId>,
+    isolated: bool,
 }
 
 impl Context {
@@ -82,6 +87,7 @@ impl Context {
             root,
             fiber,
             scope: None,
+            isolated: false,
         }
     }
 
@@ -93,6 +99,7 @@ impl Context {
             root: Arc::clone(&self.root),
             fiber,
             scope: self.scope,
+            isolated: self.isolated,
         }
     }
 
@@ -102,12 +109,34 @@ impl Context {
             root: Arc::clone(&self.root),
             fiber: Arc::clone(&self.fiber),
             scope: Some(scope),
+            isolated: self.isolated,
         }
+    }
+
+    /// Return an isolated context view tagged with `scope` where `provide` / `provide_named`
+    /// shadow parent/root registrations strictly inside this scope's layer.
+    pub fn isolated_scope(&self, scope: ScopeId) -> Self {
+        Self {
+            root: Arc::clone(&self.root),
+            fiber: Arc::clone(&self.fiber),
+            scope: Some(scope),
+            isolated: true,
+        }
+    }
+
+    /// Underlying `EventBus` shared by this Cordis tree.
+    pub fn event_bus(&self) -> &Arc<EventBus> {
+        &self.root.events
     }
 
     /// Current scope id, if any.
     pub fn scope(&self) -> Option<ScopeId> {
         self.scope
+    }
+
+    /// Whether service registrations through this context target an isolated scope layer.
+    pub fn is_isolated_scope(&self) -> bool {
+        self.isolated && self.scope.is_some()
     }
 
     /// Underlying fiber owning effects registered through this context.
@@ -120,9 +149,72 @@ impl Context {
         self.provide_named::<S>(std::any::type_name::<S>(), service)
     }
 
+    /// Register a service scoped explicitly to the current `ScopeId` (if present),
+    /// or to root if unscoped.
+    pub fn provide_scoped<S: Send + Sync + 'static>(&self, service: Arc<S>) -> Disposer {
+        self.provide_scoped_named::<S>(std::any::type_name::<S>(), service)
+    }
+
+    /// Register a named service scoped explicitly to the current `ScopeId` (if present).
+    pub fn provide_scoped_named<S: Send + Sync + 'static>(
+        &self,
+        name: impl Into<String>,
+        service: Arc<S>,
+    ) -> Disposer {
+        let Some(sid) = self.scope else {
+            return self.provide_named_global::<S>(name, service);
+        };
+        let name = name.into();
+        let reg_id = self.root.next_reg_id.fetch_add(1, Ordering::Relaxed);
+        let entry = RegisteredService { reg_id, service };
+        self.root
+            .scoped_services_by_type
+            .write()
+            .insert((sid, TypeId::of::<S>()), entry.clone());
+        self.root
+            .scoped_services_by_name
+            .write()
+            .insert((sid, name.clone()), entry);
+
+        let root = Arc::clone(&self.root);
+        let disposer = Disposer::new(move || {
+            {
+                let mut by_type = root.scoped_services_by_type.write();
+                if by_type
+                    .get(&(sid, TypeId::of::<S>()))
+                    .is_some_and(|e| e.reg_id == reg_id)
+                {
+                    by_type.remove(&(sid, TypeId::of::<S>()));
+                }
+            }
+            {
+                let mut by_name = root.scoped_services_by_name.write();
+                if by_name
+                    .get(&(sid, name.clone()))
+                    .is_some_and(|e| e.reg_id == reg_id)
+                {
+                    by_name.remove(&(sid, name));
+                }
+            }
+        });
+        self.fiber.add_disposer(disposer.clone());
+        disposer
+    }
+
     /// Register a service by both `TypeId` and Cordis string name (e.g. `"sessions"`, `"agents"`).
-    /// Uses a monotonic registration ID to prevent ABA clobbering on service replacement.
+    /// When `self` is an `isolated_scope(...)`, registrations stay scoped to `self.scope`.
     pub fn provide_named<S: Send + Sync + 'static>(
+        &self,
+        name: impl Into<String>,
+        service: Arc<S>,
+    ) -> Disposer {
+        if self.isolated && self.scope.is_some() {
+            return self.provide_scoped_named::<S>(name, service);
+        }
+        self.provide_named_global::<S>(name, service)
+    }
+
+    fn provide_named_global<S: Send + Sync + 'static>(
         &self,
         name: impl Into<String>,
         service: Arc<S>,
@@ -161,20 +253,46 @@ impl Context {
         disposer
     }
 
-    /// Retrieve a typed service from the shared registry.
+    /// Retrieve a typed service walking the scope chain first, then root.
     pub fn get<S: Send + Sync + 'static>(&self) -> Option<Arc<S>> {
+        if let Some(sid) = self.scope {
+            let scoped = self.root.scoped_services_by_type.read();
+            for ancestor in self.root.events.scope_chain_of(Some(sid)) {
+                if let Some(entry) = scoped.get(&(ancestor, TypeId::of::<S>()))
+                    && let Ok(s) = Arc::clone(&entry.service).downcast::<S>()
+                {
+                    return Some(s);
+                }
+            }
+        }
         let guard = self.root.services_by_type.read();
         let entry = guard.get(&TypeId::of::<S>())?;
         Arc::clone(&entry.service).downcast::<S>().ok()
     }
 
-    /// Check whether a named service is currently registered (used by `!!js` `ctx.get('...')` & `inject`).
+    /// Check whether a named service is currently registered along the scope chain or root.
     pub fn has_service(&self, name: &str) -> bool {
+        if let Some(sid) = self.scope {
+            let scoped = self.root.scoped_services_by_name.read();
+            for ancestor in self.root.events.scope_chain_of(Some(sid)) {
+                if scoped.contains_key(&(ancestor, name.to_string())) {
+                    return true;
+                }
+            }
+        }
         self.root.services_by_name.read().contains_key(name)
     }
 
-    /// Retrieve a named service as `Arc<dyn Any + Send + Sync>`.
+    /// Retrieve a named service as `Arc<dyn Any + Send + Sync>`, walking scope chain first.
     pub fn get_named(&self, name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+        if let Some(sid) = self.scope {
+            let scoped = self.root.scoped_services_by_name.read();
+            for ancestor in self.root.events.scope_chain_of(Some(sid)) {
+                if let Some(entry) = scoped.get(&(ancestor, name.to_string())) {
+                    return Some(Arc::clone(&entry.service));
+                }
+            }
+        }
         self.root
             .services_by_name
             .read()

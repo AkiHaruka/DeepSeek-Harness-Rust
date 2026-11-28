@@ -1,23 +1,27 @@
-//! Cross-platform shell execution plugins (`tool-pwsh` on Windows, `tool-bash`
-//! on Unix) with background promotion on timeout and sandbox escalation checks.
+//! Cross-platform shell execution plugins (`tool-pwsh` / `tool-bash` and
+//! `tool-pwsh-persistent` / `tool-bash-persistent`) with OS confinement,
+//! background promotion on timeout, and async user approval checks.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::ToolSchema;
+use dsh_sandbox::os::{OsConfinementSpec, spawn_confined_command};
 use dsh_sandbox::{
     SandboxMode, SandboxPolicyService, UserApprovalService, WorkingDirectoryService,
 };
 use dsh_session::SessionStore;
-use dsh_subprocess::{
-    JobStatus, JobsService, ShellEnvService, SubprocessService, kill_process_tree,
-};
+use dsh_subprocess::{JobStatus, JobsService, ShellEnvService};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
+use dsh_util::SessionId;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 
 const DEFAULT_SHELL_TIMEOUT_MS: u64 = 60_000;
 
@@ -99,6 +103,120 @@ impl Plugin for ToolBashPlugin {
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         apply_shell_tool(ctx, config, ShellDialect::Bash)
     }
+}
+
+pub struct ToolPwshPersistentPlugin;
+impl Plugin for ToolPwshPersistentPlugin {
+    fn name(&self) -> &'static str {
+        "tool-pwsh-persistent"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        apply_persistent_shell_tool(ctx, config, ShellDialect::Pwsh)
+    }
+}
+
+pub struct ToolBashPersistentPlugin;
+impl Plugin for ToolBashPersistentPlugin {
+    fn name(&self) -> &'static str {
+        "tool-bash-persistent"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        apply_persistent_shell_tool(ctx, config, ShellDialect::Bash)
+    }
+}
+
+#[derive(Clone)]
+struct PersistentShellState {
+    cwd: PathBuf,
+    last_mode: SandboxMode,
+}
+
+struct PersistentShellService {
+    sessions: Mutex<HashMap<(SessionId, u8), PersistentShellState>>,
+}
+
+impl PersistentShellService {
+    fn get_or_init(
+        ctx: &Context,
+        dialect: ShellDialect,
+        session_id: &SessionId,
+        default_cwd: PathBuf,
+        current_mode: SandboxMode,
+        reset: bool,
+    ) -> (PathBuf, Option<SandboxMode>) {
+        let svc = ctx.get::<Self>().unwrap_or_else(|| {
+            let s = Arc::new(Self {
+                sessions: Mutex::new(HashMap::new()),
+            });
+            ctx.provide_named("persistentShell", Arc::clone(&s));
+            s
+        });
+        let dkey = match dialect {
+            ShellDialect::Pwsh => 0u8,
+            ShellDialect::Bash => 1u8,
+        };
+        let key = (session_id.clone(), dkey);
+        let mut guard = svc.sessions.lock();
+        if reset {
+            guard.remove(&key);
+        }
+        match guard.get_mut(&key) {
+            Some(st) if st.last_mode == current_mode => (st.cwd.clone(), None),
+            Some(st) => {
+                // Sandbox fence: sandbox mode changed since last persistent command.
+                let prev = st.last_mode;
+                st.cwd = default_cwd.clone();
+                st.last_mode = current_mode;
+                (default_cwd, Some(prev))
+            }
+            None => {
+                guard.insert(
+                    key,
+                    PersistentShellState {
+                        cwd: default_cwd.clone(),
+                        last_mode: current_mode,
+                    },
+                );
+                (default_cwd, None)
+            }
+        }
+    }
+
+    fn update_cwd(ctx: &Context, dialect: ShellDialect, session_id: &SessionId, new_cwd: PathBuf) {
+        if let Some(svc) = ctx.get::<Self>() {
+            let dkey = match dialect {
+                ShellDialect::Pwsh => 0u8,
+                ShellDialect::Bash => 1u8,
+            };
+            if let Some(st) = svc.sessions.lock().get_mut(&(session_id.clone(), dkey)) {
+                st.cwd = new_cwd;
+            }
+        }
+    }
+}
+
+fn apply_persistent_shell_tool<'a>(
+    ctx: &'a Context,
+    config: Value,
+    dialect: ShellDialect,
+) -> BoxFuture<'a, anyhow::Result<()>> {
+    Box::pin(async move {
+        let cfg: ShellToolConfig = if config.is_null() {
+            ShellToolConfig::default()
+        } else {
+            serde_json::from_value(config)?
+        };
+        let tools = ctx
+            .get::<ToolsService>()
+            .ok_or_else(|| anyhow::anyhow!("persistent shell tool requires tools service"))?;
+        ctx.fiber()
+            .add_disposer(tools.register(Arc::new(PersistentShellTool {
+                ctx: ctx.clone(),
+                dialect,
+                cfg,
+            })));
+        Ok(())
+    })
 }
 
 fn apply_shell_tool<'a>(
@@ -220,13 +338,28 @@ impl ToolDefinition for ShellCommandTool {
                 .ctx
                 .get::<SandboxPolicyService>()
                 .map(|sp| sp.resolve(session.as_deref(), None));
+            let tool_name = match self.dialect {
+                ShellDialect::Pwsh => "pwsh",
+                ShellDialect::Bash => "bash",
+            };
             if let Some(req_mode) = requested_mode
                 && let Some(ref standing) = standing_policy
                 && mode_rank(req_mode) > mode_rank(standing.mode)
                 && let Some(approval) = self.ctx.get::<UserApprovalService>()
             {
                 let just = exec.arguments.get("justification").and_then(|v| v.as_str());
-                if let Err(msg) = approval.check_escalation(just) {
+                if let Err(msg) = approval
+                    .check_escalation_async(
+                        Some(&self.ctx),
+                        session.as_ref(),
+                        tool_name,
+                        Some(&exec.call_id),
+                        just,
+                        Some(command),
+                        Some(req_mode),
+                    )
+                    .await
+                {
                     return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
                 }
             }
@@ -257,15 +390,6 @@ impl ToolDefinition for ShellCommandTool {
                 }
             };
 
-            let sub = match self.ctx.get::<SubprocessService>() {
-                Some(s) => s,
-                None => {
-                    return ToolExecutionResult::err_text(
-                        exec.call_id.clone(),
-                        "subprocess service unavailable",
-                    );
-                }
-            };
             let env_map = self
                 .ctx
                 .get::<ShellEnvService>()
@@ -275,13 +399,20 @@ impl ToolDefinition for ShellCommandTool {
             let effective_mode = requested_mode
                 .or_else(|| standing_policy.as_ref().map(|p| p.mode))
                 .unwrap_or(SandboxMode::DangerFullAccess);
-            let (prog, args) = maybe_wrap_bwrap(
-                resolve_shell_invocation(self.dialect, command),
-                effective_mode,
-                standing_policy.as_ref().map(|p| p.workspace_root.as_path()),
-            );
-            let mut cmd = sub.build_command(&prog, &args, &cwd, &env_map);
-            let child = match cmd.spawn() {
+            let spec = OsConfinementSpec {
+                mode: effective_mode,
+                workspace_root: standing_policy
+                    .as_ref()
+                    .map(|p| p.workspace_root.clone())
+                    .unwrap_or_else(|| cwd.clone()),
+                additional_writable_roots: standing_policy
+                    .as_ref()
+                    .map(|p| p.additional_writable_roots.clone())
+                    .unwrap_or_default(),
+                temp_root: None,
+            };
+            let (prog, args) = resolve_shell_invocation(self.dialect, command);
+            let spawned = match spawn_confined_command(&spec, &prog, &args, &cwd, &env_map) {
                 Ok(c) => c,
                 Err(e) => {
                     return ToolExecutionResult::err_text(
@@ -298,25 +429,36 @@ impl ToolDefinition for ShellCommandTool {
                 .unwrap_or(self.cfg.timeout_ms)
                 .max(1);
 
+            let (pid, stdout, stderr, wait_fut, ctrl) = spawned.into_parts();
             let Some(jobs) = self.ctx.get::<JobsService>() else {
-                let child_pid = child.id();
+                let mut out_opt = stdout;
+                let mut err_opt = stderr;
+                let t_out = tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut r) = out_opt {
+                        let _ = r.read_to_end(&mut buf).await;
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                });
+                let t_err = tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut r) = err_opt {
+                        let _ = r.read_to_end(&mut buf).await;
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                });
                 let res = tokio::select! {
                     _ = exec.cancel.cancelled() => {
-                        if let Some(pid) = child_pid {
-                            kill_process_tree(pid).await;
-                        }
+                        let _ = ctrl.kill();
                         return ToolExecutionResult::err_text(
                             exec.call_id.clone(),
                             "Shell command cancelled",
                         );
                     }
-                    r = tokio::time::timeout(
-                        Duration::from_millis(timeout_ms),
-                        child.wait_with_output(),
-                    ) => r
+                    r = tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut) => r
                 };
-                let output = match res {
-                    Ok(Ok(out)) => out,
+                let status = match res {
+                    Ok(Ok(st)) => st,
                     Ok(Err(e)) => {
                         return ToolExecutionResult::err_text(
                             exec.call_id.clone(),
@@ -324,9 +466,7 @@ impl ToolDefinition for ShellCommandTool {
                         );
                     }
                     Err(_) => {
-                        if let Some(pid) = child_pid {
-                            kill_process_tree(pid).await;
-                        }
+                        let _ = ctrl.kill();
                         return ToolExecutionResult::err_text(
                             exec.call_id.clone(),
                             format!("Command timed out after {timeout_ms}ms"),
@@ -335,16 +475,16 @@ impl ToolDefinition for ShellCommandTool {
                 };
                 let combined = format!(
                     "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
+                    t_out.await.unwrap_or_default(),
+                    t_err.await.unwrap_or_default()
                 );
-                let code = output.status.code().unwrap_or(-1);
+                let code = status.code().unwrap_or(-1);
                 return ToolExecutionResult {
                     call_id: exec.call_id.clone(),
                     content: vec![dsh_llm::ContentBlock::Text {
                         text: format!("exit_code={code}\n{combined}"),
                     }],
-                    is_error: !output.status.success(),
+                    is_error: !status.success(),
                     meta: None,
                 };
             };
@@ -353,7 +493,19 @@ impl ToolDefinition for ShellCommandTool {
                 ShellDialect::Pwsh => "pwsh",
                 ShellDialect::Bash => "bash",
             };
-            let job_id = jobs.spawn_child(kind, command, &cwd, child);
+            let wait_code = Box::pin(async move { wait_fut.await.ok().and_then(|s| s.code()) });
+            let job_id = jobs.spawn_managed_streams(
+                kind,
+                command,
+                &cwd,
+                pid,
+                stdout,
+                stderr,
+                wait_code,
+                Some(Box::new(move || {
+                    let _ = ctrl.kill();
+                })),
+            );
             if run_in_background {
                 return ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
@@ -447,40 +599,246 @@ fn resolve_shell_invocation(
     }
 }
 
-fn maybe_wrap_bwrap(
-    invocation: (String, Vec<String>),
-    mode: SandboxMode,
-    workspace_root: Option<&std::path::Path>,
-) -> (String, Vec<String>) {
-    #[cfg(target_os = "linux")]
-    {
-        if mode != SandboxMode::DangerFullAccess && which_exists("bwrap") {
-            let (prog, args) = invocation;
-            let mut bwrap_args = vec![
-                "--ro-bind".into(),
-                "/".into(),
-                "/".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--proc".into(),
-                "/proc".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-            ];
-            if mode == SandboxMode::WorkspaceWrite
-                && let Some(ws) = workspace_root
-            {
-                let ws_str = ws.to_string_lossy().into_owned();
-                bwrap_args.extend(["--bind".into(), ws_str.clone(), ws_str]);
-            }
-            bwrap_args.push("--".into());
-            bwrap_args.push(prog);
-            bwrap_args.extend(args);
-            return ("bwrap".to_string(), bwrap_args);
+struct PersistentShellTool {
+    ctx: Context,
+    dialect: ShellDialect,
+    cfg: ShellToolConfig,
+}
+
+impl ToolDefinition for PersistentShellTool {
+    fn schema(&self) -> ToolSchema {
+        let name = match self.dialect {
+            ShellDialect::Pwsh => "pwsh_persistent",
+            ShellDialect::Bash => "bash_persistent",
+        };
+        ToolSchema {
+            defer_loading: None,
+            name: name.into(),
+            description: format!(
+                "Execute a {name} command while preserving working directory across invocations under the session sandbox policy."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to execute" },
+                    "workdir": { "type": "string", "description": "Optional explicit working directory override" },
+                    "reset": { "type": "boolean", "description": "Reset persistent shell state before executing" },
+                    "timeoutMs": { "type": "integer", "minimum": 1 },
+                    "sandbox_permissions": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"] },
+                    "justification": { "type": "string" }
+                },
+                "required": ["command"]
+            }),
         }
     }
-    let _ = (mode, workspace_root);
-    invocation
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(command) = exec.arguments.get("command").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "command is required");
+            };
+            let reset = exec
+                .arguments
+                .get("reset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let session = self
+                .ctx
+                .get::<SessionStore>()
+                .and_then(|s| s.get(&exec.session_id));
+
+            let requested_mode = match exec
+                .arguments
+                .get("sandbox_permissions")
+                .and_then(|v| v.as_str())
+            {
+                Some(s) => match SandboxMode::parse_str(s) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
+                    }
+                },
+                None => None,
+            };
+
+            let standing_policy = self
+                .ctx
+                .get::<SandboxPolicyService>()
+                .map(|sp| sp.resolve(session.as_deref(), None));
+            let tool_name = match self.dialect {
+                ShellDialect::Pwsh => "pwsh_persistent",
+                ShellDialect::Bash => "bash_persistent",
+            };
+            if let Some(req_mode) = requested_mode
+                && let Some(ref standing) = standing_policy
+                && mode_rank(req_mode) > mode_rank(standing.mode)
+                && let Some(approval) = self.ctx.get::<UserApprovalService>()
+            {
+                let just = exec.arguments.get("justification").and_then(|v| v.as_str());
+                if let Err(msg) = approval
+                    .check_escalation_async(
+                        Some(&self.ctx),
+                        session.as_ref(),
+                        tool_name,
+                        Some(&exec.call_id),
+                        just,
+                        Some(command),
+                        Some(req_mode),
+                    )
+                    .await
+                {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
+                }
+            }
+
+            let effective_mode = requested_mode
+                .or_else(|| standing_policy.as_ref().map(|p| p.mode))
+                .unwrap_or(SandboxMode::DangerFullAccess);
+            let default_cwd = self
+                .ctx
+                .get::<WorkingDirectoryService>()
+                .map(|wd| wd.resolve_for_session(session.as_deref()))
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+            let (mut cwd, fenced_prev) = PersistentShellService::get_or_init(
+                &self.ctx,
+                self.dialect,
+                &exec.session_id,
+                default_cwd.clone(),
+                effective_mode,
+                reset,
+            );
+
+            if let Some(w) = exec.arguments.get("workdir").and_then(|v| v.as_str()) {
+                cwd = if let Some(wd) = self.ctx.get::<WorkingDirectoryService>() {
+                    match wd.resolve_path(&cwd, w) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return ToolExecutionResult::err_text(
+                                exec.call_id.clone(),
+                                e.to_string(),
+                            );
+                        }
+                    }
+                } else {
+                    cwd.join(w)
+                };
+            }
+
+            let marker = format!("__DSH_PERSIST_CWD_{}__", exec.call_id.as_str());
+            let wrapped_cmd = match self.dialect {
+                ShellDialect::Pwsh => format!(
+                    "$__dsh_ec = 0\ntry {{ {command} }} catch {{ Write-Error $_; $__dsh_ec = 1 }}\nif ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) {{ $__dsh_ec = $LASTEXITCODE }}\nWrite-Output ('{marker}=' + (Get-Location).Path)\nexit $__dsh_ec"
+                ),
+                ShellDialect::Bash => format!(
+                    "{command}\n__dsh_ec=$?\nprintf '\\n%s=%s\\n' '{marker}' \"$(pwd -P)\"\nexit $__dsh_ec"
+                ),
+            };
+            let env_map = self
+                .ctx
+                .get::<ShellEnvService>()
+                .map(|e| e.snapshot())
+                .unwrap_or_default();
+            let spec = OsConfinementSpec {
+                mode: effective_mode,
+                workspace_root: standing_policy
+                    .as_ref()
+                    .map(|p| p.workspace_root.clone())
+                    .unwrap_or_else(|| default_cwd.clone()),
+                additional_writable_roots: standing_policy
+                    .as_ref()
+                    .map(|p| p.additional_writable_roots.clone())
+                    .unwrap_or_default(),
+                temp_root: None,
+            };
+            let (prog, args) = resolve_shell_invocation(self.dialect, &wrapped_cmd);
+            let spawned = match spawn_confined_command(&spec, &prog, &args, &cwd, &env_map) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("Failed to spawn {prog}: {e}"),
+                    );
+                }
+            };
+            let timeout_ms = exec
+                .arguments
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(self.cfg.timeout_ms)
+                .max(1);
+
+            let (_pid, mut stdout, mut stderr, wait_fut, ctrl) = spawned.into_parts();
+            let t_out = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = stdout {
+                    let _ = r.read_to_end(&mut buf).await;
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let t_err = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut r) = stderr {
+                    let _ = r.read_to_end(&mut buf).await;
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let status = tokio::select! {
+                _ = exec.cancel.cancelled() => {
+                    let _ = ctrl.kill();
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), "Persistent shell command cancelled");
+                }
+                r = tokio::time::timeout(Duration::from_millis(timeout_ms), wait_fut) => match r {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return ToolExecutionResult::err_text(exec.call_id.clone(), format!("Process wait failed: {e}")),
+                    Err(_) => {
+                        let _ = ctrl.kill();
+                        return ToolExecutionResult::err_text(exec.call_id.clone(), format!("Command timed out after {timeout_ms}ms"));
+                    }
+                }
+            };
+
+            let raw_out = t_out.await.unwrap_or_default();
+            let raw_err = t_err.await.unwrap_or_default();
+            let prefix = format!("{marker}=");
+            let mut filtered_lines = Vec::new();
+            for line in raw_out.lines() {
+                if let Some(new_cwd) = line.strip_prefix(&prefix) {
+                    let trimmed = new_cwd.trim();
+                    if !trimmed.is_empty() {
+                        PersistentShellService::update_cwd(
+                            &self.ctx,
+                            self.dialect,
+                            &exec.session_id,
+                            PathBuf::from(trimmed),
+                        );
+                    }
+                } else {
+                    filtered_lines.push(line);
+                }
+            }
+
+            let mut body = filtered_lines.join("\n");
+            if !raw_err.is_empty() {
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&raw_err);
+            }
+            let fence_note = fenced_prev
+                .map(|p| format!("[sandbox policy changed from {}; persistent state reset]\n", p.as_str()))
+                .unwrap_or_default();
+            let code = status.code().unwrap_or(-1);
+            ToolExecutionResult {
+                call_id: exec.call_id.clone(),
+                content: vec![dsh_llm::ContentBlock::Text {
+                    text: format!("{fence_note}exit_code={code}\n{body}"),
+                }],
+                is_error: !status.success(),
+                meta: None,
+            }
+        })
+    }
 }
 
 fn which_exists(bin: &str) -> bool {

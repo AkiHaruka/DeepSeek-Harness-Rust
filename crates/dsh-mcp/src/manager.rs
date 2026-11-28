@@ -7,7 +7,7 @@ use dsh_llm::ToolSchema;
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::transport::{McpClient, McpRemoteTool};
 
@@ -92,6 +92,8 @@ pub struct McpManagerService {
     servers: Mutex<HashMap<String, ServerRuntime>>,
     tools: Arc<ToolsService>,
     credentials: Option<Arc<CredentialsService>>,
+    tools_changed_tx: mpsc::UnboundedSender<String>,
+    tools_changed_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
 }
 
 impl McpManagerService {
@@ -119,10 +121,34 @@ impl McpManagerService {
                 },
             );
         }
+        let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
         Self {
             servers: Mutex::new(servers),
             tools,
             credentials,
+            tools_changed_tx,
+            tools_changed_rx: Mutex::new(Some(tools_changed_rx)),
+        }
+    }
+
+    /// Spawn a background task reloading tool schemas whenever a connected MCP server
+    /// sends `notifications/tools/list_changed`.
+    pub fn spawn_notification_listener(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        if let Ok(mut guard) = self.tools_changed_rx.try_lock()
+            && let Some(mut rx) = guard.take()
+        {
+            tokio::spawn(async move {
+                while let Some(server_name) = rx.recv().await {
+                    if let Err(err) = this.load_server_tools(&server_name).await {
+                        tracing::warn!(
+                            server = %server_name,
+                            error = %err,
+                            "failed reloading MCP tools after notifications/tools/list_changed"
+                        );
+                    }
+                }
+            });
         }
     }
 
@@ -154,7 +180,7 @@ impl McpManagerService {
             rt.config.clone()
         };
 
-        let client = match self.connect_client(&cfg).await {
+        let client = match self.connect_client(name, &cfg).await {
             Ok(c) => Arc::new(c),
             Err(err) => {
                 let mut guard = self.servers.lock().await;
@@ -267,14 +293,122 @@ impl McpManagerService {
         }
     }
 
-    async fn connect_client(&self, cfg: &McpServerConfig) -> anyhow::Result<McpClient> {
+    pub async fn list_resources(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let clients = self.connected_clients(server).await?;
+        let mut out = Vec::new();
+        let mut next_cursor = None;
+        for (srv, client) in clients {
+            let cur = if server.is_some() { cursor } else { None };
+            match client.list_resources(cur).await {
+                Ok((items, next)) => {
+                    if server.is_some() {
+                        next_cursor = next;
+                    }
+                    for item in items {
+                        out.push(json!({
+                            "server": srv,
+                            "uri": item.uri,
+                            "name": item.name,
+                            "description": item.description,
+                            "mimeType": item.mime_type,
+                        }));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(server = %srv, error = %err, "resources/list unsupported or failed");
+                }
+            }
+        }
+        Ok(json!({
+            "resources": out,
+            "nextCursor": next_cursor,
+        }))
+    }
+
+    pub async fn list_resource_templates(
+        &self,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let clients = self.connected_clients(server).await?;
+        let mut out = Vec::new();
+        let mut next_cursor = None;
+        for (srv, client) in clients {
+            let cur = if server.is_some() { cursor } else { None };
+            match client.list_resource_templates(cur).await {
+                Ok((items, next)) => {
+                    if server.is_some() {
+                        next_cursor = next;
+                    }
+                    for item in items {
+                        out.push(json!({
+                            "server": srv,
+                            "uriTemplate": item.uri_template,
+                            "name": item.name,
+                            "description": item.description,
+                            "mimeType": item.mime_type,
+                        }));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(server = %srv, error = %err, "resources/templates/list unsupported or failed");
+                }
+            }
+        }
+        Ok(json!({
+            "resourceTemplates": out,
+            "nextCursor": next_cursor,
+        }))
+    }
+
+    pub async fn read_resource(&self, server: &str, uri: &str) -> anyhow::Result<Value> {
+        let clients = self.connected_clients(Some(server)).await?;
+        let (_, client) = clients
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("MCP server {server:?} is not connected"))?;
+        client.read_resource(uri).await
+    }
+
+    async fn connected_clients(
+        &self,
+        server: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, Arc<McpClient>)>> {
+        let guard = self.servers.lock().await;
+        if let Some(name) = server.filter(|s| !s.trim().is_empty()) {
+            let rt = guard
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("unknown MCP server {name:?}"))?;
+            let Some(ref client) = rt.client else {
+                anyhow::bail!("MCP server {name:?} is not connected");
+            };
+            return Ok(vec![(name.to_string(), Arc::clone(client))]);
+        }
+        let mut out: Vec<_> = guard
+            .iter()
+            .filter_map(|(k, rt)| rt.client.as_ref().map(|c| (k.clone(), Arc::clone(c))))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    async fn connect_client(
+        &self,
+        server_name: &str,
+        cfg: &McpServerConfig,
+    ) -> anyhow::Result<McpClient> {
+        let tx = Some(self.tools_changed_tx.clone());
         if let Some(url) = cfg.url.as_deref().filter(|u| !u.trim().is_empty()) {
             let expanded_url = self.expand(url)?;
             let mut headers = HashMap::new();
             for (k, v) in &cfg.headers {
                 headers.insert(k.clone(), self.expand(v)?);
             }
-            return McpClient::connect_http(&expanded_url, headers).await;
+            return McpClient::connect_http_named(server_name, &expanded_url, headers, tx).await;
         }
         let command = cfg
             .command
@@ -291,11 +425,13 @@ impl McpManagerService {
         for (k, v) in &cfg.env {
             expanded_env.insert(k.clone(), self.expand(v)?);
         }
-        McpClient::connect_stdio(
+        McpClient::connect_stdio_named(
+            server_name,
             &expanded_cmd,
             &expanded_args,
             &expanded_env,
             cfg.cwd.as_deref(),
+            tx,
         )
         .await
     }
@@ -402,4 +538,170 @@ impl ToolDefinition for McpLoadToolsTool {
 
 pub fn format_remote_tool_list(tools: &[McpRemoteTool]) -> Vec<String> {
     tools.iter().map(|t| t.name.clone()).collect()
+}
+
+/// Strip raw base64 `blob` payloads when rendering `resources/read` results for model context.
+pub fn render_mcp_resource_result(server: &str, uri: &str, raw: &Value) -> Value {
+    let Some(contents) = raw.get("contents").and_then(|v| v.as_array()) else {
+        return raw.clone();
+    };
+    let rendered: Vec<Value> = contents
+        .iter()
+        .map(|entry| {
+            let Some(obj) = entry.as_object() else {
+                return entry.clone();
+            };
+            if let Some(blob) = obj.get("blob").and_then(|v| v.as_str()) {
+                let mime = obj
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("application/octet-stream");
+                let entry_uri = obj.get("uri").and_then(|v| v.as_str()).unwrap_or(uri);
+                json!({
+                    "uri": entry_uri,
+                    "mimeType": mime,
+                    "text": format!(
+                        "[binary blob omitted ({} base64 chars, {mime}) from mcp://{server}/{entry_uri}]",
+                        blob.len()
+                    )
+                })
+            } else {
+                entry.clone()
+            }
+        })
+        .collect();
+    json!({ "contents": rendered })
+}
+
+pub struct ListMcpResourcesTool {
+    manager: Arc<McpManagerService>,
+}
+
+impl ListMcpResourcesTool {
+    pub fn new(manager: Arc<McpManagerService>) -> Self {
+        Self { manager }
+    }
+}
+
+impl ToolDefinition for ListMcpResourcesTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "list_mcp_resources".to_string(),
+            description: "List available resources exposed by connected MCP servers (or one named server)."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional MCP server name" },
+                    "cursor": { "type": "string", "description": "Optional pagination cursor" }
+                }
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let server = exec.arguments.get("server").and_then(|v| v.as_str());
+            let cursor = exec.arguments.get("cursor").and_then(|v| v.as_str());
+            match self.manager.list_resources(server, cursor).await {
+                Ok(val) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                ),
+                Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),
+            }
+        })
+    }
+}
+
+pub struct ListMcpResourceTemplatesTool {
+    manager: Arc<McpManagerService>,
+}
+
+impl ListMcpResourceTemplatesTool {
+    pub fn new(manager: Arc<McpManagerService>) -> Self {
+        Self { manager }
+    }
+}
+
+impl ToolDefinition for ListMcpResourceTemplatesTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "list_mcp_resource_templates".to_string(),
+            description: "List parameterized URI templates exposed by connected MCP servers."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Optional MCP server name" },
+                    "cursor": { "type": "string", "description": "Optional pagination cursor" }
+                }
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let server = exec.arguments.get("server").and_then(|v| v.as_str());
+            let cursor = exec.arguments.get("cursor").and_then(|v| v.as_str());
+            match self.manager.list_resource_templates(server, cursor).await {
+                Ok(val) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
+                ),
+                Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),
+            }
+        })
+    }
+}
+
+pub struct ReadMcpResourceTool {
+    manager: Arc<McpManagerService>,
+}
+
+impl ReadMcpResourceTool {
+    pub fn new(manager: Arc<McpManagerService>) -> Self {
+        Self { manager }
+    }
+}
+
+impl ToolDefinition for ReadMcpResourceTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "read_mcp_resource".to_string(),
+            description: "Read the contents of a specific MCP resource by server name and URI (binary blobs are summarized cleanly).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string" },
+                    "uri": { "type": "string" }
+                },
+                "required": ["server", "uri"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(server) = exec.arguments.get("server").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "server is required");
+            };
+            let Some(uri) = exec.arguments.get("uri").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "uri is required");
+            };
+            match self.manager.read_resource(server, uri).await {
+                Ok(raw) => {
+                    let safe = render_mcp_resource_result(server, uri, &raw);
+                    ToolExecutionResult::ok_text(
+                        exec.call_id.clone(),
+                        serde_json::to_string_pretty(&safe).unwrap_or_else(|_| safe.to_string()),
+                    )
+                }
+                Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),
+            }
+        })
+    }
 }

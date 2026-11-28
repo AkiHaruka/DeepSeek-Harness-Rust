@@ -130,6 +130,16 @@ pub fn derive_messages_from_events(events: &[SessionEvent]) -> Vec<Message> {
     let mut index_by_seq = std::collections::HashMap::<SessionSeq, usize>::new();
 
     for ev in events {
+        if let SessionEventData::ImageOffload { targets } = &ev.payload {
+            for target in targets {
+                if let Some(&pos) = index_by_seq.get(&target.seq)
+                    && let Some(Some(snode)) = surface.get_mut(pos)
+                {
+                    offload_message_images(&mut snode.message, &target.image_indexes);
+                }
+            }
+            continue;
+        }
         let maybe_msg: Option<Message> = match &ev.payload {
             SessionEventData::SystemMessage { message, .. } => {
                 (!message.content.is_empty()).then(|| Message::System(message.clone()))
@@ -188,6 +198,23 @@ pub fn derive_messages_from_events(events: &[SessionEvent]) -> Vec<Message> {
     }
 
     surface.into_iter().flatten().map(|n| n.message).collect()
+}
+
+fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
+    let blocks = match message {
+        Message::User(u) => &mut u.content,
+        Message::Tool(t) => &mut t.content,
+        _ => return,
+    };
+    let mut img_idx = 0usize;
+    for block in blocks.iter_mut() {
+        if let dsh_llm::ContentBlock::Image { offloaded, .. } = block {
+            if image_indexes.binary_search(&img_idx).is_ok() {
+                *offloaded = Some(true);
+            }
+            img_idx += 1;
+        }
+    }
 }
 
 #[cfg(test)]

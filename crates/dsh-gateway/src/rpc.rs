@@ -100,11 +100,34 @@ pub type HttpRouteHandlerFn = Arc<
         + Sync,
 >;
 
+#[derive(Debug, Clone)]
+pub struct HttpEndpointContext {
+    pub principal: crate::remote_access::PeerPrincipal,
+    pub method: axum::http::Method,
+    pub path: String,
+    pub query: String,
+    pub headers: axum::http::HeaderMap,
+    pub body: axum::body::Bytes,
+}
+
+pub type HttpEndpointHandlerFn = Arc<
+    dyn Fn(HttpEndpointContext) -> BoxFuture<'static, axum::response::Response> + Send + Sync,
+>;
+
+struct RegisteredHttpEndpoint {
+    method: axum::http::Method,
+    path: String,
+    prefix: bool,
+    handler: HttpEndpointHandlerFn,
+}
+
 /// Typert Remote Gateway registry (`ctx.typertGateway`).
 pub struct TypertGatewayService {
     rpc_handlers: RwLock<HashMap<String, RpcHandlerFn>>,
     stream_openers: RwLock<HashMap<String, StreamOpenerFn>>,
     http_routes: RwLock<HashMap<String, HttpRouteHandlerFn>>,
+    http_endpoints: RwLock<Vec<RegisteredHttpEndpoint>>,
+    remote_access: RwLock<Option<Arc<crate::remote_access::RemoteAccessService>>>,
     events_tx: broadcast::Sender<Value>,
 }
 
@@ -115,11 +138,27 @@ impl TypertGatewayService {
             rpc_handlers: RwLock::new(HashMap::new()),
             stream_openers: RwLock::new(HashMap::new()),
             http_routes: RwLock::new(HashMap::new()),
+            http_endpoints: RwLock::new(Vec::new()),
+            remote_access: RwLock::new(None),
             events_tx,
         });
         svc.register_builtin_events();
         ctx.provide_named("typertGateway", Arc::clone(&svc));
+        if let Some(ra) = ctx
+            .get_named("remoteAccess")
+            .and_then(|v| v.downcast::<crate::remote_access::RemoteAccessService>().ok())
+        {
+            ra.bind_gateway(&svc);
+        }
         svc
+    }
+
+    pub fn set_remote_access(&self, ra: Option<Arc<crate::remote_access::RemoteAccessService>>) {
+        *self.remote_access.write() = ra;
+    }
+
+    pub fn remote_access(&self) -> Option<Arc<crate::remote_access::RemoteAccessService>> {
+        self.remote_access.read().clone()
     }
 
     fn register_builtin_events(self: &Arc<Self>) {
@@ -221,5 +260,47 @@ impl TypertGatewayService {
 
     pub fn get_http_route(&self, path: &str) -> Option<HttpRouteHandlerFn> {
         self.http_routes.read().get(path).cloned()
+    }
+
+    pub fn register_http_endpoint<F>(
+        &self,
+        method: axum::http::Method,
+        path: impl Into<String>,
+        prefix: bool,
+        handler: F,
+    ) where
+        F: Fn(HttpEndpointContext) -> BoxFuture<'static, axum::response::Response>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let path = path.into();
+        let mut endpoints = self.http_endpoints.write();
+        endpoints.retain(|e| !(e.method == method && e.path == path && e.prefix == prefix));
+        endpoints.push(RegisteredHttpEndpoint {
+            method,
+            path,
+            prefix,
+            handler: Arc::new(handler),
+        });
+    }
+
+    pub fn match_http_endpoint(
+        &self,
+        method: &axum::http::Method,
+        path: &str,
+    ) -> Option<HttpEndpointHandlerFn> {
+        let endpoints = self.http_endpoints.read();
+        if let Some(exact) = endpoints
+            .iter()
+            .find(|e| e.method == *method && !e.prefix && e.path == path)
+        {
+            return Some(Arc::clone(&exact.handler));
+        }
+        endpoints
+            .iter()
+            .filter(|e| e.method == *method && e.prefix && path.starts_with(&e.path))
+            .max_by_key(|e| e.path.len())
+            .map(|e| Arc::clone(&e.handler))
     }
 }

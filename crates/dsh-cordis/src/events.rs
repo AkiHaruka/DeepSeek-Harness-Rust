@@ -48,18 +48,30 @@ struct HookEntry {
 }
 
 impl HookEntry {
-    fn matches(&self, dispatch_scope: Option<ScopeId>) -> bool {
+    fn matches(&self, bus: &EventBus, dispatch_scope: Option<ScopeId>) -> bool {
         if self.global || self.scope.is_none() {
             return true;
         }
-        // Agent-scoped listeners only match dispatches carrying that exact ScopeId.
-        dispatch_scope == self.scope
+        let Some(listener_scope) = self.scope else {
+            return true;
+        };
+        // Walk child -> parent ancestors so an enclosing scope observes descendants
+        // without leaking events down to sibling or descendant scopes.
+        let mut cursor = dispatch_scope;
+        while let Some(cur) = cursor {
+            if cur == listener_scope {
+                return true;
+            }
+            cursor = bus.scope_parent_of(cur);
+        }
+        false
     }
 }
 
 pub struct EventBus {
     next_id: AtomicU64,
     hooks: RwLock<HashMap<String, Vec<HookEntry>>>,
+    scope_parents: RwLock<HashMap<ScopeId, ScopeId>>,
 }
 
 impl EventBus {
@@ -67,7 +79,52 @@ impl EventBus {
         Self {
             next_id: AtomicU64::new(1),
             hooks: RwLock::new(HashMap::new()),
+            scope_parents: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn bind_scope_parent(&self, key: ScopeId, parent: ScopeId) -> Result<(), String> {
+        let mut map = self.scope_parents.write();
+        if map.contains_key(&key) {
+            return Err("dsh-scope: scope key is already bound to a parent".into());
+        }
+        Self::link_parent_locked(&mut map, key, parent)
+    }
+
+    pub fn rebind_scope_parent(&self, key: ScopeId, parent: ScopeId) -> Result<(), String> {
+        let mut map = self.scope_parents.write();
+        Self::link_parent_locked(&mut map, key, parent)
+    }
+
+    pub fn scope_parent_of(&self, key: ScopeId) -> Option<ScopeId> {
+        self.scope_parents.read().get(&key).copied()
+    }
+
+    pub fn scope_chain_of(&self, key: Option<ScopeId>) -> Vec<ScopeId> {
+        let map = self.scope_parents.read();
+        let mut chain = Vec::new();
+        let mut cursor = key;
+        while let Some(k) = cursor {
+            chain.push(k);
+            cursor = map.get(&k).copied();
+        }
+        chain
+    }
+
+    fn link_parent_locked(
+        map: &mut HashMap<ScopeId, ScopeId>,
+        key: ScopeId,
+        parent: ScopeId,
+    ) -> Result<(), String> {
+        let mut cursor = Some(parent);
+        while let Some(cur) = cursor {
+            if cur == key {
+                return Err("dsh-scope: scope parent link would form a cycle".into());
+            }
+            cursor = map.get(&cur).copied();
+        }
+        map.insert(key, parent);
+        Ok(())
     }
 
     fn insert(
@@ -113,7 +170,7 @@ impl EventBus {
             return Vec::new();
         };
         list.iter()
-            .filter(|h| h.matches(dispatch_scope))
+            .filter(|h| h.matches(self, dispatch_scope))
             .map(|h| Arc::clone(&h.handler))
             .collect()
     }

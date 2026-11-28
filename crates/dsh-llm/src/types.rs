@@ -123,6 +123,8 @@ pub enum ContentBlock {
     File {
         attachment: Value,
     },
+    #[serde(untagged)]
+    Other(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

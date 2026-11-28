@@ -320,10 +320,18 @@ impl JsonlSessionPersistence {
     }
 
     fn parse_header(line: &str, expected_id: &SessionId) -> anyhow::Result<SessionHeader> {
-        let hl: HeaderLine = serde_json::from_str(line)?;
-        if hl.kind != "session" || hl.version != SESSION_FORMAT_VERSION {
-            anyhow::bail!("unsupported session format version {}", hl.version);
+        let mut map = dsh_session_format::migrations::parse_raw_header_line(line)?;
+        let version = map
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("missing session format version"))?;
+        if version != u64::from(SESSION_FORMAT_VERSION) {
+            anyhow::bail!("unsupported session format version {}", version);
         }
+        let hl: HeaderLine = serde_json::from_value(serde_json::Value::Object({
+            map.insert("type".into(), serde_json::Value::String("session".into()));
+            map
+        }))?;
         if &hl.id != expected_id {
             anyhow::bail!(
                 "session header id {:?} does not match expected {:?}",
@@ -332,13 +340,15 @@ impl JsonlSessionPersistence {
             );
         }
         if let Some(ref cwd) = hl.cwd
-            && !Path::new(cwd).is_absolute() {
-                anyhow::bail!("session header cwd must be absolute, got {cwd:?}");
-            }
+            && !Path::new(cwd).is_absolute()
+        {
+            anyhow::bail!("session header cwd must be absolute, got {cwd:?}");
+        }
         if let Some(ref origin) = hl.origin
-            && origin != "subagent" {
-                anyhow::bail!("session header origin must be \"subagent\", got {origin:?}");
-            }
+            && origin != "subagent"
+        {
+            anyhow::bail!("session header origin must be \"subagent\", got {origin:?}");
+        }
         Ok(SessionHeader {
             version: hl.version,
             id: hl.id,
@@ -350,6 +360,86 @@ impl JsonlSessionPersistence {
             delegation_depth: Some(hl.delegation_depth),
             agent_preset: hl.agent_preset,
         })
+    }
+
+    pub fn probe_artifact_in_dir(dir: &Path) -> Option<(PathBuf, u32, bool)> {
+        for &ver in dsh_session_format::ALL_KNOWN_FORMAT_VERSIONS {
+            let z = dir.join(dsh_session_format::session_format_zstd_log_filename(ver));
+            if z.is_file() {
+                return Some((z, ver, true));
+            }
+            let p = dir.join(dsh_session_format::session_format_log_filename(ver));
+            if p.is_file() {
+                return Some((p, ver, false));
+            }
+        }
+        None
+    }
+
+    pub fn locate_artifact(&self, id: &SessionId, cwd: Option<&str>) -> Option<(PathBuf, u32, bool)> {
+        let base_dir = session_log_path(&self.root, cwd, id, JsonlCompression::None)
+            .parent()
+            .map(Path::to_path_buf);
+        if let Some(dir) = base_dir
+            && let Some(hit) = Self::probe_artifact_in_dir(&dir)
+        {
+            return Some(hit);
+        }
+        if cwd.is_none() {
+            let encoded_id = encode_segment(id.as_str());
+            if let Ok(proj_dirs) = fs::read_dir(&self.root) {
+                for proj_ent in proj_dirs.flatten() {
+                    let sess_dir = proj_ent.path().join(&encoded_id);
+                    if let Some(hit) = Self::probe_artifact_in_dir(&sess_dir) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_stored_jsonl(&self, id: &SessionId, cwd: Option<&str>) -> bool {
+        self.locate_artifact(id, cwd).is_some()
+    }
+
+    pub fn stat(
+        &self,
+        id: &SessionId,
+        cwd: Option<&str>,
+    ) -> anyhow::Result<Option<(SessionHeader, dsh_session_format::FormatStatus)>> {
+        let Some((path, _ver, is_zstd)) = self.locate_artifact(id, cwd) else {
+            return Ok(None);
+        };
+        let raw_bytes = if is_zstd {
+            let bytes = fs::read(&path)?;
+            let scan = scan_zstd_frames(&bytes)?;
+            let Some(first) = scan.frames.first() else {
+                anyhow::bail!("empty or header-less Zstandard session log {:?}", path);
+            };
+            decode_zstd_frame(&bytes[first.start..first.end])?
+        } else {
+            fs::read(&path)?
+        };
+        let text = String::from_utf8(raw_bytes)?;
+        let first_line = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("empty session log {:?}", path))?;
+        let raw_val: serde_json::Value = serde_json::from_str(first_line)?;
+        match dsh_session_format::migrate_header_to_current(&raw_val) {
+            dsh_session_format::HeaderReadResult::Current { header, .. } => {
+                let h: SessionHeader = serde_json::from_value(serde_json::Value::Object(header))?;
+                Ok(Some((h, dsh_session_format::FormatStatus::Current)))
+            }
+            dsh_session_format::HeaderReadResult::MigrationRequired { header, .. } => {
+                let h: SessionHeader = serde_json::from_value(serde_json::Value::Object(header))?;
+                Ok(Some((h, dsh_session_format::FormatStatus::MigrationRequired)))
+            }
+            dsh_session_format::HeaderReadResult::Unsupported { reason, .. } => {
+                anyhow::bail!("{reason}")
+            }
+        }
     }
 
     fn decode_artifact(
@@ -384,23 +474,63 @@ impl JsonlSessionPersistence {
         let first = lines
             .next()
             .ok_or_else(|| anyhow::anyhow!("empty session log {:?}", path))?;
-        let header = Self::parse_header(first, expected_id)?;
-
-        let mut events = Vec::new();
-        for (idx, line) in lines.enumerate() {
-            let ev: SessionEvent = serde_json::from_str(line)?;
-            if ev.seq.as_u64() != idx as u64 {
-                anyhow::bail!(
-                    "session {:?} event seq gap: expected {}, got {}",
-                    expected_id.as_str(),
-                    idx,
-                    ev.seq
-                );
+        let raw_hdr_val: serde_json::Value = serde_json::from_str(first)?;
+        let read_hdr = dsh_session_format::migrate_header_to_current(&raw_hdr_val);
+        match read_hdr {
+            dsh_session_format::HeaderReadResult::Current { .. } => {
+                let header = Self::parse_header(first, expected_id)?;
+                let mut events = Vec::new();
+                for (idx, line) in lines.enumerate() {
+                    let ev: SessionEvent = serde_json::from_str(line)?;
+                    if ev.seq.as_u64() != idx as u64 {
+                        anyhow::bail!(
+                            "session {:?} event seq gap: expected {}, got {}",
+                            expected_id.as_str(),
+                            idx,
+                            ev.seq
+                        );
+                    }
+                    events.push(ev);
+                }
+                Ok((header, events, torn_truncate_to))
             }
-            events.push(ev);
+            dsh_session_format::HeaderReadResult::MigrationRequired { .. } => {
+                let hdr_map = dsh_session_format::migrations::parse_raw_header_line(first)?;
+                if hdr_map.get("id").and_then(|v| v.as_str()) != Some(expected_id.as_str()) {
+                    anyhow::bail!(
+                        "legacy session header id does not match expected {:?}",
+                        expected_id.as_str()
+                    );
+                }
+                let mut raw_events = Vec::new();
+                let mut inherited_count = 0u64;
+                for (idx, line) in lines.enumerate() {
+                    let v: serde_json::Value = serde_json::from_str(line)?;
+                    let ev = dsh_session_format::RawSessionEvent::from_value(
+                        &v,
+                        &format!("legacy event {idx}"),
+                    )?;
+                    if ev.event_type == "session/end-seed"
+                        && ev.data.get("inherited").and_then(|b| b.as_bool()) == Some(true)
+                    {
+                        inherited_count = ev.seq;
+                    }
+                    raw_events.push(ev);
+                }
+                let (_stored_ver, header, events) = dsh_session_format::migrate_raw_artifact_to_v4(
+                    dsh_session_format::RawSessionArtifact {
+                        header: hdr_map,
+                        inherited_event_count: inherited_count,
+                        events: raw_events,
+                    },
+                    &[],
+                )?;
+                Ok((header, events, torn_truncate_to))
+            }
+            dsh_session_format::HeaderReadResult::Unsupported { reason, .. } => {
+                anyhow::bail!("{reason}")
+            }
         }
-
-        Ok((header, events, torn_truncate_to))
     }
 }
 
@@ -412,37 +542,8 @@ impl SessionPersistence for JsonlSessionPersistence {
     ) -> BoxFuture<'a, anyhow::Result<OpenedSession>> {
         let id = id.clone();
         let cwd = cwd.map(|s| s.to_string());
-        let root = self.root.clone();
         Box::pin(async move {
-            let zstd_path = session_log_path(&root, cwd.as_deref(), &id, JsonlCompression::Zstd);
-            let plain_path = session_log_path(&root, cwd.as_deref(), &id, JsonlCompression::None);
-            let (path, is_zstd) = if zstd_path.exists() {
-                (zstd_path, true)
-            } else if plain_path.exists() {
-                (plain_path, false)
-            } else if cwd.is_none() {
-                let encoded_id = encode_segment(id.as_str());
-                let mut found: Option<(PathBuf, bool)> = None;
-                if let Ok(proj_dirs) = fs::read_dir(&root) {
-                    for proj_ent in proj_dirs.flatten() {
-                        let sess_dir = proj_ent.path().join(&encoded_id);
-                        let z = sess_dir.join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl.zstd"));
-                        let p = sess_dir.join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl"));
-                        if z.exists() {
-                            found = Some((z, true));
-                            break;
-                        }
-                        if p.exists() {
-                            found = Some((p, false));
-                            break;
-                        }
-                    }
-                }
-                match found {
-                    Some(pair) => pair,
-                    None => return Ok(None),
-                }
-            } else {
+            let Some((path, _ver, is_zstd)) = self.locate_artifact(&id, cwd.as_deref()) else {
                 return Ok(None);
             };
             self.paths.lock().insert(id.clone(), path.clone());
@@ -496,19 +597,13 @@ impl SessionPersistence for JsonlSessionPersistence {
                 let Ok(proj_dirs) = fs::read_dir(&root) else {
                     return Ok(out);
                 };
-                let z_name = format!("session.v{SESSION_FORMAT_VERSION}.jsonl.zstd");
-                let p_name = format!("session.v{SESSION_FORMAT_VERSION}.jsonl");
                 for proj_ent in proj_dirs.flatten() {
                     let Ok(sess_dirs) = fs::read_dir(proj_ent.path()) else {
                         continue;
                     };
                     for sess_ent in sess_dirs.flatten() {
                         let dir = sess_ent.path();
-                        let (path, is_zstd) = if dir.join(&z_name).is_file() {
-                            (dir.join(&z_name), true)
-                        } else if dir.join(&p_name).is_file() {
-                            (dir.join(&p_name), false)
-                        } else {
+                        let Some((path, _ver, is_zstd)) = Self::probe_artifact_in_dir(&dir) else {
                             continue;
                         };
                         let raw_bytes = if is_zstd {
@@ -534,19 +629,22 @@ impl SessionPersistence for JsonlSessionPersistence {
                         };
                         let text = String::from_utf8_lossy(&raw_bytes);
                         if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty())
-                            && let Ok(hl) = serde_json::from_str::<HeaderLine>(first_line)
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(first_line)
                         {
-                            out.push(SessionHeader {
-                                version: hl.version,
-                                id: hl.id,
-                                created_at: hl.created_at,
-                                cwd: hl.cwd,
-                                parent_session: hl.parent_session,
-                                is_seeded: hl.is_seeded,
-                                origin: hl.origin,
-                                delegation_depth: Some(hl.delegation_depth),
-                                agent_preset: hl.agent_preset,
-                            });
+                            match dsh_session_format::migrate_header_to_current(&val) {
+                                dsh_session_format::HeaderReadResult::Current { header, .. }
+                                | dsh_session_format::HeaderReadResult::MigrationRequired { header, .. } => {
+                                    if let Ok(mut parsed) =
+                                        serde_json::from_value::<SessionHeader>(serde_json::Value::Object(header))
+                                    {
+                                        if parsed.delegation_depth.is_none() {
+                                            parsed.delegation_depth = Some(0);
+                                        }
+                                        out.push(parsed);
+                                    }
+                                }
+                                dsh_session_format::HeaderReadResult::Unsupported { .. } => {}
+                            }
                         }
                     }
                 }

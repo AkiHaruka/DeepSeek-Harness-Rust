@@ -1,3 +1,5 @@
+pub mod timing;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -5,7 +7,7 @@ use std::time::Duration;
 use dsh_agent::{AgentDefaultModelService, AgentRegistry};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message};
-use dsh_session::SessionStore;
+use dsh_session::{SessionEventData, SessionHeaderMeta, SessionStore};
 use dsh_storage::StorageJsonService;
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::{SessionId, ToolCallId, now_millis};
@@ -31,14 +33,35 @@ pub struct ScheduleSpec {
     pub weekly: Option<String>,
     #[serde(default)]
     pub cron: Option<String>,
+    #[serde(default)]
+    pub rrule: Option<String>,
+    #[serde(default)]
+    pub time_zone: Option<String>,
 }
 
 impl ScheduleSpec {
     pub fn is_recurring(&self) -> bool {
+        if let Some(ref rr) = self.rrule
+            && let Ok(parsed) = timing::validate_rrule_input(rr)
+        {
+            return !parsed.is_one_shot;
+        }
         self.every_ms.is_some()
             || self.daily.is_some()
             || self.weekly.is_some()
             || self.cron.is_some()
+    }
+
+    pub fn effective_time_zone(&self) -> Option<String> {
+        if let Some(ref tz) = self.time_zone {
+            return Some(tz.clone());
+        }
+        if let Some(ref rr) = self.rrule
+            && let Ok(parsed) = timing::validate_rrule_input(rr)
+        {
+            return Some(parsed.time_zone);
+        }
+        None
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -49,14 +72,18 @@ impl ScheduleSpec {
             self.daily.is_some(),
             self.weekly.is_some(),
             self.cron.is_some(),
+            self.rrule.is_some(),
         ]
         .into_iter()
         .filter(|b| *b)
         .count();
         if count != 1 {
             anyhow::bail!(
-                "exactly one schedule trigger (afterMs, atMs, everyMs, daily, weekly, cron) must be set"
+                "exactly one schedule trigger (afterMs, atMs, everyMs, daily, weekly, cron, rrule) must be set"
             );
+        }
+        if let Some(ref tz) = self.time_zone {
+            timing::canonicalize_time_zone(tz)?;
         }
         if let Some(ms) = self.every_ms
             && ms < 1_000
@@ -64,13 +91,16 @@ impl ScheduleSpec {
             anyhow::bail!("everyMs must be at least 1000ms");
         }
         if let Some(ref d) = self.daily {
-            parse_hh_mm(d)?;
+            timing::parse_hh_mm_ss(d)?;
         }
         if let Some(ref w) = self.weekly {
-            parse_weekly(w)?;
+            timing::parse_weekly_spec(w)?;
         }
         if let Some(ref c) = self.cron {
             CronExpr::parse(c)?;
+        }
+        if let Some(ref rr) = self.rrule {
+            timing::validate_rrule_input(rr)?;
         }
         Ok(())
     }
@@ -85,22 +115,45 @@ impl ScheduleSpec {
         if let Some(every) = self.every_ms {
             return Ok(Some(from_ms.saturating_add(every)));
         }
+        let tz = self.time_zone.as_deref();
         if let Some(ref d) = self.daily {
-            let (hour, min) = parse_hh_mm(d)?;
-            let expr = CronExpr::parse(&format!("{min} {hour} * * *"))?;
-            return Ok(expr.next_after_ms(from_ms));
+            return Ok(Some(timing::next_daily_tz_after_ms(d, tz, from_ms)?));
         }
         if let Some(ref w) = self.weekly {
-            let (dow, hour, min) = parse_weekly(w)?;
-            let expr = CronExpr::parse(&format!("{min} {hour} * * {dow}"))?;
-            return Ok(expr.next_after_ms(from_ms));
+            return Ok(Some(timing::next_weekly_tz_after_ms(w, tz, from_ms)?));
         }
         if let Some(ref c) = self.cron {
             let expr = CronExpr::parse(c)?;
-            return Ok(expr.next_after_ms(from_ms));
+            return Ok(Some(timing::next_cron_tz_after_ms(&expr, tz, from_ms)?));
+        }
+        if let Some(ref rr) = self.rrule {
+            return timing::next_rrule_after_ms(rr, from_ms);
         }
         Ok(None)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTarget {
+    Session {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    NewOnce {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default, rename = "agentPreset")]
+        agent_preset: Option<String>,
+    },
+    New {
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default, rename = "agentPreset")]
+        agent_preset: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +170,12 @@ pub struct ScheduleJob {
     pub run_count: u64,
     pub created_at_ms: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub target: Option<ScheduleTarget>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub last_delivery_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +200,7 @@ pub struct ScheduleService {
     jobs: Mutex<HashMap<String, ScheduleJob>>,
     storage: Option<Arc<StorageJsonService>>,
     deliver: Option<DeliveryFn>,
+    ctx: Mutex<Option<Context>>,
 }
 
 impl ScheduleService {
@@ -160,31 +220,218 @@ impl ScheduleService {
             jobs: Mutex::new(jobs),
             storage,
             deliver,
+            ctx: Mutex::new(None),
         })
     }
 
+    pub fn attach_ctx(&self, ctx: Context) {
+        *self.ctx.lock().expect("schedule ctx lock poisoned") = Some(ctx);
+    }
+
+    fn emit_session_change(&self, target_sid: &str, payload: Value) {
+        if let Some(ref ctx) = *self.ctx.lock().expect("schedule ctx lock poisoned") {
+            ctx.emit("schedule/changed", &());
+            if let Some(store) = ctx.get::<SessionStore>()
+                && let Some(session) = store.get(&SessionId::from(target_sid))
+            {
+                let _ = session.append(SessionEventData::ScheduleChange(payload), None, None);
+            }
+        }
+    }
+
     pub fn create(&self, req: CreateScheduleRequest) -> anyhow::Result<ScheduleJob> {
-        req.spec.validate()?;
+        let sid = req.session_id.clone();
+        self.create_with_target(
+            req.name,
+            req.session_id.clone(),
+            req.prompt,
+            req.spec,
+            Some(ScheduleTarget::Session { session_id: sid }),
+        )
+    }
+
+    pub fn create_with_target(
+        &self,
+        title: String,
+        creator_session_id: String,
+        prompt: String,
+        spec: ScheduleSpec,
+        target: Option<ScheduleTarget>,
+    ) -> anyhow::Result<ScheduleJob> {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() || trimmed_title.chars().count() > timing::MAX_TITLE_LENGTH {
+            anyhow::bail!(
+                "title must be non-empty and at most {} characters",
+                timing::MAX_TITLE_LENGTH
+            );
+        }
+        let trimmed_prompt = prompt.trim().to_string();
+        if trimmed_prompt.is_empty() {
+            anyhow::bail!("prompt must be non-empty");
+        }
+        spec.validate()?;
         let now = now_millis();
-        let next_run_at_ms = req.spec.next_run_after(now)?;
+        let next_run_at_ms = spec.next_run_after(now)?;
+        if next_run_at_ms.is_none() {
+            anyhow::bail!("schedule timing has no future occurrence");
+        }
+        let eff_sid = match &target {
+            Some(ScheduleTarget::Session { session_id }) => session_id.clone(),
+            Some(ScheduleTarget::NewOnce { session_id, .. }) => session_id.clone(),
+            _ => creator_session_id,
+        };
         let job = ScheduleJob {
             id: Uuid::new_v4().to_string(),
-            name: req.name,
-            session_id: req.session_id,
-            prompt: req.prompt,
-            spec: req.spec,
+            name: trimmed_title,
+            session_id: eff_sid,
+            prompt: trimmed_prompt,
+            spec,
             enabled: true,
             next_run_at_ms,
             last_run_at_ms: None,
             run_count: 0,
             created_at_ms: now,
             last_error: None,
+            target,
+            updated_at_ms: now,
+            last_delivery_session_id: None,
         };
         {
             let mut guard = self.jobs.lock().expect("schedule jobs lock poisoned");
             guard.insert(job.id.clone(), job.clone());
         }
         self.persist()?;
+        self.emit_session_change(
+            &job.session_id,
+            json!({ "version": 2, "operation": "create", "id": job.id }),
+        );
+        Ok(job)
+    }
+
+    pub fn view(&self, id: &str) -> Option<ScheduleJob> {
+        self.jobs
+            .lock()
+            .expect("schedule jobs lock poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    pub fn list_filtered(&self, active: Option<bool>, limit: usize, offset: usize) -> (Vec<ScheduleJob>, usize) {
+        let guard = self.jobs.lock().expect("schedule jobs lock poisoned");
+        let mut all: Vec<ScheduleJob> = guard
+            .values()
+            .filter(|j| active.is_none_or(|a| j.enabled == a))
+            .cloned()
+            .collect();
+        all.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| {
+                    a.next_run_at_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.next_run_at_ms.unwrap_or(u64::MAX))
+                })
+                .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+        });
+        let total = all.len();
+        let slice = all.into_iter().skip(offset).take(limit).collect();
+        (slice, total)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_task(
+        &self,
+        id: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+        spec: Option<ScheduleSpec>,
+        target: Option<ScheduleTarget>,
+        active: Option<bool>,
+        expected_updated_at: Option<&str>,
+    ) -> Result<ScheduleJob, (&'static str, String)> {
+        let updated_job: Option<ScheduleJob>;
+        {
+            let mut guard = self.jobs.lock().expect("schedule jobs lock poisoned");
+            let Some(job) = guard.get_mut(id) else {
+                return Err(("schedule_not_found", format!("Unknown schedule id {id:?}")));
+            };
+            if let Some(exp) = expected_updated_at {
+                let current_iso = timing::format_utc_rfc3339(if job.updated_at_ms == 0 {
+                    job.created_at_ms
+                } else {
+                    job.updated_at_ms
+                });
+                if current_iso != exp {
+                    return Err((
+                        "schedule_conflict",
+                        format!("Schedule {id:?} changed (expected {exp}, actual {current_iso})"),
+                    ));
+                }
+            }
+            if let Some(t) = title {
+                let tr = t.trim().to_string();
+                if tr.is_empty() || tr.chars().count() > timing::MAX_TITLE_LENGTH {
+                    return Err((
+                        "invalid_prompt",
+                        "title must be non-empty and at most 120 characters".into(),
+                    ));
+                }
+                job.name = tr;
+            }
+            if let Some(p) = prompt {
+                let tr = p.trim().to_string();
+                if tr.is_empty() {
+                    return Err(("invalid_prompt", "prompt must be non-empty".into()));
+                }
+                job.prompt = tr;
+            }
+            if let Some(s) = spec {
+                s.validate()
+                    .map_err(|e| ("invalid_rule", e.to_string()))?;
+                let next = s
+                    .next_run_after(now_millis())
+                    .map_err(|e| ("invalid_rule", e.to_string()))?;
+                if next.is_none() {
+                    return Err(("not_future", "schedule has no future occurrence".into()));
+                }
+                job.spec = s;
+                job.next_run_at_ms = next;
+            }
+            if let Some(tg) = target {
+                match &tg {
+                    ScheduleTarget::Session { session_id }
+                    | ScheduleTarget::NewOnce { session_id, .. } => {
+                        job.session_id = session_id.clone();
+                    }
+                    ScheduleTarget::New { .. } => {}
+                }
+                job.target = Some(tg);
+            }
+            if let Some(act) = active {
+                if act && job.next_run_at_ms.is_none() {
+                    let next = job
+                        .spec
+                        .next_run_after(now_millis())
+                        .map_err(|e| ("invalid_rule", e.to_string()))?;
+                    if next.is_none() {
+                        return Err((
+                            "not_future",
+                            "cannot resume ended schedule without a future rrule occurrence".into(),
+                        ));
+                    }
+                    job.next_run_at_ms = next;
+                }
+                job.enabled = act;
+            }
+            job.updated_at_ms = now_millis();
+            updated_job = Some(job.clone());
+        }
+        self.persist().map_err(|e| ("internal_error", e.to_string()))?;
+        let job = updated_job.expect("updated job present");
+        self.emit_session_change(
+            &job.session_id,
+            json!({ "version": 2, "operation": "update", "id": job.id }),
+        );
         Ok(job)
     }
 
@@ -272,18 +519,80 @@ impl ScheduleService {
         let _ = self.persist();
 
         let count = due.len();
-        if let Some(ref deliver) = self.deliver {
-            for job in due {
-                let text = format!("[Scheduled reminder: {}]\n{}", job.name, job.prompt);
-                let res = deliver(job.session_id.clone(), text).await;
-                if let Err(err) = res {
-                    let mut guard = self.jobs.lock().expect("schedule jobs lock poisoned");
-                    if let Some(stored) = guard.get_mut(&job.id) {
-                        stored.last_error = Some(err.to_string());
+        for mut job in due {
+            let mut deliver_sid = job.session_id.clone();
+            let mut promote_new_once_to_session = false;
+            let ctx_opt = self.ctx.lock().expect("schedule ctx lock poisoned").clone();
+            if let Some(ref ctx) = ctx_opt
+                && let Some(store) = ctx.get::<SessionStore>()
+            {
+                match &job.target {
+                    Some(ScheduleTarget::NewOnce {
+                        session_id,
+                        cwd,
+                        agent_preset,
+                    }) => {
+                        let sid = SessionId::from(session_id.clone());
+                        if store.get(&sid).is_none() {
+                            let _ = store.create(
+                                sid,
+                                SessionHeaderMeta {
+                                    cwd: cwd.clone(),
+                                    agent_preset: agent_preset.clone(),
+                                    origin: Some("schedule".into()),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        deliver_sid = session_id.clone();
+                        promote_new_once_to_session = true;
                     }
-                    let _ = self.persist();
+                    Some(ScheduleTarget::New { cwd, agent_preset }) => {
+                        let fresh_sid = SessionId::new(format!("sched_{}", Uuid::new_v4()));
+                        let _ = store.create(
+                            fresh_sid.clone(),
+                            SessionHeaderMeta {
+                                cwd: cwd.clone(),
+                                agent_preset: agent_preset.clone(),
+                                origin: Some("schedule".into()),
+                                ..Default::default()
+                            },
+                        );
+                        deliver_sid = fresh_sid.as_str().to_string();
+                    }
+                    _ => {}
                 }
             }
+
+            if let Some(ref deliver) = self.deliver {
+                let text = format!("[Scheduled reminder: {}]\n{}", job.name, job.prompt);
+                let res = deliver(deliver_sid.clone(), text).await;
+                let mut guard = self.jobs.lock().expect("schedule jobs lock poisoned");
+                if let Some(stored) = guard.get_mut(&job.id) {
+                    stored.last_delivery_session_id = Some(deliver_sid.clone());
+                    if promote_new_once_to_session {
+                        stored.target = Some(ScheduleTarget::Session {
+                            session_id: deliver_sid.clone(),
+                        });
+                    }
+                    if let Err(ref err) = res {
+                        stored.last_error = Some(err.to_string());
+                    }
+                }
+                drop(guard);
+                let _ = self.persist();
+            } else if promote_new_once_to_session {
+                let mut guard = self.jobs.lock().expect("schedule jobs lock poisoned");
+                if let Some(stored) = guard.get_mut(&job.id) {
+                    stored.last_delivery_session_id = Some(deliver_sid.clone());
+                    stored.target = Some(ScheduleTarget::Session {
+                        session_id: deliver_sid.clone(),
+                    });
+                }
+                drop(guard);
+                let _ = self.persist();
+            }
+            let _ = &mut job;
         }
         count
     }
@@ -352,6 +661,7 @@ impl Plugin for SchedulePlugin {
                 .or_else(|| ctx.get::<StorageJsonService>());
             let deliver = make_ctx_delivery(ctx);
             let service = Arc::new(ScheduleService::new(storage, Some(deliver))?);
+            service.attach_ctx(ctx.clone());
             ctx.provide_named("schedules", service.clone());
 
             let cancel = CancellationToken::new();
@@ -402,18 +712,19 @@ impl Plugin for ToolSchedulePlugin {
 
             let disposers = vec![
                 tools.register(Arc::new(ScheduleCreateTool {
+                    ctx: ctx.clone(),
                     svc: schedules.clone(),
                 })),
                 tools.register(Arc::new(ScheduleListTool {
+                    ctx: ctx.clone(),
                     svc: schedules.clone(),
                 })),
-                tools.register(Arc::new(ScheduleDeleteTool {
+                tools.register(Arc::new(ScheduleViewTool {
+                    ctx: ctx.clone(),
                     svc: schedules.clone(),
                 })),
-                tools.register(Arc::new(SchedulePauseTool {
-                    svc: schedules.clone(),
-                })),
-                tools.register(Arc::new(ScheduleResumeTool {
+                tools.register(Arc::new(ScheduleEditTool {
+                    ctx: ctx.clone(),
                     svc: schedules.clone(),
                 })),
             ];
@@ -427,7 +738,92 @@ impl Plugin for ToolSchedulePlugin {
     }
 }
 
+fn ensure_schedule_allowed(ctx: &Context, session_id: &SessionId) -> Result<(), ()> {
+    if let Some(store) = ctx.get::<SessionStore>()
+        && let Some(session) = store.get(session_id)
+    {
+        let h = session.header();
+        if h.origin.as_deref() == Some("subagent") || h.delegation_depth.unwrap_or(0) > 0 {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn subagent_err(call_id: ToolCallId) -> ToolExecutionResult {
+    ToolExecutionResult {
+        call_id,
+        content: vec![ContentBlock::Text {
+            text: json!({
+                "code": "subagent_session",
+                "message": "A delegated subagent cannot use scheduled tasks."
+            })
+            .to_string(),
+        }],
+        is_error: true,
+        meta: None,
+    }
+}
+
+fn parse_target_choice(ctx: &Context, session_id: &SessionId, choice: &str) -> Result<ScheduleTarget, String> {
+    let (cwd, agent_preset) = ctx
+        .get::<SessionStore>()
+        .and_then(|s| s.get(session_id))
+        .map(|s| (s.header().cwd.clone(), s.header().agent_preset.clone()))
+        .unwrap_or((None, None));
+    match choice {
+        "this_session" => Ok(ScheduleTarget::Session {
+            session_id: session_id.as_str().to_string(),
+        }),
+        "new_once" => Ok(ScheduleTarget::NewOnce {
+            session_id: format!("sched_{}", Uuid::new_v4()),
+            cwd,
+            agent_preset,
+        }),
+        "new" => Ok(ScheduleTarget::New { cwd, agent_preset }),
+        other => Err(format!(
+            "Invalid target {other:?}; expected this_session, new_once, or new"
+        )),
+    }
+}
+
+fn render_model_task(job: &ScheduleJob) -> Value {
+    let next_ms = job.next_run_at_ms.unwrap_or(job.created_at_ms);
+    let tz = job.spec.effective_time_zone();
+    let updated_ms = if job.updated_at_ms == 0 {
+        job.created_at_ms
+    } else {
+        job.updated_at_ms
+    };
+    let status = if job.enabled {
+        "active"
+    } else if job.next_run_at_ms.is_none() {
+        "ended"
+    } else {
+        "paused"
+    };
+    let mut obj = json!({
+        "id": job.id,
+        "title": job.name,
+        "prompt": job.prompt,
+        "spec": job.spec,
+        "target": job.target.clone().unwrap_or(ScheduleTarget::Session { session_id: job.session_id.clone() }),
+        "status": status,
+        "scheduledAt": timing::format_utc_rfc3339(next_ms),
+        "scheduledAtLocal": timing::format_local_rfc3339(next_ms, tz.as_deref()),
+        "updatedAt": timing::format_utc_rfc3339(updated_ms),
+    });
+    if let Some(last_ms) = job.last_run_at_ms {
+        obj["lastDelivery"] = json!({
+            "deliveredAt": timing::format_utc_rfc3339(last_ms),
+            "targetSessionId": job.last_delivery_session_id.as_deref().unwrap_or(&job.session_id),
+        });
+    }
+    obj
+}
+
 struct ScheduleCreateTool {
+    ctx: Context,
     svc: Arc<ScheduleService>,
 }
 
@@ -436,46 +832,55 @@ impl ToolDefinition for ScheduleCreateTool {
         ToolSchema {
             defer_loading: None,
             name: "schedule_create".to_string(),
-            description: "Schedule a one-shot or recurring prompt reminder for the current session."
-                .to_string(),
+            description: "Create a scheduled task with RFC 5545 DTSTART + RRULE timing and delivery target.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string" },
-                    "prompt": { "type": "string" },
-                    "afterMs": { "type": "integer", "minimum": 1 },
-                    "atMs": { "type": "integer", "minimum": 1 },
-                    "everyMs": { "type": "integer", "minimum": 1000 },
-                    "daily": { "type": "string", "description": "UTC HH:MM" },
-                    "weekly": { "type": "string", "description": "UTC 'mon HH:MM' or '0-6 HH:MM'" },
-                    "cron": { "type": "string", "description": "5-field UTC cron expression" }
+                    "title": { "type": "string", "description": "Short task name (max 120 chars)" },
+                    "prompt": { "type": "string", "description": "Instruction delivered at each occurrence" },
+                    "rrule": { "type": "string", "description": "Two-line RFC 5545 DTSTART + RRULE string" },
+                    "target": { "type": "string", "enum": ["this_session", "new_once", "new"] }
                 },
-                "required": ["name", "prompt"]
+                "required": ["title", "prompt"]
             }),
         }
     }
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(name) = exec.arguments.get("name").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "name is required");
-            };
+            if ensure_schedule_allowed(&self.ctx, &exec.session_id).is_err() {
+                return subagent_err(exec.call_id.clone());
+            }
+            let title = exec
+                .arguments
+                .get("title")
+                .or_else(|| exec.arguments.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let Some(prompt) = exec.arguments.get("prompt").and_then(|v| v.as_str()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "prompt is required");
             };
             let spec: ScheduleSpec = match serde_json::from_value(exec.arguments.clone()) {
                 Ok(s) => s,
-                Err(e) => {
-                    return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string());
-                }
+                Err(e) => return ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             };
-            match self.svc.create(CreateScheduleRequest {
-                name: name.to_string(),
-                session_id: exec.session_id.as_str().to_string(),
-                prompt: prompt.to_string(),
+            let target_str = exec
+                .arguments
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("this_session");
+            let target = match parse_target_choice(&self.ctx, &exec.session_id, target_str) {
+                Ok(t) => t,
+                Err(msg) => return ToolExecutionResult::err_text(exec.call_id.clone(), msg),
+            };
+            match self.svc.create_with_target(
+                title.to_string(),
+                exec.session_id.as_str().to_string(),
+                prompt.to_string(),
                 spec,
-            }) {
-                Ok(job) => ok_json(exec.call_id.clone(), &job),
+                Some(target),
+            ) {
+                Ok(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
             }
         })
@@ -483,6 +888,7 @@ impl ToolDefinition for ScheduleCreateTool {
 }
 
 struct ScheduleListTool {
+    ctx: Context,
     svc: Arc<ScheduleService>,
 }
 
@@ -491,29 +897,63 @@ impl ToolDefinition for ScheduleListTool {
         ToolSchema {
             defer_loading: None,
             name: "schedule_list".to_string(),
-            description: "List scheduled jobs.".to_string(),
-            parameters: json!({ "type": "object", "properties": {} }),
+            description: "List scheduled tasks, active first ordered by next scheduled time.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "active": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                }
+            }),
         }
     }
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let jobs = self.svc.list(Some(exec.session_id.as_str()));
-            ok_json(exec.call_id.clone(), &jobs)
+            if ensure_schedule_allowed(&self.ctx, &exec.session_id).is_err() {
+                return subagent_err(exec.call_id.clone());
+            }
+            let active = exec.arguments.get("active").and_then(|v| v.as_bool());
+            let limit = exec
+                .arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100)
+                .clamp(1, 500) as usize;
+            let offset = exec
+                .arguments
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let (jobs, total) = self.svc.list_filtered(active, limit, offset);
+            let items: Vec<Value> = jobs.iter().map(render_model_task).collect();
+            let shown = items.len();
+            ok_json(
+                exec.call_id.clone(),
+                &json!({
+                    "items": items,
+                    "shown": shown,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )
         })
     }
 }
 
-struct ScheduleDeleteTool {
+struct ScheduleViewTool {
+    ctx: Context,
     svc: Arc<ScheduleService>,
 }
 
-impl ToolDefinition for ScheduleDeleteTool {
+impl ToolDefinition for ScheduleViewTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             defer_loading: None,
-            name: "schedule_delete".to_string(),
-            description: "Delete a scheduled job by id.".to_string(),
+            name: "schedule_view".to_string(),
+            description: "View one scheduled task by id.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
@@ -524,74 +964,116 @@ impl ToolDefinition for ScheduleDeleteTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
+            if ensure_schedule_allowed(&self.ctx, &exec.session_id).is_err() {
+                return subagent_err(exec.call_id.clone());
+            }
             let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
             };
-            match self.svc.delete(id) {
-                Ok(deleted) => ok_json(exec.call_id.clone(), &json!({ "deleted": deleted })),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            match self.svc.view(id) {
+                Some(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
+                None => ok_json(
+                    exec.call_id.clone(),
+                    &json!({ "id": id, "code": "schedule_not_found" }),
+                ),
             }
         })
     }
 }
 
-struct SchedulePauseTool {
+struct ScheduleEditTool {
+    ctx: Context,
     svc: Arc<ScheduleService>,
 }
 
-impl ToolDefinition for SchedulePauseTool {
+impl ToolDefinition for ScheduleEditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             defer_loading: None,
-            name: "schedule_pause".to_string(),
-            description: "Pause a scheduled job by id.".to_string(),
+            name: "schedule_edit".to_string(),
+            description: "Update, pause, resume, or delete one scheduled task by id.".to_string(),
             parameters: json!({
                 "type": "object",
-                "properties": { "id": { "type": "string" } },
-                "required": ["id"]
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["update", "delete"] },
+                    "title": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "rrule": { "type": "string" },
+                    "target": { "type": "string", "enum": ["this_session", "new_once", "new"] },
+                    "active": { "type": "boolean" },
+                    "expectedUpdatedAt": { "type": "string" }
+                },
+                "required": ["id", "action"]
             }),
         }
     }
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
-            };
-            match self.svc.pause(id) {
-                Ok(job) => ok_json(exec.call_id.clone(), &job),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            if ensure_schedule_allowed(&self.ctx, &exec.session_id).is_err() {
+                return subagent_err(exec.call_id.clone());
             }
-        })
-    }
-}
-
-struct ScheduleResumeTool {
-    svc: Arc<ScheduleService>,
-}
-
-impl ToolDefinition for ScheduleResumeTool {
-    fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            defer_loading: None,
-            name: "schedule_resume".to_string(),
-            description: "Resume a paused scheduled job by id.".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "id": { "type": "string" } },
-                "required": ["id"]
-            }),
-        }
-    }
-
-    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
-        Box::pin(async move {
             let Some(id) = exec.arguments.get("id").and_then(|v| v.as_str()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "id is required");
             };
-            match self.svc.resume(id) {
-                Ok(job) => ok_json(exec.call_id.clone(), &job),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            let Some(action) = exec.arguments.get("action").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(exec.call_id.clone(), "action is required");
+            };
+            let expected = exec
+                .arguments
+                .get("expectedUpdatedAt")
+                .and_then(|v| v.as_str());
+
+            if action == "delete" {
+                match self.svc.edit_task(id, None, None, None, None, None, expected) {
+                    Ok(_) => match self.svc.delete(id) {
+                        Ok(true) => ok_json(exec.call_id.clone(), &json!({ "id": id, "deleted": true })),
+                        Ok(false) => ok_json(exec.call_id.clone(), &json!({ "id": id, "code": "schedule_not_found" })),
+                        Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+                    },
+                    Err((code, msg)) if code == "schedule_conflict" || code == "schedule_not_found" => {
+                        ok_json(exec.call_id.clone(), &json!({ "id": id, "code": code, "message": msg }))
+                    }
+                    Err((_, msg)) => ToolExecutionResult::err_text(exec.call_id.clone(), msg),
+                }
+            } else if action == "update" {
+                let title = exec.arguments.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let prompt = exec.arguments.get("prompt").and_then(|v| v.as_str()).map(str::to_string);
+                let spec = exec.arguments.get("rrule").and_then(|v| v.as_str()).map(|rr| ScheduleSpec {
+                    rrule: Some(rr.to_string()),
+                    ..Default::default()
+                });
+                let target = match exec.arguments.get("target").and_then(|v| v.as_str()) {
+                    Some(t) => match parse_target_choice(&self.ctx, &exec.session_id, t) {
+                        Ok(parsed) => Some(parsed),
+                        Err(msg) => return ToolExecutionResult::err_text(exec.call_id.clone(), msg),
+                    },
+                    None => None,
+                };
+                let active = exec.arguments.get("active").and_then(|v| v.as_bool());
+                if title.is_none()
+                    && prompt.is_none()
+                    && spec.is_none()
+                    && target.is_none()
+                    && active.is_none()
+                {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        "update requires at least one of title, prompt, rrule, target, or active",
+                    );
+                }
+                match self.svc.edit_task(id, title, prompt, spec, target, active, expected) {
+                    Ok(job) => ok_json(exec.call_id.clone(), &render_model_task(&job)),
+                    Err((code, msg)) => {
+                        ok_json(exec.call_id.clone(), &json!({ "id": id, "code": code, "message": msg }))
+                    }
+                }
+            } else {
+                ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    format!("Unknown action {action:?}; expected update or delete"),
+                )
             }
         })
     }
@@ -600,41 +1082,6 @@ impl ToolDefinition for ScheduleResumeTool {
 fn ok_json<T: Serialize>(call_id: ToolCallId, value: &T) -> ToolExecutionResult {
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
     ToolExecutionResult::ok_text(call_id, text)
-}
-
-fn parse_hh_mm(s: &str) -> anyhow::Result<(u32, u32)> {
-    let (h, m) = s
-        .trim()
-        .split_once(':')
-        .ok_or_else(|| anyhow::anyhow!("expected HH:MM, got {s}"))?;
-    let hour: u32 = h.parse()?;
-    let min: u32 = m.parse()?;
-    if hour > 23 || min > 59 {
-        anyhow::bail!("invalid HH:MM: {s}");
-    }
-    Ok((hour, min))
-}
-
-fn parse_weekly(s: &str) -> anyhow::Result<(u32, u32, u32)> {
-    let mut parts = s.split_whitespace();
-    let day = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("expected '<day> HH:MM', got {s}"))?;
-    let hm = parts
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("expected '<day> HH:MM', got {s}"))?;
-    let dow = match day.to_ascii_lowercase().as_str() {
-        "0" | "7" | "sun" | "sunday" => 0,
-        "1" | "mon" | "monday" => 1,
-        "2" | "tue" | "tuesday" => 2,
-        "3" | "wed" | "wednesday" => 3,
-        "4" | "thu" | "thursday" => 4,
-        "5" | "fri" | "friday" => 5,
-        "6" | "sat" | "saturday" => 6,
-        _ => anyhow::bail!("invalid weekday: {day}"),
-    };
-    let (hour, min) = parse_hh_mm(hm)?;
-    Ok((dow, hour, min))
 }
 
 struct CronField {
@@ -700,6 +1147,21 @@ impl CronExpr {
             mon: CronField::parse(fields[3], 1, 12)?,
             dow: CronField::parse(fields[4], 0, 6)?,
         })
+    }
+
+    pub(crate) fn matches_ymdhms(
+        &self,
+        month: u32,
+        day: u32,
+        dow: u32,
+        hour: u32,
+        min: u32,
+    ) -> bool {
+        self.min.matches(min)
+            && self.hour.matches(hour)
+            && self.dom.matches(day)
+            && self.mon.matches(month)
+            && self.dow.matches(dow)
     }
 
     pub fn next_after_ms(&self, from_ms: u64) -> Option<u64> {
@@ -809,5 +1271,121 @@ mod tests {
         let base_ms = 0; // 1970-01-01 00:00:00 UTC
         let next = expr.next_after_ms(base_ms).unwrap();
         assert_eq!(next, (14 * 60 + 30) * 60_000);
+    }
+
+    #[tokio::test]
+    async fn rrule_iana_dst_subagent_block_and_optimistic_edit_conflict_work() {
+        use dsh_tools::ToolsPlugin;
+
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let main_sid = SessionId::new("sched_main");
+        let sub_sid = SessionId::new("sched_sub");
+        store
+            .create(main_sid.clone(), SessionHeaderMeta::default())
+            .unwrap();
+        store
+            .create(
+                sub_sid.clone(),
+                SessionHeaderMeta {
+                    origin: Some("subagent".into()),
+                    delegation_depth: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SchedulePlugin.apply(&ctx, Value::Null).await.unwrap();
+        ToolSchedulePlugin.apply(&ctx, Value::Null).await.unwrap();
+
+        let tools = ctx.get::<ToolsService>().unwrap();
+        // Subagent cannot invoke schedule tools.
+        let sub_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("s1"),
+                name: "schedule_list".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({}),
+                session_id: sub_sid,
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(sub_res.is_error);
+        assert!(format!("{:?}", sub_res.content).contains("subagent_session"));
+
+        // Create RRULE schedule with IANA timezone and optimistic edit conflict check.
+        let created = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("s2"),
+                name: "schedule_create".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({
+                    "title": "Daily standup check",
+                    "prompt": "Summarize sprint status",
+                    "rrule": "DTSTART;TZID=Asia/Shanghai:20260101T090000\nRRULE:FREQ=DAILY;INTERVAL=1",
+                    "target": "new_once"
+                }),
+                session_id: main_sid.clone(),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!created.is_error, "{:?}", created.content);
+        let task_val: Value = serde_json::from_str(match &created.content[0] {
+            ContentBlock::Text { text } => text,
+            _ => panic!("expected text"),
+        })
+        .unwrap();
+        let tid = task_val["id"].as_str().unwrap().to_string();
+        let updated_at = task_val["updatedAt"].as_str().unwrap().to_string();
+
+        // Stale expectedUpdatedAt yields schedule_conflict.
+        let conflict = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("s3"),
+                name: "schedule_edit".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({
+                    "id": tid,
+                    "action": "update",
+                    "active": false,
+                    "expectedUpdatedAt": "1970-01-01T00:00:00.000Z"
+                }),
+                session_id: main_sid.clone(),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(format!("{:?}", conflict.content).contains("schedule_conflict"));
+
+        // Matching expectedUpdatedAt updates cleanly.
+        let updated = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("s4"),
+                name: "schedule_edit".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({
+                    "id": tid,
+                    "action": "update",
+                    "active": false,
+                    "expectedUpdatedAt": updated_at
+                }),
+                session_id: main_sid,
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!updated.is_error, "{:?}", updated.content);
+        assert!(format!("{:?}", updated.content).contains("paused"));
     }
 }

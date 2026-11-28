@@ -93,6 +93,13 @@ impl SkillService {
         out
     }
 
+    pub fn register_inline(&self, meta: SkillMeta) {
+        self.skills
+            .lock()
+            .expect("skills lock poisoned")
+            .insert(meta.name.clone(), meta);
+    }
+
     pub fn get(&self, name: &str) -> Option<SkillMeta> {
         self.skills
             .lock()

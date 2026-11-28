@@ -1,8 +1,11 @@
 //! Subprocess execution with process-tree termination, managed `DSH_*` shell
 //! environment (`ctx.shellEnv`), and background job registry (`ctx.jobs` + `tool-jobs`).
 
+pub mod job;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +17,7 @@ use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -192,8 +195,64 @@ impl JobsService {
         cwd: &std::path::Path,
         mut child: tokio::process::Child,
     ) -> String {
-        let id = format!("job_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let pid = child.id();
+        let stdout = child
+            .stdout
+            .take()
+            .map(|r| Box::pin(r) as Pin<Box<dyn AsyncRead + Send>>);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|r| Box::pin(r) as Pin<Box<dyn AsyncRead + Send>>);
+
+        let process_job = job::ProcessJob::new().ok();
+        #[cfg(windows)]
+        if let (Some(j), Some(h)) = (&process_job, child.raw_handle()) {
+            let _ = j.assign_raw_handle(h as isize);
+        }
+        #[cfg(not(windows))]
+        let _ = &process_job;
+
+        let cancel_job = process_job.map(Arc::new);
+        let cancel_job_kill = cancel_job.clone();
+        let wait_fut: Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send>> =
+            Box::pin(async move {
+                let code = child.wait().await.ok().and_then(|s| s.code());
+                drop(cancel_job);
+                code
+            });
+
+        self.spawn_managed_streams(
+            kind,
+            command,
+            cwd,
+            pid,
+            stdout,
+            stderr,
+            wait_fut,
+            Some(Box::new(move || {
+                if let Some(ref j) = cancel_job_kill {
+                    let _ = j.terminate(1);
+                }
+            })),
+        )
+    }
+
+    /// Track an externally spawned process (for example via `dsh_sandbox::os::spawn_confined_command`)
+    /// in the background job registry with live output capture and cancellation hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_managed_streams(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        command: impl Into<String>,
+        cwd: &std::path::Path,
+        pid: Option<u32>,
+        stdout: Option<Pin<Box<dyn AsyncRead + Send>>>,
+        stderr: Option<Pin<Box<dyn AsyncRead + Send>>>,
+        wait_fut: Pin<Box<dyn std::future::Future<Output = Option<i32>> + Send>>,
+        kill_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> String {
+        let id = format!("job_{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let cancel = CancellationToken::new();
         let (done_tx, _) = watch::channel(false);
 
@@ -213,8 +272,6 @@ impl JobsService {
 
         self.jobs.write().insert(id.clone(), Arc::clone(&entry));
 
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
         let e_out = Arc::clone(&entry);
         let t_out = tokio::spawn(async move {
             if let Some(mut r) = stdout {
@@ -241,22 +298,24 @@ impl JobsService {
         });
 
         tokio::spawn(async move {
+            let mut wait_fut = wait_fut;
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    if let Some(ref f) = kill_hook {
+                        f();
+                    }
                     if let Some(p) = pid {
                         kill_process_tree(p).await;
                     }
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_fut).await;
                     let _ = t_out.await;
                     let _ = t_err.await;
                     *entry.status.lock() = JobStatus::Killed;
                     let _ = entry.done_tx.send(true);
                 }
-                status_res = child.wait() => {
+                code = &mut wait_fut => {
                     let _ = t_out.await;
                     let _ = t_err.await;
-                    let code = status_res.ok().and_then(|s| s.code());
                     *entry.exit_code.lock() = code;
                     *entry.status.lock() = JobStatus::Completed;
                     let _ = entry.done_tx.send(true);
@@ -536,5 +595,28 @@ mod tests {
         assert_eq!(summary.exit_code, Some(0));
         let (_, delta) = jobs.read_delta(&id).unwrap();
         assert!(delta.contains("hello_from_job"), "{delta:?}");
+    }
+
+    #[tokio::test]
+    async fn jobs_registry_kills_running_process_via_job_object() {
+        let ctx = Context::root();
+        let sub = SubprocessService::new(&ctx);
+        let jobs = JobsService::new(&ctx);
+        let cwd = std::env::temp_dir();
+
+        #[cfg(target_os = "windows")]
+        let (prog, args) = (
+            "cmd",
+            vec!["/C".into(), "ping -n 30 127.0.0.1 > NUL".into()],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (prog, args) = ("sh", vec!["-c".into(), "sleep 30".into()]);
+
+        let mut cmd = sub.build_command(prog, &args, &cwd, &HashMap::new());
+        let child = cmd.spawn().unwrap();
+        let id = jobs.spawn_child("sleep", "sleep 30", &cwd, child);
+        assert!(jobs.kill(&id));
+        let summary = jobs.wait_for(&id, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(summary.status, JobStatus::Killed);
     }
 }

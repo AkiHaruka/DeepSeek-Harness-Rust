@@ -1,0 +1,20 @@
+[package]
+name = "dsh-storage-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dsh-cordis.workspace = true
+dsh-storage.workspace = true
+dsh-util.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true

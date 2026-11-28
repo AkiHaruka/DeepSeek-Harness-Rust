@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +18,28 @@ pub struct McpRemoteTool {
     pub description: Option<String>,
     #[serde(default, alias = "input_schema")]
     pub input_schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResource {
+    pub uri: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpResourceTemplate {
+    pub uri_template: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
 }
 
 enum TransportInner {
@@ -37,6 +59,8 @@ enum TransportInner {
 pub struct McpClient {
     next_id: AtomicU64,
     inner: TransportInner,
+    tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
+    server_name: String,
 }
 
 impl McpClient {
@@ -45,6 +69,17 @@ impl McpClient {
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_stdio_named("", command, args, env, cwd, None).await
+    }
+
+    pub async fn connect_stdio_named(
+        server_name: &str,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&str>,
+        tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -70,6 +105,8 @@ impl McpClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let reader_pending = pending.clone();
+        let notify_tx = tools_changed_tx.clone();
+        let notify_server = server_name.to_string();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -89,6 +126,12 @@ impl McpClient {
                     } else {
                         let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                     }
+                } else if msg.get("method").and_then(|v| v.as_str())
+                    == Some("notifications/tools/list_changed")
+                    && let Some(ref ntx) = notify_tx
+                    && !notify_server.is_empty()
+                {
+                    let _ = ntx.send(notify_server.clone());
                 }
             }
             let mut map = reader_pending.lock().await;
@@ -104,6 +147,8 @@ impl McpClient {
                 pending,
                 child: Box::new(Mutex::new(child)),
             },
+            tools_changed_tx,
+            server_name: server_name.to_string(),
         };
         client.initialize().await?;
         Ok(client)
@@ -113,6 +158,15 @@ impl McpClient {
         url: &str,
         headers: HashMap<String, String>,
     ) -> anyhow::Result<Self> {
+        Self::connect_http_named("", url, headers, None).await
+    }
+
+    pub async fn connect_http_named(
+        server_name: &str,
+        url: &str,
+        headers: HashMap<String, String>,
+        tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> anyhow::Result<Self> {
         let client = Self {
             next_id: AtomicU64::new(1),
             inner: TransportInner::Http {
@@ -121,6 +175,8 @@ impl McpClient {
                 client: Client::new(),
                 session_id: Mutex::new(None),
             },
+            tools_changed_tx,
+            server_name: server_name.to_string(),
         };
         client.initialize().await?;
         Ok(client)
@@ -181,6 +237,53 @@ impl McpClient {
             }),
         )
         .await
+    }
+
+    pub async fn list_resources(&self, cursor: Option<&str>) -> anyhow::Result<(Vec<McpResource>, Option<String>)> {
+        let params = match cursor {
+            Some(c) if !c.is_empty() => json!({ "cursor": c }),
+            _ => json!({}),
+        };
+        let res = self.request("resources/list", params).await?;
+        let items: Vec<McpResource> = res
+            .get("resources")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let next = res
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok((items, next))
+    }
+
+    pub async fn list_resource_templates(
+        &self,
+        cursor: Option<&str>,
+    ) -> anyhow::Result<(Vec<McpResourceTemplate>, Option<String>)> {
+        let params = match cursor {
+            Some(c) if !c.is_empty() => json!({ "cursor": c }),
+            _ => json!({}),
+        };
+        let res = self.request("resources/templates/list", params).await?;
+        let items: Vec<McpResourceTemplate> = res
+            .get("resourceTemplates")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let next = res
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok((items, next))
+    }
+
+    pub async fn read_resource(&self, uri: &str) -> anyhow::Result<Value> {
+        self.request("resources/read", json!({ "uri": uri })).await
     }
 
     pub async fn close(&self) {
@@ -288,6 +391,12 @@ impl McpClient {
                     anyhow::bail!("MCP HTTP {status}: {body}");
                 }
                 let msg = if content_type.contains("text/event-stream") {
+                    if let Some(ref tx) = self.tools_changed_tx
+                        && !self.server_name.is_empty()
+                        && body.contains("notifications/tools/list_changed")
+                    {
+                        let _ = tx.send(self.server_name.clone());
+                    }
                     parse_sse_jsonrpc(&body, id)?
                 } else {
                     serde_json::from_str::<Value>(&body)?

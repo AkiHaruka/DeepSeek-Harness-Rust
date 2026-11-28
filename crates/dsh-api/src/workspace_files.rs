@@ -1,15 +1,26 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
+use axum::body::{Body, Bytes};
+use axum::http::{Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_gateway::RpcFailure;
-use dsh_sandbox::{lexical_normalize, WorkingDirectoryService};
+use dsh_gateway::{RemoteAccessResource, RemoteAccessService, RpcFailure};
+use dsh_sandbox::{WorkingDirectoryService, lexical_normalize};
 use dsh_storage::WorkspaceRegistryService;
-use serde_json::{json, Value};
+use futures::stream;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::{get_service, require_gateway, require_str};
 
 const MAX_READ_BYTES: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+pub const WORKSPACE_FILE_DOWNLOAD_PATH: &str = "/api/workspace-files/download";
+pub const WORKSPACE_FILE_UPLOAD_PATH: &str = "/api/workspace-files/upload";
 
 fn resolve_workspace_root(ctx: &Context, params: &Value) -> Result<PathBuf, RpcFailure> {
     if let Some(ws_id) = params.get("workspaceId").and_then(|v| v.as_str())
@@ -49,6 +60,259 @@ fn resolve_under_root_secure(root: &Path, rel: &str) -> Result<PathBuf, RpcFailu
         return Ok(canon_target);
     }
     Ok(candidate)
+}
+
+fn resolve_under_root_for_write(root: &Path, rel: &str) -> Result<PathBuf, RpcFailure> {
+    if rel.trim().is_empty() {
+        return Err(RpcFailure::new("invalid_params", "missing destination path"));
+    }
+    let candidate = resolve_under_root_secure(root, rel)?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
+    // Ensure the deepest existing ancestor does not escape root via a directory symlink.
+    let mut probe = candidate.as_path();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else { break };
+        probe = parent;
+    }
+    if probe.exists() {
+        let canon_ancestor = std::fs::canonicalize(probe)
+            .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(RpcFailure::new(
+                "forbidden",
+                "ancestor symlink escapes workspace root",
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+fn check_workspace_access(ctx: &Context, workspace_id: Option<&str>) -> Option<Response> {
+    let ra = get_service::<RemoteAccessService>(ctx, "remoteAccess")?;
+    let resource = match workspace_id.filter(|s| !s.trim().is_empty()) {
+        Some(id) => RemoteAccessResource::Workspace {
+            id: id.trim().to_string(),
+        },
+        None => RemoteAccessResource::Global,
+    };
+    if ra.allows(&resource) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "ok": false,
+                "error": { "code": "remote-access/denied", "message": "forbidden" }
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn rpc_err_response(err: RpcFailure) -> Response {
+    let status = match err.code.as_str() {
+        "forbidden" | "remote-access/denied" => StatusCode::FORBIDDEN,
+        "workspace-file/not-found" | "not_found" => StatusCode::NOT_FOUND,
+        "invalid_params" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        axum::Json(json!({ "ok": false, "error": { "code": err.code, "message": err.message } })),
+    )
+        .into_response()
+}
+
+fn percent_decode_str(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_map(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode_str(k), percent_decode_str(v));
+    }
+    map
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedRange {
+    Bounds(u64, u64),
+    Invalid,
+}
+
+fn parse_http_range(header_val: &str, total: u64) -> ParsedRange {
+    let Some(spec) = header_val.trim().strip_prefix("bytes=") else {
+        return ParsedRange::Invalid;
+    };
+    if spec.contains(',') || total == 0 {
+        return ParsedRange::Invalid;
+    }
+    let Some((start_s, end_s)) = spec.trim().split_once('-') else {
+        return ParsedRange::Invalid;
+    };
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ParsedRange::Invalid;
+        };
+        if suffix == 0 {
+            return ParsedRange::Invalid;
+        }
+        let start = total.saturating_sub(suffix);
+        return ParsedRange::Bounds(start, total - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ParsedRange::Invalid;
+    };
+    if start >= total {
+        return ParsedRange::Invalid;
+    }
+    if end_s.is_empty() {
+        return ParsedRange::Bounds(start, total - 1);
+    }
+    let Ok(end) = end_s.parse::<u64>() else {
+        return ParsedRange::Invalid;
+    };
+    if end < start {
+        return ParsedRange::Invalid;
+    }
+    ParsedRange::Bounds(start, end.min(total - 1))
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    if !lower.starts_with("multipart/") {
+        return None;
+    }
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("boundary")
+        {
+            let b = v.trim().trim_matches('"');
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|pos| from + pos)
+}
+
+fn parse_multipart_upload(body: &[u8], boundary: &str) -> Option<(Option<String>, Vec<u8>)> {
+    let delim = format!("--{boundary}").into_bytes();
+    let mut pos = find_subslice(body, &delim, 0)?;
+    pos += delim.len();
+    let mut part_path: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+
+    while pos < body.len() {
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let header_end = find_subslice(body, b"\r\n\r\n", pos)
+            .map(|i| (i, i + 4))
+            .or_else(|| find_subslice(body, b"\n\n", pos).map(|i| (i, i + 2)))?;
+        let hdr_str = std::str::from_utf8(&body[pos..header_end.0]).ok()?;
+        let next_delim = find_subslice(body, &delim, header_end.1)?;
+        let mut content_end = next_delim;
+        if content_end >= 2 && &body[content_end - 2..content_end] == b"\r\n" {
+            content_end -= 2;
+        } else if content_end >= 1 && body[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        let content = &body[header_end.1..content_end];
+
+        let mut field_name = None;
+        let mut filename = None;
+        for line in hdr_str.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-disposition")
+            {
+                for param in v.split(';') {
+                    if let Some((pk, pv)) = param.trim().split_once('=') {
+                        let key = pk.trim().to_ascii_lowercase();
+                        let val = pv.trim().trim_matches('"').to_string();
+                        if key == "name" {
+                            field_name = Some(val);
+                        } else if key == "filename" {
+                            filename = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+
+        if field_name.as_deref() == Some("path") {
+            part_path = Some(String::from_utf8_lossy(content).trim().to_string());
+        } else if field_name.as_deref() == Some("file") || filename.is_some() {
+            if part_path.is_none() {
+                part_path = filename;
+            }
+            file_bytes = Some(content.to_vec());
+        }
+
+        pos = next_delim + delim.len();
+    }
+
+    file_bytes.map(|bytes| (part_path, bytes))
+}
+
+fn stream_file_range(file: tokio::fs::File, remaining: u64) -> Body {
+    let reader = file.take(remaining);
+    let byte_stream = stream::unfold(Some(reader), |state| async move {
+        let mut r = state?;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), Some(r)))
+            }
+        }
+    });
+    Body::from_stream(byte_stream)
 }
 
 pub struct WorkspaceFilesPlugin;
@@ -192,6 +456,183 @@ impl Plugin for WorkspaceFilesPlugin {
                         }))
                     })
                 });
+            }
+
+            // HTTP binary streaming download with Range support (no 256 KiB cap)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_http_endpoint(
+                    Method::GET,
+                    WORKSPACE_FILE_DOWNLOAD_PATH,
+                    false,
+                    move |ep_ctx| {
+                        let ctx_c = ctx_c.clone();
+                        Box::pin(async move {
+                            let q = parse_query_map(&ep_ctx.query);
+                            let ws_id = q.get("workspaceId").map(String::as_str);
+                            if let Some(resp) = check_workspace_access(&ctx_c, ws_id) {
+                                return resp;
+                            }
+                            let Some(rel) = q.get("path").filter(|s| !s.trim().is_empty()) else {
+                                return rpc_err_response(RpcFailure::new(
+                                    "invalid_params",
+                                    "missing path query parameter",
+                                ));
+                            };
+                            let params = json!({ "workspaceId": ws_id });
+                            let root = match resolve_workspace_root(&ctx_c, &params) {
+                                Ok(r) => r,
+                                Err(e) => return rpc_err_response(e),
+                            };
+                            let file_path = match resolve_under_root_secure(&root, rel) {
+                                Ok(p) => p,
+                                Err(e) => return rpc_err_response(e),
+                            };
+                            let mut file = match tokio::fs::File::open(&file_path).await {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    return rpc_err_response(RpcFailure::new(
+                                        "workspace-file/not-found",
+                                        e.to_string(),
+                                    ));
+                                }
+                            };
+                            let total = match file.metadata().await {
+                                Ok(m) => m.len(),
+                                Err(e) => {
+                                    return rpc_err_response(RpcFailure::new(
+                                        "io_error",
+                                        e.to_string(),
+                                    ));
+                                }
+                            };
+                            if let Some(range_hdr) = ep_ctx
+                                .headers
+                                .get(header::RANGE)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                match parse_http_range(range_hdr, total) {
+                                    ParsedRange::Invalid => {
+                                        return Response::builder()
+                                            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                            .header(
+                                                header::CONTENT_RANGE,
+                                                format!("bytes */{total}"),
+                                            )
+                                            .body(Body::empty())
+                                            .unwrap();
+                                    }
+                                    ParsedRange::Bounds(start, end) => {
+                                        if file.seek(SeekFrom::Start(start)).await.is_err() {
+                                            return StatusCode::INTERNAL_SERVER_ERROR
+                                                .into_response();
+                                        }
+                                        let len = end - start + 1;
+                                        return Response::builder()
+                                            .status(StatusCode::PARTIAL_CONTENT)
+                                            .header(
+                                                header::CONTENT_TYPE,
+                                                "application/octet-stream",
+                                            )
+                                            .header(header::ACCEPT_RANGES, "bytes")
+                                            .header(
+                                                header::CONTENT_RANGE,
+                                                format!("bytes {start}-{end}/{total}"),
+                                            )
+                                            .header(header::CONTENT_LENGTH, len.to_string())
+                                            .header(header::CACHE_CONTROL, "no-store")
+                                            .body(stream_file_range(file, len))
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/octet-stream")
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_LENGTH, total.to_string())
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .body(stream_file_range(file, total))
+                                .unwrap()
+                        })
+                    },
+                );
+            }
+
+            // HTTP binary streaming upload (supports raw octet-stream & multipart/form-data)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_http_endpoint(
+                    Method::POST,
+                    WORKSPACE_FILE_UPLOAD_PATH,
+                    false,
+                    move |ep_ctx| {
+                        let ctx_c = ctx_c.clone();
+                        Box::pin(async move {
+                            let q = parse_query_map(&ep_ctx.query);
+                            let ws_id = q.get("workspaceId").map(String::as_str);
+                            if let Some(resp) = check_workspace_access(&ctx_c, ws_id) {
+                                return resp;
+                            }
+                            let ctype = ep_ctx
+                                .headers
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let (part_path, data) =
+                                if let Some(boundary) = extract_multipart_boundary(ctype) {
+                                    let Some(parsed) =
+                                        parse_multipart_upload(&ep_ctx.body, &boundary)
+                                    else {
+                                        return rpc_err_response(RpcFailure::new(
+                                            "invalid_params",
+                                            "invalid multipart/form-data payload",
+                                        ));
+                                    };
+                                    parsed
+                                } else {
+                                    (None, ep_ctx.body.to_vec())
+                                };
+                            let Some(rel) = q
+                                .get("path")
+                                .cloned()
+                                .or(part_path)
+                                .filter(|s| !s.trim().is_empty())
+                            else {
+                                return rpc_err_response(RpcFailure::new(
+                                    "invalid_params",
+                                    "missing target file path",
+                                ));
+                            };
+                            let params = json!({ "workspaceId": ws_id });
+                            let root = match resolve_workspace_root(&ctx_c, &params) {
+                                Ok(r) => r,
+                                Err(e) => return rpc_err_response(e),
+                            };
+                            let dest = match resolve_under_root_for_write(&root, &rel) {
+                                Ok(p) => p,
+                                Err(e) => return rpc_err_response(e),
+                            };
+                            if let Some(parent) = dest.parent()
+                                && let Err(e) = tokio::fs::create_dir_all(parent).await
+                            {
+                                return rpc_err_response(RpcFailure::new(
+                                    "io_error",
+                                    e.to_string(),
+                                ));
+                            }
+                            let len = data.len();
+                            if let Err(e) = tokio::fs::write(&dest, &data).await {
+                                return rpc_err_response(RpcFailure::new(
+                                    "io_error",
+                                    e.to_string(),
+                                ));
+                            }
+                            axum::Json(json!({ "ok": true, "path": rel, "bytes": len }))
+                                .into_response()
+                        })
+                    },
+                );
             }
 
             Ok(())

@@ -1,0 +1,30 @@
+[package]
+name = "dsh-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dsh-cordis.workspace = true
+dsh-fs.workspace = true
+dsh-sandbox.workspace = true
+dsh-scope.workspace = true
+dsh-session.workspace = true
+dsh-session-projection.workspace = true
+dsh-subprocess.workspace = true
+dsh-util.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true
+tokio-util.workspace = true

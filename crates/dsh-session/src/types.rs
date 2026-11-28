@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use dsh_llm::{
-    AssistantMessage, AssistantStreamRecord, DeveloperMessage, LlmCallConfig,
+    AssistantMessage, AssistantStreamRecord, ContentBlock, DeveloperMessage, LlmCallConfig,
     LlmCallConfigAdapterDefaults, LlmFailure, SystemMessage, SystemPromptUpdate, TokenUsage,
     ToolResultMessage, ToolSchema, UserMessage,
 };
@@ -134,6 +134,50 @@ pub struct ModelSelectionRecord {
     pub reasoning_effort: Option<ReasoningEffortId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeqRange {
+    pub start: SessionSeq,
+    pub end: SessionSeq,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageOffloadTarget {
+    pub seq: SessionSeq,
+    pub image_indexes: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSummaryData {
+    pub compaction_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_command_id: Option<String>,
+    pub summary: Vec<ContentBlock>,
+    pub shadowed_range: SeqRange,
+    pub shadowed_seqs: Vec<SessionSeq>,
+    pub shadowed_token_count: usize,
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<Vec<ContentBlock>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_stream_call: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentedFileRecord {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SurfaceOp {
@@ -246,6 +290,109 @@ pub enum SessionEventData {
         outcome: Option<String>,
     },
     ModelSelection(ModelSelectionRecord),
+    SandboxMode {
+        mode: String,
+        source: Option<String>,
+    },
+    ApprovalPolicy {
+        policy: String,
+        source: Option<String>,
+    },
+    ApprovalAsked {
+        id: String,
+        tool_name: String,
+        call_id: Option<ToolCallId>,
+        reason: Option<String>,
+    },
+    ApprovalDecided {
+        id: String,
+        outcome: Value,
+    },
+    PermissionPreset {
+        preset: String,
+    },
+    CompactionStart {
+        compaction_id: String,
+        source_command_id: Option<String>,
+        turn: Option<u64>,
+        extra: Value,
+    },
+    CompactionEnd {
+        compaction_id: String,
+        source_command_id: Option<String>,
+        turn: Option<u64>,
+        error: Option<String>,
+    },
+    CompactionSummary(Box<CompactionSummaryData>),
+    CompactionPrune(Value),
+    ImageOffload {
+        targets: Vec<ImageOffloadTarget>,
+    },
+    AgentPresetSelected {
+        agent_preset: String,
+    },
+    GoalChange(Value),
+    TeamMode {
+        enabled: bool,
+    },
+    TeamTask {
+        version: u32,
+        team_id: String,
+        task: Value,
+    },
+    TeamMember {
+        version: u32,
+        team_id: String,
+        member: Value,
+    },
+    TeamMessageQueued {
+        version: u32,
+        team_id: String,
+        message: Value,
+    },
+    TeamMessageDelivered {
+        version: u32,
+        team_id: String,
+        message_id: String,
+        target_id: String,
+    },
+    DeliverablesPresented {
+        turn: u64,
+        call_id: ToolCallId,
+        files: Vec<PresentedFileRecord>,
+    },
+    WorkspaceChanges(Value),
+    ScheduleChange(Value),
+    SessionTitle {
+        title: String,
+        extra: Value,
+    },
+    PlanMode {
+        active: bool,
+    },
+    TodoWrite {
+        todos: Value,
+    },
+    CommandRun {
+        command_id: String,
+        name: String,
+        args: Option<String>,
+        source: Value,
+    },
+    CommandDone {
+        command_id: String,
+        kind: String,
+        text: Option<String>,
+        source_event_seq: Option<SessionSeq>,
+    },
+    SubagentDescriptor(Value),
+    WorkingDirectoryChange {
+        cwd: String,
+    },
+    WorkspaceRootChange {
+        root: String,
+    },
+    ActionCardsDecision(Value),
     /// Known upstream/plugin event types not yet deeply modeled in Rust.
     KnownOpaque {
         event_type: String,
@@ -287,6 +434,35 @@ impl SessionEvent {
             SessionEventData::SessionEndSeed { .. } => "session/end-seed",
             SessionEventData::AgentInboxSpliced { .. } => "agent/inbox/spliced",
             SessionEventData::ModelSelection(_) => "model/selection",
+            SessionEventData::SandboxMode { .. } => "sandbox/mode",
+            SessionEventData::ApprovalPolicy { .. } => "approval/policy",
+            SessionEventData::ApprovalAsked { .. } => "approval/asked",
+            SessionEventData::ApprovalDecided { .. } => "approval/decided",
+            SessionEventData::PermissionPreset { .. } => "permission/preset",
+            SessionEventData::CompactionStart { .. } => "compaction/start",
+            SessionEventData::CompactionEnd { .. } => "compaction/end",
+            SessionEventData::CompactionSummary(_) => "compaction/summary",
+            SessionEventData::CompactionPrune(_) => "compaction/prune",
+            SessionEventData::ImageOffload { .. } => "image/offload",
+            SessionEventData::AgentPresetSelected { .. } => "agent-preset/selected",
+            SessionEventData::GoalChange(_) => "goal/change",
+            SessionEventData::TeamMode { .. } => "team/mode",
+            SessionEventData::TeamTask { .. } => "team/task",
+            SessionEventData::TeamMember { .. } => "team/member",
+            SessionEventData::TeamMessageQueued { .. } => "team/message/queued",
+            SessionEventData::TeamMessageDelivered { .. } => "team/message/delivered",
+            SessionEventData::DeliverablesPresented { .. } => "deliverables/presented",
+            SessionEventData::WorkspaceChanges(_) => "workspace/changes",
+            SessionEventData::ScheduleChange(_) => "schedule/change",
+            SessionEventData::SessionTitle { .. } => "session/title",
+            SessionEventData::PlanMode { .. } => "plan/mode",
+            SessionEventData::TodoWrite { .. } => "todo/write",
+            SessionEventData::CommandRun { .. } => "command/run",
+            SessionEventData::CommandDone { .. } => "command/done",
+            SessionEventData::SubagentDescriptor(_) => "subagent/descriptor",
+            SessionEventData::WorkingDirectoryChange { .. } => "working-directory/change",
+            SessionEventData::WorkspaceRootChange { .. } => "workspace-root/change",
+            SessionEventData::ActionCardsDecision(_) => "action-cards/decision",
             SessionEventData::KnownOpaque { event_type, .. }
             | SessionEventData::IgnorableUnknown { event_type, .. } => event_type.as_str(),
         }
@@ -488,6 +664,163 @@ impl Serialize for SessionEvent {
             SessionEventData::ModelSelection(ms) => {
                 serde_json::to_value(ms).map_err(serde::ser::Error::custom)?
             }
+            SessionEventData::SandboxMode { mode, source } => {
+                let mut obj = json!({ "mode": mode });
+                if let Some(s) = source {
+                    obj["source"] = json!(s);
+                }
+                obj
+            }
+            SessionEventData::ApprovalPolicy { policy, source } => {
+                let mut obj = json!({ "policy": policy });
+                if let Some(s) = source {
+                    obj["source"] = json!(s);
+                }
+                obj
+            }
+            SessionEventData::ApprovalAsked {
+                id,
+                tool_name,
+                call_id,
+                reason,
+            } => {
+                let mut obj = json!({ "id": id, "toolName": tool_name });
+                if let Some(cid) = call_id {
+                    obj["callId"] = json!(cid);
+                }
+                if let Some(r) = reason {
+                    obj["reason"] = json!(r);
+                }
+                obj
+            }
+            SessionEventData::ApprovalDecided { id, outcome } => {
+                json!({ "id": id, "outcome": outcome })
+            }
+            SessionEventData::PermissionPreset { preset } => json!({ "preset": preset }),
+            SessionEventData::CompactionStart {
+                compaction_id,
+                source_command_id,
+                turn,
+                extra,
+            } => {
+                let mut obj = if extra.is_object() {
+                    extra.clone()
+                } else {
+                    json!({})
+                };
+                obj["compactionId"] = json!(compaction_id);
+                if let Some(sc) = source_command_id {
+                    obj["sourceCommandId"] = json!(sc);
+                }
+                if let Some(t) = turn {
+                    obj["turn"] = json!(t);
+                }
+                obj
+            }
+            SessionEventData::CompactionEnd {
+                compaction_id,
+                source_command_id,
+                turn,
+                error,
+            } => {
+                let mut obj = json!({ "compactionId": compaction_id });
+                if let Some(sc) = source_command_id {
+                    obj["sourceCommandId"] = json!(sc);
+                }
+                obj["turn"] = json!(turn);
+                if let Some(e) = error {
+                    obj["error"] = json!(e);
+                }
+                obj
+            }
+            SessionEventData::CompactionSummary(sum) => {
+                serde_json::to_value(sum).map_err(serde::ser::Error::custom)?
+            }
+            SessionEventData::CompactionPrune(v) => v.clone(),
+            SessionEventData::ImageOffload { targets } => json!({ "targets": targets }),
+            SessionEventData::AgentPresetSelected { agent_preset } => {
+                json!({ "agentPreset": agent_preset })
+            }
+            SessionEventData::GoalChange(v) => v.clone(),
+            SessionEventData::TeamMode { enabled } => json!({ "enabled": enabled }),
+            SessionEventData::TeamTask {
+                version,
+                team_id,
+                task,
+            } => json!({ "version": version, "teamId": team_id, "task": task }),
+            SessionEventData::TeamMember {
+                version,
+                team_id,
+                member,
+            } => json!({ "version": version, "teamId": team_id, "member": member }),
+            SessionEventData::TeamMessageQueued {
+                version,
+                team_id,
+                message,
+            } => json!({ "version": version, "teamId": team_id, "message": message }),
+            SessionEventData::TeamMessageDelivered {
+                version,
+                team_id,
+                message_id,
+                target_id,
+            } => json!({
+                "version": version,
+                "teamId": team_id,
+                "messageId": message_id,
+                "targetId": target_id,
+            }),
+            SessionEventData::DeliverablesPresented {
+                turn,
+                call_id,
+                files,
+            } => json!({ "turn": turn, "callId": call_id, "files": files }),
+            SessionEventData::WorkspaceChanges(v) | SessionEventData::ScheduleChange(v) => v.clone(),
+            SessionEventData::SessionTitle { title, extra } => {
+                let mut obj = if extra.is_object() {
+                    extra.clone()
+                } else {
+                    json!({})
+                };
+                obj["title"] = json!(title);
+                obj
+            }
+            SessionEventData::PlanMode { active } => json!({ "active": active }),
+            SessionEventData::TodoWrite { todos } => json!({ "todos": todos }),
+            SessionEventData::CommandRun {
+                command_id,
+                name,
+                args,
+                source,
+            } => {
+                let mut obj = json!({
+                    "commandId": command_id,
+                    "name": name,
+                    "source": source,
+                });
+                if let Some(a) = args {
+                    obj["args"] = json!(a);
+                }
+                obj
+            }
+            SessionEventData::CommandDone {
+                command_id,
+                kind,
+                text,
+                source_event_seq,
+            } => {
+                let mut obj = json!({ "commandId": command_id, "kind": kind });
+                if let Some(t) = text {
+                    obj["text"] = json!(t);
+                }
+                if let Some(seq) = source_event_seq {
+                    obj["sourceEventSeq"] = json!(seq);
+                }
+                obj
+            }
+            SessionEventData::SubagentDescriptor(v) => v.clone(),
+            SessionEventData::WorkingDirectoryChange { cwd } => json!({ "cwd": cwd }),
+            SessionEventData::WorkspaceRootChange { root } => json!({ "root": root }),
+            SessionEventData::ActionCardsDecision(v) => v.clone(),
             SessionEventData::KnownOpaque { data, .. }
             | SessionEventData::IgnorableUnknown { data, .. } => data.clone(),
         };
@@ -795,6 +1128,293 @@ fn parse_event_payload(
             let ms: ModelSelectionRecord = serde_json::from_value(data).map_err(err)?;
             Ok(SessionEventData::ModelSelection(ms))
         }
+        "sandbox/mode" => {
+            #[derive(Deserialize)]
+            struct D {
+                mode: String,
+                source: Option<String>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::SandboxMode {
+                mode: d.mode,
+                source: d.source,
+            })
+        }
+        "approval/policy" => {
+            #[derive(Deserialize)]
+            struct D {
+                policy: String,
+                source: Option<String>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::ApprovalPolicy {
+                policy: d.policy,
+                source: d.source,
+            })
+        }
+        "approval/asked" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                id: String,
+                tool_name: String,
+                call_id: Option<ToolCallId>,
+                reason: Option<String>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::ApprovalAsked {
+                id: d.id,
+                tool_name: d.tool_name,
+                call_id: d.call_id,
+                reason: d.reason,
+            })
+        }
+        "approval/decided" => {
+            #[derive(Deserialize)]
+            struct D {
+                id: String,
+                outcome: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::ApprovalDecided {
+                id: d.id,
+                outcome: d.outcome,
+            })
+        }
+        "permission/preset" => {
+            #[derive(Deserialize)]
+            struct D {
+                preset: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::PermissionPreset { preset: d.preset })
+        }
+        "compaction/start" => {
+            let obj = data.clone();
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                compaction_id: String,
+                source_command_id: Option<String>,
+                turn: Option<u64>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::CompactionStart {
+                compaction_id: d.compaction_id,
+                source_command_id: d.source_command_id,
+                turn: d.turn,
+                extra: obj,
+            })
+        }
+        "compaction/end" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                compaction_id: String,
+                source_command_id: Option<String>,
+                turn: Option<u64>,
+                error: Option<String>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::CompactionEnd {
+                compaction_id: d.compaction_id,
+                source_command_id: d.source_command_id,
+                turn: d.turn,
+                error: d.error,
+            })
+        }
+        "compaction/summary" => {
+            let sum: CompactionSummaryData = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::CompactionSummary(Box::new(sum)))
+        }
+        "compaction/prune" => Ok(SessionEventData::CompactionPrune(data)),
+        "image/offload" => {
+            #[derive(Deserialize)]
+            struct D {
+                targets: Vec<ImageOffloadTarget>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::ImageOffload { targets: d.targets })
+        }
+        "agent-preset/selected" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                agent_preset: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::AgentPresetSelected {
+                agent_preset: d.agent_preset,
+            })
+        }
+        "goal/change" => Ok(SessionEventData::GoalChange(data)),
+        "team/mode" => {
+            #[derive(Deserialize)]
+            struct D {
+                enabled: bool,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TeamMode { enabled: d.enabled })
+        }
+        "team/task" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                version: u32,
+                team_id: String,
+                task: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TeamTask {
+                version: d.version,
+                team_id: d.team_id,
+                task: d.task,
+            })
+        }
+        "team/member" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                version: u32,
+                team_id: String,
+                member: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TeamMember {
+                version: d.version,
+                team_id: d.team_id,
+                member: d.member,
+            })
+        }
+        "team/message/queued" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                version: u32,
+                team_id: String,
+                message: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TeamMessageQueued {
+                version: d.version,
+                team_id: d.team_id,
+                message: d.message,
+            })
+        }
+        "team/message/delivered" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                version: u32,
+                team_id: String,
+                message_id: String,
+                target_id: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TeamMessageDelivered {
+                version: d.version,
+                team_id: d.team_id,
+                message_id: d.message_id,
+                target_id: d.target_id,
+            })
+        }
+        "deliverables/presented" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                turn: u64,
+                call_id: ToolCallId,
+                files: Vec<PresentedFileRecord>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::DeliverablesPresented {
+                turn: d.turn,
+                call_id: d.call_id,
+                files: d.files,
+            })
+        }
+        "workspace/changes" => Ok(SessionEventData::WorkspaceChanges(data)),
+        "schedule/change" => Ok(SessionEventData::ScheduleChange(data)),
+        "session/title" => {
+            let extra = data.clone();
+            #[derive(Deserialize)]
+            struct D {
+                title: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::SessionTitle {
+                title: d.title,
+                extra,
+            })
+        }
+        "plan/mode" => {
+            #[derive(Deserialize)]
+            struct D {
+                active: bool,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::PlanMode { active: d.active })
+        }
+        "todo/write" => {
+            #[derive(Deserialize)]
+            struct D {
+                todos: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::TodoWrite { todos: d.todos })
+        }
+        "command/run" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                command_id: String,
+                name: String,
+                args: Option<String>,
+                source: Value,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::CommandRun {
+                command_id: d.command_id,
+                name: d.name,
+                args: d.args,
+                source: d.source,
+            })
+        }
+        "command/done" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct D {
+                command_id: String,
+                kind: String,
+                text: Option<String>,
+                source_event_seq: Option<SessionSeq>,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::CommandDone {
+                command_id: d.command_id,
+                kind: d.kind,
+                text: d.text,
+                source_event_seq: d.source_event_seq,
+            })
+        }
+        "subagent/descriptor" => Ok(SessionEventData::SubagentDescriptor(data)),
+        "working-directory/change" => {
+            #[derive(Deserialize)]
+            struct D {
+                cwd: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::WorkingDirectoryChange { cwd: d.cwd })
+        }
+        "workspace-root/change" => {
+            #[derive(Deserialize)]
+            struct D {
+                root: String,
+            }
+            let d: D = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::WorkspaceRootChange { root: d.root })
+        }
+        "action-cards/decision" => Ok(SessionEventData::ActionCardsDecision(data)),
         other => {
             if is_known_session_event_type(other) || other.starts_with("plugin:") {
                 Ok(SessionEventData::KnownOpaque {
