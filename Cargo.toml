@@ -21,6 +21,9 @@ members = [
     "crates/dsh-context",
     "crates/dsh-subagent",
     "crates/dsh-web",
+    "crates/dsh-storage",
+    "crates/dsh-gateway",
+    "crates/dsh-api",
     "apps/dsh-cli",
 ]
 
@@ -52,6 +55,9 @@ dsh-compaction = { path = "crates/dsh-compaction" }
 dsh-context = { path = "crates/dsh-context" }
 dsh-subagent = { path = "crates/dsh-subagent" }
 dsh-web = { path = "crates/dsh-web" }
+dsh-storage = { path = "crates/dsh-storage" }
+dsh-gateway = { path = "crates/dsh-gateway" }
+dsh-api = { path = "crates/dsh-api" }
 
 anyhow = "1"
 thiserror = "2"
@@ -70,6 +76,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zstd = { version = "0.13", default-features = false }
 dirs = "6"
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+subtle = "2"
+tokio-tungstenite = "0.26"
 ignore = "0.4"
 grep-searcher = "0.1"
 grep-regex = "0.1"

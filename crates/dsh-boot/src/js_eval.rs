@@ -44,6 +44,9 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
     if expr == "null" {
         return Ok(Value::Null);
     }
+    if expr == "[]" {
+        return Ok(Value::Array(Vec::new()));
+    }
     if is_quoted_literal(expr) {
         return Ok(Value::String(strip_quotes(expr).to_string()));
     }
@@ -58,6 +61,16 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
             eval_js_expr(t_s, ctx)
         } else {
             eval_js_expr(f_s, ctx)
+        };
+    }
+
+    // 0c. Top-level nullish coalescing: `lhs ?? rhs`
+    if let Some((lhs, rhs)) = split_top_level_nullish(expr) {
+        let lv = eval_js_expr(lhs, ctx)?;
+        return if lv.is_null() {
+            eval_js_expr(rhs, ctx)
+        } else {
+            Ok(lv)
         };
     }
 
@@ -352,6 +365,43 @@ fn split_top_level_eq(s: &str) -> Option<(&str, &str, bool)> {
             }
             b'!' if depth == 0 && &bytes[i..i + 3] == b"!==" => {
                 return Some((s[..i].trim(), s[i + 3..].trim(), true));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_nullish(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => in_quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'?' if depth == 0 && bytes.get(i + 1) == Some(&b'?') => {
+                let lhs = s[..i].trim();
+                let rhs = s[i + 2..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs, rhs));
+                }
             }
             _ => {}
         }

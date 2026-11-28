@@ -1,0 +1,32 @@
+[package]
+name = "dsh-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dsh-agent = { path = "../dsh-agent" }
+dsh-context = { path = "../dsh-context" }
+dsh-cordis = { path = "../dsh-cordis" }
+dsh-gateway = { path = "../dsh-gateway" }
+dsh-llm = { path = "../dsh-llm" }
+dsh-sandbox = { path = "../dsh-sandbox" }
+dsh-session = { path = "../dsh-session" }
+dsh-storage = { path = "../dsh-storage" }
+dsh-subprocess = { path = "../dsh-subprocess" }
+dsh-util = { path = "../dsh-util" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+dsh-agent-loop = { path = "../dsh-agent-loop" }
+futures.workspace = true
+reqwest.workspace = true
+tempfile = "3"
+tokio-tungstenite.workspace = true
