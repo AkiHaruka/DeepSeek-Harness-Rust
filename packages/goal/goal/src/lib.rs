@@ -641,7 +641,7 @@ fn has_human_message_in_open_turn(session: &Session) -> bool {
     events[start_idx..].iter().any(|ev| {
         matches!(
             &ev.payload,
-            SessionEventData::UserMessage(u) if u.source == MessageSource::User
+            SessionEventData::UserMessage(u) if u.source.is_user()
         )
     })
 }

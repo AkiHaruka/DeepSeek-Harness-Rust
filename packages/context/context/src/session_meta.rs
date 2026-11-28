@@ -144,7 +144,7 @@ impl ProjectionDefinition for TitleProjection {
                 }
                 serde_json::to_value(st).ok()
             }
-            SessionEventData::UserMessage(m) if matches!(m.source, MessageSource::User) => {
+            SessionEventData::UserMessage(m) if m.source.is_user() => {
                 if !st.first_prompt_seen {
                     st.first_prompt_seen = true;
                     serde_json::to_value(st).ok()
@@ -295,7 +295,7 @@ impl Plugin for SessionTitlePlugin {
                 "session/event",
                 move |notif: &dsh_session::SessionEventNotification| {
                     if let SessionEventData::UserMessage(ref msg) = notif.event.payload
-                        && matches!(msg.source, MessageSource::User)
+                        && msg.source.is_user()
                     {
                         let txt = extract_text_content(&msg.content, "\n", true);
                         if !txt.trim().is_empty() {
@@ -567,7 +567,7 @@ impl ProjectionDefinition for TurnOutlineProjectionDef {
                 });
                 changed = true;
             }
-            SessionEventData::UserMessage(msg) if matches!(msg.source, MessageSource::User) => {
+            SessionEventData::UserMessage(msg) if msg.source.is_user() => {
                 if let Some(open) = st.open_turn
                     && let Some(entry) = st.turns.iter_mut().rfind(|e| e.turn == open)
                     && entry.prompt.is_empty()

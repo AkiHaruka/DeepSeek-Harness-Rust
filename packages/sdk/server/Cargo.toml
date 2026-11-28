@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+chrono-tz.workspace = true
 dsh-agent.workspace = true
+dsh-attachment.workspace = true
 dsh-commands.workspace = true
 dsh-cordis.workspace = true
 dsh-interaction.workspace = true
@@ -18,6 +20,7 @@ dsh-session.workspace = true
 dsh-session-projection.workspace = true
 dsh-subagent.workspace = true
 dsh-util.workspace = true
+iana-time-zone = "0.1"
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1287,8 +1287,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono-tz",
  "dsh-agent",
  "dsh-agent-loop",
+ "dsh-attachment",
  "dsh-commands",
  "dsh-cordis",
  "dsh-interaction",
@@ -1302,6 +1304,7 @@ dependencies = [
  "dsh-system-prompt",
  "dsh-tools",
  "dsh-util",
+ "iana-time-zone",
  "parking_lot",
  "serde",
  "serde_json",

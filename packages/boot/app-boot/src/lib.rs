@@ -23,6 +23,7 @@ pub use patch::{apply_patches, normalize_js_tags, parse_patch_yaml, EntryOptions
 #[derive(Default, Clone)]
 pub struct PluginRegistry {
     plugins: HashMap<String, Arc<dyn Plugin>>,
+    aliases: HashMap<String, String>,
 }
 
 impl PluginRegistry {
@@ -34,12 +35,19 @@ impl PluginRegistry {
         self.plugins.insert(plugin.name().to_string(), plugin);
     }
 
+    pub fn register_alias(&mut self, package: &str, implementation: &str) {
+        self.aliases.insert(package.to_owned(), implementation.to_owned());
+    }
+
     /// Resolve package name (e.g. `@deepseek-ai/dsh-agent-loop` -> `agent-loop`,
     /// `@deepseek-ai/dsh-api-session-controller` -> `session-controller`,
     /// `@deepseek-ai/dsh-webserver` -> `host-webserver`) or direct name.
     pub fn get(&self, name_or_pkg: &str) -> Option<&Arc<dyn Plugin>> {
         if let Some(p) = self.plugins.get(name_or_pkg) {
             return Some(p);
+        }
+        if let Some(implementation) = self.aliases.get(name_or_pkg) {
+            return self.plugins.get(implementation);
         }
         let short = name_or_pkg
             .strip_prefix("@deepseek-ai/dsh-")

@@ -70,6 +70,10 @@ impl Plugin for ToolFsPlugin {
         "tool-fs"
     }
 
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "fs"]
+    }
+
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,

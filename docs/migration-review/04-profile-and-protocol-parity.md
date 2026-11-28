@@ -2,6 +2,8 @@
 
 对应 F03、F04、F05、F07。按真实消费者对齐。通用的闸门是用同一份脚本输入驱动原版和 Rust，记录启用服务、协议帧、模型可见内容与本地持久状态。
 
+首批 Windows 进程验证使用上游 `4b399c39a6` 的未修改 `HarnessClient` 和本地模拟模型。内嵌的 `sdk`、`sdk-minimal` 均通过初始化、图文输入及其会话事件、显式时区、取消和重启续跑。Headless 通过独立进程检查。覆盖上游补丁后，headless、web、sdk-minimal、acp 的配置导出成功，sdk-app 的 Node 模块资源解析表达式仍会明确报错。此结果尚未验证官方插件图、所有时区别名、命令完成通知或原版模型请求差分。
+
 ## C1 启动配置
 
 - 取本地上游 base、headless、web-app、sdk-app、sdk-minimal、acp-app 的 `cordis.patch.yml`。记录哪些来自正式 Profile、哪些是应用内部 bundle。准备五个 Profile 的默认、家目录、独立 Profile 和多 `--patch` 层覆盖样本。

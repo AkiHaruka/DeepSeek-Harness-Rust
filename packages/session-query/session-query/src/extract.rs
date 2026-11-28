@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dsh_llm::{ContentBlock, MessageSource};
+use dsh_llm::ContentBlock;
 use dsh_session::{derive_messages_from_events, SessionEvent, SessionEventData, SurfaceOp};
 use dsh_util::SessionId;
 
@@ -148,7 +148,7 @@ pub fn compute_session_list_metadata(events: &[SessionEvent]) -> SessionListMeta
     for ev in events {
         match &ev.payload {
             SessionEventData::TurnStart { .. } => has_turn = true,
-            SessionEventData::UserMessage(msg) if matches!(msg.source, MessageSource::User) => {
+            SessionEventData::UserMessage(msg) if msg.source.is_user() => {
                 let t = ev.time;
                 last_prompt_at = Some(last_prompt_at.map_or(t, |cur| cur.max(t)));
             }

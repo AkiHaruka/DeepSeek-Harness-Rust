@@ -869,12 +869,11 @@ impl Plugin for AcpStartupPlugin {
 
 pub struct AcpHandle {
     pub server: Arc<AcpServer>,
-    task: tokio::task::JoinHandle<()>,
 }
 
 impl AcpHandle {
-    pub async fn join(self) {
-        let _ = self.task.await;
+    pub async fn join(self) -> anyhow::Result<()> {
+        self.server.serve_stream(BufReader::new(tokio::io::stdin())).await
     }
 }
 
@@ -898,12 +897,7 @@ impl Plugin for AcpPlugin {
             }
             let peer = AcpPeer::new(tokio::io::stdout());
             let srv = AcpServer::new(ctx.clone(), cfg, peer);
-            let srv_run = Arc::clone(&srv);
-            let task = tokio::spawn(async move {
-                let reader = BufReader::new(tokio::io::stdin());
-                let _ = srv_run.serve_stream(reader).await;
-            });
-            ctx.provide_named("acpHandle", Arc::new(AsyncMutex::new(Some(AcpHandle { server: srv, task }))));
+            ctx.provide_named("acpHandle", Arc::new(AsyncMutex::new(Some(AcpHandle { server: srv }))));
             Ok(())
         })
     }

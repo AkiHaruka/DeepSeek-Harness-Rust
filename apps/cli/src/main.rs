@@ -993,6 +993,9 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         Value::Array(cli.add_dirs.iter().cloned().map(Value::String).collect()),
     );
     ctx.provide_named("headlessStartup", Arc::new(startup));
+    let mut profile_context = Map::new();
+    profile_context.insert("name".into(), Value::String(cli.profile.clone()));
+    ctx.provide_named("profileContext", Arc::new(profile_context));
 
     let mut web_startup = Map::new();
     web_startup.insert(
@@ -1151,6 +1154,7 @@ fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(AgentLoopPlugin));
     registry.register(Arc::new(DeepSeekApiKeyPlugin));
     registry.register(Arc::new(HeadlessRunnerPlugin));
+    registry.register_alias("@deepseek-ai/dsh-headless", "headless-runner");
     registry.register(Arc::new(StoragePlugin));
     registry.register(Arc::new(StorageJsonPlugin));
     registry.register(Arc::new(WorkspacePlugin));
@@ -1241,6 +1245,7 @@ fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(NativeToolExecutorPlugin));
     registry.register(Arc::new(PtcToolExecutorPlugin));
     registry.register(Arc::new(PtcRuntimePlugin));
+    registry.register_alias("@deepseek-ai/dsh-ptc-runtime-node", "ptc-runtime");
     registry.register(Arc::new(WorkflowPtcPlugin));
     registry.register(Arc::new(ToolWorkflowPlugin));
     registry.register(Arc::new(RalphPlugin));
@@ -1285,26 +1290,41 @@ async fn async_main_continue(
     is_acp: bool,
 ) -> anyhow::Result<()> {
     let registry = build_plugin_registry();
-    registry.mount_entries(&ctx, &entries).await?;
+    if let Err(err) = registry.mount_entries(&ctx, &entries).await {
+        ctx.dispose();
+        return Err(err);
+    }
     if let Some(preset_reg) = ctx.get::<AgentPresetRegistry>() {
         preset_reg.set_plugin_registry(Arc::new(build_plugin_registry()));
     }
+    let result = run_mounted_profile(&ctx, &cli, is_web, is_sdk, is_acp).await;
+    ctx.dispose();
+    result
+}
+
+async fn run_mounted_profile(
+    ctx: &Context,
+    cli: &CliArgs,
+    is_web: bool,
+    is_sdk: bool,
+    is_acp: bool,
+) -> anyhow::Result<()> {
     if is_sdk {
-        if let Some(handle_lock) = ctx
+        let handle_lock = ctx
             .get_named("sdkHandle")
             .and_then(|any| any.downcast::<tokio::sync::Mutex<Option<SdkHandle>>>().ok())
-            && let Some(h) = handle_lock.lock().await.take()
-        {
-            h.join().await;
-        }
+            .ok_or_else(|| anyhow::anyhow!("SDK stdio service did not mount for profile {}", cli.profile))?;
+        let handle = handle_lock.lock().await.take()
+            .ok_or_else(|| anyhow::anyhow!("SDK stdio service has no active handle"))?;
+        handle.join().await?;
     } else if is_acp {
-        if let Some(handle_lock) = ctx
+        let handle_lock = ctx
             .get_named("acpHandle")
             .and_then(|any| any.downcast::<tokio::sync::Mutex<Option<AcpHandle>>>().ok())
-            && let Some(h) = handle_lock.lock().await.take()
-        {
-            h.join().await;
-        }
+            .ok_or_else(|| anyhow::anyhow!("ACP stdio service did not mount"))?;
+        let handle = handle_lock.lock().await.take()
+            .ok_or_else(|| anyhow::anyhow!("ACP stdio service has no active handle"))?;
+        handle.join().await?;
     } else if is_web {
         let handle = ctx
             .get_named("webServer")
@@ -1325,7 +1345,6 @@ async fn async_main_continue(
         tokio::signal::ctrl_c().await?;
         handle.shutdown().await;
     }
-    ctx.dispose();
     Ok(())
 }
 

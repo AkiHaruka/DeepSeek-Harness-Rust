@@ -291,7 +291,7 @@ pub fn format_session_markdown(events: &[SessionEvent], source_path: Option<&str
                     .surface_op
                     .as_ref()
                     .is_some_and(|op| matches!(op, dsh_session::SurfaceOp::Append(_)));
-                if !is_append || !matches!(msg.source, dsh_llm::MessageSource::User) {
+                if !is_append || !msg.source.is_user() {
                     continue;
                 }
                 let text: String = msg

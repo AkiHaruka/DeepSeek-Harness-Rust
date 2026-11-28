@@ -71,6 +71,7 @@ pub struct SystemPromptMessageSource {
 /// Producer source of a message. Open-ended via `Other` for plugin-defined sources.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(from = "MessageSourceWire")]
 pub enum MessageSource {
     User,
     Model(ModelMessageSource),
@@ -78,6 +79,46 @@ pub enum MessageSource {
     SystemPrompt(SystemPromptMessageSource),
     #[serde(untagged)]
     Other(Value),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum MessageSourceWire {
+    User {
+        #[serde(rename = "clientTimeZone")]
+        client_time_zone: Option<String>,
+    },
+    Model(ModelMessageSource),
+    Tool(ToolMessageSource),
+    SystemPrompt(SystemPromptMessageSource),
+    #[serde(untagged)]
+    Other(Value),
+}
+
+impl From<MessageSourceWire> for MessageSource {
+    fn from(source: MessageSourceWire) -> Self {
+        match source {
+            MessageSourceWire::User { client_time_zone } => Self::user_in_time_zone(client_time_zone),
+            MessageSourceWire::Model(model) => Self::Model(model),
+            MessageSourceWire::Tool(tool) => Self::Tool(tool),
+            MessageSourceWire::SystemPrompt(prompt) => Self::SystemPrompt(prompt),
+            MessageSourceWire::Other(value) => Self::Other(value),
+        }
+    }
+}
+
+impl MessageSource {
+    pub fn user_in_time_zone(time_zone: Option<String>) -> Self {
+        match time_zone {
+            Some(zone) => Self::Other(serde_json::json!({ "kind": "user", "clientTimeZone": zone })),
+            None => Self::User,
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        matches!(self, Self::User)
+            || matches!(self, Self::Other(value) if value.get("kind").and_then(Value::as_str) == Some("user"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

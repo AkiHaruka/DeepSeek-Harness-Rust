@@ -41,7 +41,7 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
     if expr == "false" {
         return Ok(Value::Bool(false));
     }
-    if expr == "null" {
+    if expr == "null" || expr == "undefined" {
         return Ok(Value::Null);
     }
     if expr == "[]" {
@@ -65,13 +65,24 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
     }
 
     // 0c. Top-level nullish coalescing: `lhs ?? rhs`
-    if let Some((lhs, rhs)) = split_top_level_nullish(expr) {
+    if let Some((lhs, rhs)) = split_top_level_operator(expr, "??") {
         let lv = eval_js_expr(lhs, ctx)?;
         return if lv.is_null() {
             eval_js_expr(rhs, ctx)
         } else {
             Ok(lv)
         };
+    }
+
+    for (operator, require_truthy) in [("||", false), ("&&", true)] {
+        if let Some((lhs, rhs)) = split_top_level_operator(expr, operator) {
+            let value = eval_js_expr(lhs, ctx)?;
+            return if is_truthy(&value) == require_truthy {
+                eval_js_expr(rhs, ctx)
+            } else {
+                Ok(value)
+            };
+        }
     }
 
     // 0c. Top-level strict equality: `lhs === rhs` or `lhs !== rhs`
@@ -108,6 +119,19 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
         return Ok(Value::Bool(!ctx.has_service(svc)));
     }
 
+    if let Some((source, field)) = expr.strip_prefix("ctx.get(")
+        .and_then(|rest| rest.split_once(")?."))
+        && is_quoted_literal(source.trim())
+        && !field.is_empty()
+        && field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        let service = strip_quotes(source.trim());
+        return Ok(ctx.get_named(service)
+            .and_then(|entry| entry.downcast::<serde_json::Map<String, Value>>().ok())
+            .and_then(|entry| entry.get(field).cloned())
+            .unwrap_or(Value::Null));
+    }
+
     // 4. dshHomePath('a', 'b', ...)
     if let Some(inner) = expr
         .strip_prefix("dshHomePath(")
@@ -142,6 +166,12 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
                 }),
             other => anyhow::bail!("Number() !!js cannot convert {other}"),
         };
+    }
+
+    if let Some(inner) = expr.strip_prefix("JSON.parse(").and_then(|s| s.strip_suffix(')')) {
+        let value = eval_js_expr(inner, ctx)?;
+        let json = value.as_str().ok_or_else(|| anyhow::anyhow!("JSON.parse() requires a string"))?;
+        return serde_json::from_str(json).map_err(|err| anyhow::anyhow!("invalid JSON.parse() input: {err}"));
     }
 
     // 6. process.env.VAR ?? 'default' or process.env.VAR || 'default'
@@ -312,8 +342,8 @@ fn split_top_level_ternary(s: &str) -> Option<(&str, &str, &str)> {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b'?' if depth == 0 => {
-                // Skip nullish coalescing `??`
-                if bytes.get(i + 1) == Some(&b'?') {
+                // Skip nullish coalescing and optional property access.
+                if matches!(bytes.get(i + 1), Some(b'?' | b'.')) {
                     i += 2;
                     continue;
                 }
@@ -373,7 +403,7 @@ fn split_top_level_eq(s: &str) -> Option<(&str, &str, bool)> {
     None
 }
 
-fn split_top_level_nullish(s: &str) -> Option<(&str, &str)> {
+fn split_top_level_operator<'a>(s: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
     let bytes = s.as_bytes();
     let mut depth = 0usize;
     let mut in_quote: Option<u8> = None;
@@ -396,9 +426,9 @@ fn split_top_level_nullish(s: &str) -> Option<(&str, &str)> {
             b'\'' | b'"' => in_quote = Some(b),
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'?' if depth == 0 && bytes.get(i + 1) == Some(&b'?') => {
+            _ if depth == 0 && bytes[i..].starts_with(operator.as_bytes()) => {
                 let lhs = s[..i].trim();
-                let rhs = s[i + 2..].trim();
+                let rhs = s[i + operator.len()..].trim();
                 if !lhs.is_empty() && !rhs.is_empty() {
                     return Some((lhs, rhs));
                 }
@@ -414,6 +444,25 @@ fn split_top_level_nullish(s: &str) -> Option<(&str, &str)> {
 mod js_eval_unit_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn official_profile_conditions_short_circuit_unavailable_branches() {
+        let ctx = Context::root();
+        let desktop = "ctx.get('profileContext')?.name === 'desktop' && unavailable() ? 'desktop' : null";
+        assert_eq!(eval_js_expr(desktop, &ctx).unwrap(), Value::Null);
+        let mut profile = serde_json::Map::new();
+        profile.insert("name".into(), Value::String("web".into()));
+        ctx.provide_named("profileContext", Arc::new(profile));
+        assert_eq!(eval_js_expr(desktop, &ctx).unwrap(), Value::Null);
+        assert_eq!(
+            eval_js_expr("ctx.get('profileContext')?.name || 'headless'", &ctx).unwrap(),
+            Value::String("web".into())
+        );
+        assert_eq!(
+            eval_js_expr("undefined === undefined ? JSON.parse('true') : false", &ctx).unwrap(),
+            Value::Bool(true)
+        );
+    }
 
     #[test]
     fn evaluates_nullish_coalescing_and_empty_array() {

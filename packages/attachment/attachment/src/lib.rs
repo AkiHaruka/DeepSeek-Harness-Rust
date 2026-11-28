@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 10;
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 10;
 const DEFAULT_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

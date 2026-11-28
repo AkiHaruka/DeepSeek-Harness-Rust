@@ -12,6 +12,8 @@
 //! - Streaming notifications: `session.event`, `session.status`, `agent/status`,
 //!   `agent/assistant/stream`, `projection/changed`, `subagent.started`, `subagent.finished`.
 
+mod prompt;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +28,7 @@ use dsh_commands::{CommandResult, CommandsService, parse_command};
 use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
 use dsh_interaction::{UserQuestionAnswer, UserQuestionWaterfallRequest};
 use dsh_llm::{ContentBlock, LlmRuntime, MessageSource, create_user_message};
+use prompt::PromptInput;
 use dsh_preset::AgentPresetRegistry;
 use dsh_sandbox::{
     ApprovalOutcome, ApprovalRequest, PermissionPresetsService, WorkingDirectoryService,
@@ -594,13 +597,12 @@ impl SdkJsonRpcServer {
                 }))
             }
             "session/prompt" | "session/run" | "session.run" => {
-                let sid = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| (-32602, "sessionId required".to_string()))?;
-                let rec = self.get_or_create_session(sid).await?;
-                let blocks = parse_sdk_blocks(&params)?;
-                let user_msg = create_user_message(blocks, MessageSource::User);
+                let input = PromptInput::parse(&params)?;
+                let sid = input.session_id.clone();
+                let rec = self.get_or_create_session(&sid).await?;
+                let source = MessageSource::user_in_time_zone(input.time_zone.clone());
+                let blocks = input.admit(&self.ctx).await?;
+                let user_msg = create_user_message(blocks, source);
                 let msg_id = user_msg.id.as_str().to_string();
                 rec.agent.followup(user_msg);
                 if params.get("wait").and_then(|v| v.as_bool()) == Some(true) {
@@ -619,19 +621,13 @@ impl SdkJsonRpcServer {
                 }))
             }
             "session/query" => {
-                let sid = params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| (-32602, "session/query requires sessionId".to_string()))?;
-                let rec = self.get_or_create_session(sid).await?;
-                let blocks = parse_sdk_blocks(&params)?;
-                let first_text = blocks.iter().find_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                });
-                if let Some(txt) = first_text
-                    && txt.trim().starts_with('/')
-                    && let Some(parsed) = parse_command(txt.trim())
+                let input = PromptInput::parse(&params)?;
+                let rec = self.get_or_create_session(&input.session_id).await?;
+                let source = MessageSource::user_in_time_zone(input.time_zone.clone());
+                let command = input.command_line().map(str::to_owned);
+                let blocks = input.admit(&self.ctx).await?;
+                if let Some(line) = command
+                    && let Some(parsed) = parse_command(&line)
                     && let Some(cmds) = self.ctx.get::<CommandsService>()
                     && cmds.resolve(&self.ctx, &parsed.name).is_some()
                 {
@@ -639,9 +635,9 @@ impl SdkJsonRpcServer {
                         .execute(
                             &self.ctx,
                             Arc::clone(&rec.agent),
-                            txt.trim(),
+                            &line,
                             "sdk",
-                            Vec::new(),
+                            blocks.into_iter().filter(|block| matches!(block, ContentBlock::Image { .. })).collect(),
                             CancellationToken::new(),
                         )
                         .await
@@ -660,7 +656,7 @@ impl SdkJsonRpcServer {
                         }
                     }));
                 }
-                let user_msg = create_user_message(blocks, MessageSource::User);
+                let user_msg = create_user_message(blocks, source);
                 let msg_id = user_msg.id.as_str().to_string();
                 rec.agent.followup(user_msg);
                 Ok(json!({
@@ -944,34 +940,6 @@ fn is_success_turn_end(reason: &Option<TurnEndReason>, max_tokens_as_success: bo
     }
 }
 
-fn parse_sdk_blocks(params: &Value) -> Result<Vec<ContentBlock>, (i64, String)> {
-    let arr = params
-        .get("contentBlocks")
-        .or_else(|| params.get("content"))
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| (-32602, "contentBlocks array required".to_string()))?;
-    let mut blocks = Vec::new();
-    for item in arr {
-        match item.get("type").and_then(|v| v.as_str()) {
-            Some("text") => {
-                let text = item
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                blocks.push(ContentBlock::Text { text });
-            }
-            Some(other) => {
-                blocks.push(ContentBlock::Text {
-                    text: format!("[{other}]"),
-                });
-            }
-            None => {}
-        }
-    }
-    Ok(blocks)
-}
-
 pub struct SdkStartupPlugin;
 impl Plugin for SdkStartupPlugin {
     fn name(&self) -> &'static str {
@@ -991,12 +959,11 @@ impl Plugin for SdkStartupPlugin {
 
 pub struct SdkHandle {
     pub server: Arc<SdkJsonRpcServer>,
-    task: tokio::task::JoinHandle<()>,
 }
 
 impl SdkHandle {
-    pub async fn join(self) {
-        let _ = self.task.await;
+    pub async fn join(self) -> anyhow::Result<()> {
+        self.server.serve_stream(BufReader::new(tokio::io::stdin())).await
     }
 }
 
@@ -1017,14 +984,9 @@ impl Plugin for SdkJsonRpcPlugin {
             }
             let peer = SdkPeer::new(tokio::io::stdout());
             let srv = SdkJsonRpcServer::new(ctx.clone(), cfg, peer);
-            let srv_run = Arc::clone(&srv);
-            let task = tokio::spawn(async move {
-                let reader = BufReader::new(tokio::io::stdin());
-                let _ = srv_run.serve_stream(reader).await;
-            });
             ctx.provide_named(
                 "sdkHandle",
-                Arc::new(AsyncMutex::new(Some(SdkHandle { server: srv, task }))),
+                Arc::new(AsyncMutex::new(Some(SdkHandle { server: srv }))),
             );
             Ok(())
         })
