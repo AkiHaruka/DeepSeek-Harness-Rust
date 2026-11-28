@@ -8,9 +8,12 @@ use std::sync::Arc;
 use dsh_agent::{AgentDefaultModelPlugin, AgentPlugin};
 use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin, SessionCheckpointPolicyPlugin};
 use dsh_api::{
-    JobControllerPlugin, SessionControllerPlugin, SettingsControllerPlugin,
-    WorkspaceControllerPlugin, WorkspaceFilesPlugin,
+    CredentialsControllerPlugin, JobControllerPlugin, McpControllerPlugin,
+    ScheduleControllerPlugin, SessionControllerPlugin, SettingsControllerPlugin,
+    TerminalControllerPlugin, UploadControllerPlugin, WorkspaceControllerPlugin,
+    WorkspaceFilesPlugin,
 };
+use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
 use dsh_boot::{compose_profile_entries, resolve_entries_for_dump, PluginRegistry};
 use dsh_compaction::{
     CompactionBasicPlugin, RepeatToolReminderPlugin, SpillLocalPlugin, SpillPolicyPlugin,
@@ -18,17 +21,23 @@ use dsh_compaction::{
 };
 use dsh_context::{AgentInstructionsPlugin, PlanModePlugin, ToolTodoPlugin};
 use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_credentials::{CredentialsLocalPlugin, CredentialsPlugin};
 use dsh_fs::{FsLocalPlugin, ToolFsPlugin, ToolFsSearchPlugin};
 use dsh_gateway::{ApiGatewayPlugin, WebServerHandle, WebServerPlugin};
 use dsh_headless::HeadlessRunnerPlugin;
+use dsh_interaction::{ToolAskUserPlugin, UserQuestionsPlugin};
 use dsh_llm::LlmRuntime;
 use dsh_llm_deepseek::DeepSeekApiKeyPlugin;
+use dsh_lsp::{LspPlugin, LspStdioPlugin, ToolLspPlugin};
+use dsh_mcp::McpManagerPlugin;
 use dsh_sandbox::{
     FsSandboxPlugin, PermissionPresetsPlugin, SandboxLocalPlugin, SandboxMode,
     SandboxPolicyPlugin, UserApprovalPlugin, WorkingDirectoryPlugin,
 };
+use dsh_schedule::{SchedulePlugin, ToolSchedulePlugin};
 use dsh_session::SessionPlugin;
 use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
+use dsh_skill::{SkillFilesystemPlugin, ToolSkillPlugin};
 use dsh_storage::{
     SessionProjectionCachePlugin, StorageJsonPlugin, StoragePlugin, WorkspacePlugin,
 };
@@ -38,6 +47,7 @@ use dsh_subagent::{
 };
 use dsh_subprocess::{JobsLocalPlugin, ShellEnvPlugin, SubprocessLocalPlugin, ToolJobsPlugin};
 use dsh_system_prompt::SystemPromptPlugin;
+use dsh_terminal::TerminalPlugin;
 use dsh_tool_shell::{BashLocalPlugin, PwshLocalPlugin, ToolBashPlugin, ToolPwshPlugin};
 use dsh_tools::ToolsPlugin;
 use dsh_util::resolve_dsh_home;
@@ -199,6 +209,34 @@ const BASE_PATCH_YAML: &str = r#"
         searchTimeoutMs: 60000
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
+    - id: credentials
+      name: '@deepseek-ai/dsh-credentials'
+    - id: credentials-local
+      name: '@deepseek-ai/dsh-credentials-local'
+    - id: attachment-local
+      name: '@deepseek-ai/dsh-attachment-local'
+    - id: file-upload
+      name: '@deepseek-ai/dsh-file-upload'
+    - id: user-questions
+      name: '@deepseek-ai/dsh-user-questions'
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+    - id: mcp-manager
+      name: '@deepseek-ai/dsh-mcp-manager'
+      config:
+        servers: {}
+    - id: lsp
+      name: '@deepseek-ai/dsh-lsp'
+    - id: lsp-stdio
+      name: '@deepseek-ai/dsh-lsp-stdio'
+      config:
+        servers: {}
+    - id: tool-lsp
+      name: '@deepseek-ai/dsh-tool-lsp'
+    - id: skill-filesystem
+      name: '@deepseek-ai/dsh-skill-filesystem'
+    - id: tool-skill
+      name: '@deepseek-ai/dsh-tool-skill'
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
 "#;
@@ -268,6 +306,29 @@ const WEB_PATCH_YAML: &str = r#"
     - id: workspace-files
       name: '@deepseek-ai/dsh-api-workspace-files'
       inject: [typertGateway, workingDirectory]
+    - id: terminal
+      name: '@deepseek-ai/dsh-terminal'
+    - id: terminal-controller
+      name: '@deepseek-ai/dsh-api-terminal-controller'
+      inject: [typertGateway, terminals]
+    - id: mcp-controller
+      name: '@deepseek-ai/dsh-api-mcp-controller'
+      inject: [typertGateway, mcpManager]
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+      inject: [storage, sessions, agents]
+    - id: tool-schedule
+      name: '@deepseek-ai/dsh-tool-schedule'
+      inject: [tools, schedules]
+    - id: schedule-controller
+      name: '@deepseek-ai/dsh-api-schedule-controller'
+      inject: [typertGateway, schedules]
+    - id: file-upload-controller
+      name: '@deepseek-ai/dsh-api-file-upload-controller'
+      inject: [typertGateway, fileUploads]
+    - id: credentials-controller
+      name: '@deepseek-ai/dsh-api-credentials-controller'
+      inject: [typertGateway, credentials]
 "#;
 
 struct LlmRuntimePlugin;
@@ -724,6 +785,26 @@ fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(SettingsControllerPlugin));
     registry.register(Arc::new(JobControllerPlugin));
     registry.register(Arc::new(WorkspaceFilesPlugin));
+    registry.register(Arc::new(CredentialsPlugin));
+    registry.register(Arc::new(CredentialsLocalPlugin));
+    registry.register(Arc::new(AttachmentLocalPlugin));
+    registry.register(Arc::new(FileUploadPlugin));
+    registry.register(Arc::new(UserQuestionsPlugin));
+    registry.register(Arc::new(ToolAskUserPlugin));
+    registry.register(Arc::new(TerminalPlugin));
+    registry.register(Arc::new(McpManagerPlugin));
+    registry.register(Arc::new(LspPlugin));
+    registry.register(Arc::new(LspStdioPlugin));
+    registry.register(Arc::new(ToolLspPlugin));
+    registry.register(Arc::new(SchedulePlugin));
+    registry.register(Arc::new(ToolSchedulePlugin));
+    registry.register(Arc::new(SkillFilesystemPlugin));
+    registry.register(Arc::new(ToolSkillPlugin));
+    registry.register(Arc::new(TerminalControllerPlugin));
+    registry.register(Arc::new(McpControllerPlugin));
+    registry.register(Arc::new(ScheduleControllerPlugin));
+    registry.register(Arc::new(UploadControllerPlugin));
+    registry.register(Arc::new(CredentialsControllerPlugin));
     registry
 }
 

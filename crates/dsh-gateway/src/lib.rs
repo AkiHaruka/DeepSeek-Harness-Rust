@@ -160,6 +160,7 @@ pub async fn start_webserver(
     let app = Router::new()
         .route("/connect", get(handle_connect_get).post(handle_connect_post))
         .route("/api/remote.mux", get(handle_ws_mux))
+        .route("/api/file-upload", post(handle_file_upload_route))
         .route("/api/{*endpoint}", post(handle_api_rpc))
         .route("/plugins/{*rest}", get(handle_plugin_asset))
         .route("/", get(handle_root))
@@ -305,6 +306,23 @@ async fn handle_connect_post(
     }
     let api_token = st.auth.issue_api_token();
     axum::Json(json!({ "token": api_token })).into_response()
+}
+
+async fn handle_file_upload_route(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if !st.trust.is_trusted_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !st.auth.is_authenticated(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(handler) = st.gateway.get_http_route("/api/file-upload") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    handler(headers, body).await
 }
 
 async fn handle_api_rpc(

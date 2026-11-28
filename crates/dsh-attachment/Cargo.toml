@@ -1,0 +1,20 @@
+[package]
+name = "dsh-attachment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+dsh-cordis.workspace = true
+dsh-llm.workspace = true
+dsh-util.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true

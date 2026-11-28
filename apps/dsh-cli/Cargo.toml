@@ -13,22 +13,30 @@ anyhow.workspace = true
 dsh-agent.workspace = true
 dsh-agent-loop.workspace = true
 dsh-api = { path = "../../crates/dsh-api" }
+dsh-attachment.workspace = true
 dsh-boot.workspace = true
 dsh-compaction.workspace = true
 dsh-context.workspace = true
 dsh-cordis.workspace = true
+dsh-credentials.workspace = true
 dsh-fs.workspace = true
 dsh-gateway = { path = "../../crates/dsh-gateway" }
 dsh-headless.workspace = true
+dsh-interaction.workspace = true
 dsh-llm.workspace = true
 dsh-llm-deepseek.workspace = true
+dsh-lsp.workspace = true
+dsh-mcp.workspace = true
 dsh-sandbox.workspace = true
+dsh-schedule.workspace = true
 dsh-session.workspace = true
 dsh-session-persistence-jsonl.workspace = true
+dsh-skill.workspace = true
 dsh-storage = { path = "../../crates/dsh-storage" }
 dsh-subagent.workspace = true
 dsh-subprocess.workspace = true
 dsh-system-prompt.workspace = true
+dsh-terminal.workspace = true
 dsh-tool-shell.workspace = true
 dsh-tools.workspace = true
 dsh-util.workspace = true

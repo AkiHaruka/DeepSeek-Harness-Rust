@@ -1,9 +1,14 @@
 ﻿//! Typert RPC and Stream controllers (`session/*`, `workspace/*`,
 //! `settings/*`, `job/*`, `workspaceFiles/*`) bridged to `dsh-gateway`.
 
+pub mod credentials;
 pub mod job;
+pub mod mcp;
+pub mod schedule;
 pub mod session;
 pub mod settings;
+pub mod terminal;
+pub mod upload;
 pub mod workspace;
 pub mod workspace_files;
 
@@ -13,9 +18,14 @@ use dsh_cordis::Context;
 use dsh_gateway::{RpcFailure, TypertGatewayService};
 use serde_json::Value;
 
+pub use credentials::CredentialsControllerPlugin;
 pub use job::JobControllerPlugin;
+pub use mcp::McpControllerPlugin;
+pub use schedule::ScheduleControllerPlugin;
 pub use session::SessionControllerPlugin;
 pub use settings::SettingsControllerPlugin;
+pub use terminal::TerminalControllerPlugin;
+pub use upload::UploadControllerPlugin;
 pub use workspace::WorkspaceControllerPlugin;
 pub use workspace_files::WorkspaceFilesPlugin;
 

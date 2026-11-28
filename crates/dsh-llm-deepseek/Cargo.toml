@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 dsh-cordis.workspace = true
+dsh-credentials.workspace = true
 dsh-llm.workspace = true
 dsh-util.workspace = true
 futures.workspace = true

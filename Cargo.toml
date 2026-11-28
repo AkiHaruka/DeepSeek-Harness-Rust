@@ -24,6 +24,14 @@ members = [
     "crates/dsh-storage",
     "crates/dsh-gateway",
     "crates/dsh-api",
+    "crates/dsh-credentials",
+    "crates/dsh-attachment",
+    "crates/dsh-interaction",
+    "crates/dsh-terminal",
+    "crates/dsh-mcp",
+    "crates/dsh-lsp",
+    "crates/dsh-schedule",
+    "crates/dsh-skill",
     "apps/dsh-cli",
 ]
 
@@ -58,6 +66,15 @@ dsh-web = { path = "crates/dsh-web" }
 dsh-storage = { path = "crates/dsh-storage" }
 dsh-gateway = { path = "crates/dsh-gateway" }
 dsh-api = { path = "crates/dsh-api" }
+dsh-credentials = { path = "crates/dsh-credentials" }
+dsh-attachment = { path = "crates/dsh-attachment" }
+dsh-interaction = { path = "crates/dsh-interaction" }
+dsh-terminal = { path = "crates/dsh-terminal" }
+dsh-mcp = { path = "crates/dsh-mcp" }
+dsh-lsp = { path = "crates/dsh-lsp" }
+dsh-schedule = { path = "crates/dsh-schedule" }
+dsh-skill = { path = "crates/dsh-skill" }
+portable-pty = "0.8"
 
 anyhow = "1"
 thiserror = "2"

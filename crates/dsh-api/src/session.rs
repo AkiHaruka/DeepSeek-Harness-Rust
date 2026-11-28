@@ -720,7 +720,22 @@ impl Plugin for SessionControllerPlugin {
                     Box::pin(async move {
                         let sid_str = require_str(&params, "sessionId")?;
                         let sid = SessionId::new(sid_str.clone());
-                        let prompt = extract_prompt_text(&params)?;
+                        let mut blocks: Vec<ContentBlock> = Vec::new();
+                        if let Some(parts_val) = params.get("parts").and_then(|v| v.as_array())
+                            && let Some(uploads) =
+                                get_service::<dsh_attachment::FileUploadService>(
+                                    &ctx_c,
+                                    "fileUploads",
+                                )
+                        {
+                            blocks = uploads
+                                .admit_prompt_parts(&sid, parts_val)
+                                .map_err(|e| RpcFailure::new("invalid_params", e.to_string()))?;
+                        }
+                        if blocks.is_empty() {
+                            let prompt = extract_prompt_text(&params)?;
+                            blocks.push(ContentBlock::Text { text: prompt });
+                        }
 
                         let store = get_service::<SessionStore>(&ctx_c, "sessions")
                             .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
@@ -758,7 +773,7 @@ impl Plugin for SessionControllerPlugin {
                         };
 
                         let msg = create_user_message(
-                            vec![ContentBlock::Text { text: prompt }],
+                            blocks,
                             MessageSource::User,
                         );
                         let target = params
@@ -960,6 +975,76 @@ impl Plugin for SessionControllerPlugin {
                             }
                         }
                         Ok(())
+                    })
+                });
+            }
+
+            // session/attachment
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/attachment", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let id = require_str(&params, "id")?;
+                        let store = get_service::<dsh_attachment::AttachmentStore>(
+                            &ctx_c,
+                            "attachments",
+                        )
+                        .ok_or_else(|| {
+                            RpcFailure::new("unavailable", "attachments not mounted")
+                        })?;
+                        let mime = params
+                            .get("mimeType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("application/octet-stream");
+                        let bytes = store
+                            .read_blob(&id)
+                            .map_err(|e| RpcFailure::new("not_found", e.to_string()))?;
+                        let b64 = base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            &bytes,
+                        );
+                        Ok(json!({ "id": id, "data": b64, "mimeType": mime }))
+                    })
+                });
+            }
+
+            // session/answer
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/answer", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let id = params
+                            .get("questionId")
+                            .or_else(|| params.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                RpcFailure::new("invalid_params", "missing questionId")
+                            })?
+                            .to_string();
+                        let answers: Vec<dsh_interaction::UserQuestionAnswer> =
+                            if let Some(arr) = params.get("answers") {
+                                serde_json::from_value(arr.clone())
+                                    .map_err(|e| RpcFailure::new("invalid_params", e.to_string()))?
+                            } else if let Some(single) = params.get("answer") {
+                                vec![serde_json::from_value(single.clone()).map_err(|e| {
+                                    RpcFailure::new("invalid_params", e.to_string())
+                                })?]
+                            } else {
+                                Vec::new()
+                            };
+                        let uq = get_service::<dsh_interaction::UserQuestionsService>(
+                            &ctx_c,
+                            "userQuestions",
+                        )
+                        .ok_or_else(|| {
+                            RpcFailure::new("unavailable", "userQuestions not mounted")
+                        })?;
+                        let resolved = uq.answer(&id, answers);
+                        Ok(json!({ "questionId": id, "resolved": resolved }))
                     })
                 });
             }

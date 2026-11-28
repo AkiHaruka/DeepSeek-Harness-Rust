@@ -73,6 +73,7 @@ pub struct DeepSeekAdapter {
     provider_id: String,
     base_url: String,
     api_key: Option<String>,
+    credentials: Option<Arc<dsh_credentials::CredentialsService>>,
     max_tokens: u32,
     stream_idle_timeout_ms: u64,
     client: Client,
@@ -88,31 +89,43 @@ impl DeepSeekAdapter {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| PUBLIC_BASE_URL.to_string());
-        let api_key = cfg.api_key.or_else(|| {
-            std::env::var("DEEPSEEK_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
         Self {
             provider_id: cfg.provider,
             base_url,
-            api_key,
+            api_key: cfg.api_key,
+            credentials: None,
             max_tokens: cfg.max_tokens,
             stream_idle_timeout_ms: cfg.stream_idle_timeout_ms,
             client: Client::new(),
         }
     }
 
+    pub fn with_credentials(
+        mut self,
+        credentials: Option<Arc<dsh_credentials::CredentialsService>>,
+    ) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
     fn resolve_api_key(&self) -> Result<String, LlmError> {
-        if let Some(ref k) = self.api_key {
+        if let Some(ref k) = self.api_key
+            && !k.trim().is_empty()
+        {
             return Ok(k.clone());
+        }
+        if let Some(ref creds) = self.credentials
+            && let Some(resolved) = creds.resolve("DEEPSEEK_API_KEY")
+            && !resolved.value.trim().is_empty()
+        {
+            return Ok(resolved.value);
         }
         std::env::var("DEEPSEEK_API_KEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
                 LlmError::new(
-                    "DEEPSEEK_API_KEY is not set; configure it in env or .env",
+                    "DEEPSEEK_API_KEY is not set; configure it in env, .env, or .credentials.yaml",
                     "AUTH",
                 )
             })
@@ -347,7 +360,10 @@ impl Plugin for DeepSeekApiKeyPlugin {
             let runtime = ctx
                 .get::<LlmRuntime>()
                 .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
-            let adapter = Arc::new(DeepSeekAdapter::from_config(cfg));
+            let credentials = ctx
+                .get_named("credentials")
+                .and_then(|v| v.downcast::<dsh_credentials::CredentialsService>().ok());
+            let adapter = Arc::new(DeepSeekAdapter::from_config(cfg).with_credentials(credentials));
             let disposer = runtime.register_adapter(adapter)?;
             ctx.effect(move || {
                 disposer.dispose();

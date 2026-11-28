@@ -6,16 +6,23 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 base64.workspace = true
 dsh-agent = { path = "../dsh-agent" }
+dsh-attachment = { path = "../dsh-attachment" }
 dsh-context = { path = "../dsh-context" }
 dsh-cordis = { path = "../dsh-cordis" }
+dsh-credentials = { path = "../dsh-credentials" }
 dsh-gateway = { path = "../dsh-gateway" }
+dsh-interaction = { path = "../dsh-interaction" }
 dsh-llm = { path = "../dsh-llm" }
+dsh-mcp = { path = "../dsh-mcp" }
 dsh-sandbox = { path = "../dsh-sandbox" }
+dsh-schedule = { path = "../dsh-schedule" }
 dsh-session = { path = "../dsh-session" }
 dsh-storage = { path = "../dsh-storage" }
 dsh-subprocess = { path = "../dsh-subprocess" }
+dsh-terminal = { path = "../dsh-terminal" }
 dsh-util = { path = "../dsh-util" }
 parking_lot.workspace = true
 serde.workspace = true

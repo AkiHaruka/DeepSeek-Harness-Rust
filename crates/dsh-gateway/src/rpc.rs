@@ -94,10 +94,17 @@ pub type StreamOpenerFn = Arc<
         + Sync,
 >;
 
+pub type HttpRouteHandlerFn = Arc<
+    dyn Fn(axum::http::HeaderMap, axum::body::Bytes) -> BoxFuture<'static, axum::response::Response>
+        + Send
+        + Sync,
+>;
+
 /// Typert Remote Gateway registry (`ctx.typertGateway`).
 pub struct TypertGatewayService {
     rpc_handlers: RwLock<HashMap<String, RpcHandlerFn>>,
     stream_openers: RwLock<HashMap<String, StreamOpenerFn>>,
+    http_routes: RwLock<HashMap<String, HttpRouteHandlerFn>>,
     events_tx: broadcast::Sender<Value>,
 }
 
@@ -107,6 +114,7 @@ impl TypertGatewayService {
         let svc = Arc::new(Self {
             rpc_handlers: RwLock::new(HashMap::new()),
             stream_openers: RwLock::new(HashMap::new()),
+            http_routes: RwLock::new(HashMap::new()),
             events_tx,
         });
         svc.register_builtin_events();
@@ -194,5 +202,24 @@ impl TypertGatewayService {
 
     pub fn get_stream(&self, endpoint: &str) -> Option<StreamOpenerFn> {
         self.stream_openers.read().get(endpoint).cloned()
+    }
+
+    pub fn register_http_route<F>(&self, path: impl Into<String>, handler: F)
+    where
+        F: Fn(
+                axum::http::HeaderMap,
+                axum::body::Bytes,
+            ) -> BoxFuture<'static, axum::response::Response>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.http_routes
+            .write()
+            .insert(path.into(), Arc::new(handler));
+    }
+
+    pub fn get_http_route(&self, path: &str) -> Option<HttpRouteHandlerFn> {
+        self.http_routes.read().get(path).cloned()
     }
 }

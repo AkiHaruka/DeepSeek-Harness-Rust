@@ -1,0 +1,325 @@
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, oneshot};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRemoteTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, alias = "input_schema")]
+    pub input_schema: Option<Value>,
+}
+
+enum TransportInner {
+    Stdio {
+        stdin: Mutex<ChildStdin>,
+        pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>>,
+        child: Box<Mutex<Child>>,
+    },
+    Http {
+        url: String,
+        headers: HashMap<String, String>,
+        client: Client,
+        session_id: Mutex<Option<String>>,
+    },
+}
+
+pub struct McpClient {
+    next_id: AtomicU64,
+    inner: TransportInner,
+}
+
+impl McpClient {
+    pub async fn connect_stdio(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut cmd = Command::new(command);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .envs(env);
+        if let Some(dir) = cwd
+            && !dir.trim().is_empty()
+        {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("failed to open mcp stdio stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("failed to open mcp stdio stdout"))?;
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let reader_pending = pending.clone();
+
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(id) = msg.get("id").and_then(|v| v.as_u64())
+                    && let Some(tx) = reader_pending.lock().await.remove(&id)
+                {
+                    if let Some(err) = msg.get("error") {
+                        let _ = tx.send(Err(anyhow::anyhow!("MCP error: {err}")));
+                    } else {
+                        let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                    }
+                }
+            }
+            let mut map = reader_pending.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("MCP stdio transport closed")));
+            }
+        });
+
+        let client = Self {
+            next_id: AtomicU64::new(1),
+            inner: TransportInner::Stdio {
+                stdin: Mutex::new(stdin),
+                pending,
+                child: Box::new(Mutex::new(child)),
+            },
+        };
+        client.initialize().await?;
+        Ok(client)
+    }
+
+    pub async fn connect_http(
+        url: &str,
+        headers: HashMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        let client = Self {
+            next_id: AtomicU64::new(1),
+            inner: TransportInner::Http {
+                url: url.to_string(),
+                headers,
+                client: Client::new(),
+                session_id: Mutex::new(None),
+            },
+        };
+        client.initialize().await?;
+        Ok(client)
+    }
+
+    async fn initialize(&self) -> anyhow::Result<()> {
+        let _ = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "dsh-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await?;
+        let _ = self.notify("notifications/initialized", json!({})).await;
+        Ok(())
+    }
+
+    pub async fn list_tools(&self) -> anyhow::Result<Vec<McpRemoteTool>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self.request("tools/list", params).await?;
+            let tools: Vec<McpRemoteTool> = res
+                .get("tools")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            all.extend(tools);
+            cursor = res
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
+        self.request(
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+        )
+        .await
+    }
+
+    pub async fn close(&self) {
+        if let TransportInner::Stdio { child, .. } = &self.inner {
+            let mut guard = child.lock().await;
+            let _ = guard.kill().await;
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        match &self.inner {
+            TransportInner::Stdio { stdin, .. } => {
+                let mut line = serde_json::to_string(&payload)?;
+                line.push('\n');
+                let mut guard = stdin.lock().await;
+                guard.write_all(line.as_bytes()).await?;
+                guard.flush().await?;
+            }
+            TransportInner::Http {
+                url,
+                headers,
+                client,
+                session_id,
+            } => {
+                let mut req = client
+                    .post(url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream");
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                if let Some(sid) = session_id.lock().await.as_ref() {
+                    req = req.header("Mcp-Session-Id", sid);
+                }
+                let _ = req.json(&payload).send().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        match &self.inner {
+            TransportInner::Stdio { stdin, pending, .. } => {
+                let (tx, rx) = oneshot::channel();
+                pending.lock().await.insert(id, tx);
+                let mut line = serde_json::to_string(&payload)?;
+                line.push('\n');
+                {
+                    let mut guard = stdin.lock().await;
+                    if let Err(e) = guard.write_all(line.as_bytes()).await {
+                        pending.lock().await.remove(&id);
+                        return Err(e.into());
+                    }
+                    guard.flush().await?;
+                }
+                rx.await
+                    .map_err(|_| anyhow::anyhow!("MCP response channel dropped"))?
+            }
+            TransportInner::Http {
+                url,
+                headers,
+                client,
+                session_id,
+            } => {
+                let mut req = client
+                    .post(url)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream");
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                if let Some(sid) = session_id.lock().await.as_ref() {
+                    req = req.header("Mcp-Session-Id", sid);
+                }
+                let resp = req.json(&payload).send().await?;
+                if let Some(sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    *session_id.lock().await = Some(sid.to_string());
+                }
+                let status = resp.status();
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let body = resp.text().await?;
+                if !status.is_success() {
+                    anyhow::bail!("MCP HTTP {status}: {body}");
+                }
+                let msg = if content_type.contains("text/event-stream") {
+                    parse_sse_jsonrpc(&body, id)?
+                } else {
+                    serde_json::from_str::<Value>(&body)?
+                };
+                if let Some(err) = msg.get("error") {
+                    anyhow::bail!("MCP error: {err}");
+                }
+                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+}
+
+fn parse_sse_jsonrpc(body: &str, expected_id: u64) -> anyhow::Result<Value> {
+    let mut fallback: Option<Value> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(data) {
+            if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                return Ok(val);
+            }
+            if val.get("result").is_some() || val.get("error").is_some() {
+                fallback = Some(val);
+            }
+        }
+    }
+    fallback.ok_or_else(|| anyhow::anyhow!("no JSON-RPC response in SSE stream"))
+}
