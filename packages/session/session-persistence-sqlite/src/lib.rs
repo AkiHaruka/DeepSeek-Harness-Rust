@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_session::{
-    OpenedSession, SessionCreatedEvent, SessionEvent, SessionEventNotification, SessionHeader,
-    SessionPersistence, SessionStore, SESSION_FORMAT_VERSION,
+    OpenedSession, PersistedSessionSnapshot, SessionCreatedEvent, SessionEvent,
+    SessionEventNotification, SessionHeader, SessionPersistence, SessionStore,
+    SESSION_FORMAT_VERSION,
 };
 use dsh_session_persistence_jsonl::{
     encode_segment, project_key, JsonlCompression, JsonlPersistenceConfig, JsonlSessionPersistence,
@@ -625,30 +626,81 @@ impl SessionPersistence for SqliteSessionPersistence {
 
     fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
         Box::pin(async move {
-            let mut by_id: HashMap<String, SessionHeader> = HashMap::new();
+            let snapshots = self.list_snapshots().await?;
+            Ok(snapshots.into_iter().map(|s| s.header).collect())
+        })
+    }
+
+    fn list_snapshots<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<PersistedSessionSnapshot>>> {
+        Box::pin(async move {
+            let pending_counts: HashMap<String, (SessionHeader, usize)> = {
+                let pending = self.pending_batches.lock();
+                pending
+                    .iter()
+                    .map(|(id, batch)| {
+                        (
+                            id.as_str().to_string(),
+                            (batch.header.clone(), batch.events.len()),
+                        )
+                    })
+                    .collect()
+            };
+
+            let mut by_id: HashMap<String, PersistedSessionSnapshot> = HashMap::new();
             {
                 let guard = self.inner.lock();
-                let mut stmt = guard.conn.prepare("SELECT header FROM traces")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut stmt = guard.conn.prepare(
+                    "SELECT t.header, t.tail_segment_uuid, \
+                     s.base_seq + COALESCE((SELECT end_seq FROM frames WHERE segment_uuid = s.segment_uuid ORDER BY start_seq DESC LIMIT 1), 0) AS event_count \
+                     FROM traces t JOIN segments s ON s.segment_uuid = t.tail_segment_uuid",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
                 for row in rows {
-                    let s = row?;
-                    if let Ok(hdr) = serde_json::from_str::<SessionHeader>(&s) {
-                        by_id.insert(hdr.id.as_str().to_string(), hdr);
+                    let (hdr_str, tail_seg, event_count) = row?;
+                    if let Ok(hdr) = serde_json::from_str::<SessionHeader>(&hdr_str) {
+                        let id_str = hdr.id.as_str().to_string();
+                        let pending_cnt = pending_counts.get(&id_str).map_or(0, |(_, n)| *n);
+                        let revision = format!("sqlite:{tail_seg}:{event_count}+{pending_cnt}");
+                        by_id.insert(
+                            id_str,
+                            PersistedSessionSnapshot {
+                                header: hdr,
+                                revision,
+                            },
+                        );
                     }
                 }
             }
-            // Merge un-imported legacy JSONL headers so list_headers discovers both.
-            if let Ok(legacy_headers) = self.legacy.list_headers().await {
-                for hdr in legacy_headers {
-                    by_id.entry(hdr.id.as_str().to_string()).or_insert(hdr);
+
+            for (id_str, (hdr, pending_cnt)) in pending_counts {
+                by_id.entry(id_str.clone()).or_insert_with(|| {
+                    PersistedSessionSnapshot {
+                        header: hdr,
+                        revision: format!("sqlite-pending:{id_str}:{pending_cnt}"),
+                    }
+                });
+            }
+
+            // Merge un-imported legacy JSONL snapshots so list_snapshots discovers both.
+            if let Ok(legacy_snaps) = self.legacy.list_snapshots().await {
+                for snap in legacy_snaps {
+                    by_id.entry(snap.header.id.as_str().to_string()).or_insert(snap);
                 }
             }
             let mut seen = HashSet::new();
-            let mut out: Vec<SessionHeader> = by_id
+            let mut out: Vec<PersistedSessionSnapshot> = by_id
                 .into_values()
-                .filter(|h| seen.insert(h.id.as_str().to_string()))
+                .filter(|s| seen.insert(s.header.id.as_str().to_string()))
                 .collect();
-            out.sort_by_key(|h| std::cmp::Reverse(h.created_at));
+            out.sort_by_key(|s| std::cmp::Reverse(s.header.created_at));
             Ok(out)
         })
     }

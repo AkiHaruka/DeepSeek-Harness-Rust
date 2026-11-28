@@ -101,11 +101,40 @@ async fn persisted_corpus_latency() -> anyhow::Result<()> {
     }
     searches.sort_unstable();
     reads.sort_unstable();
+
+    // Measure incremental search latency after appending one event to a single session.
+    let target_id = SessionId::new("benchmark-0000");
+    let target_sess = writer.resume(&target_id, None).await?;
+    target_sess.append(
+        SessionEventData::UserMessage(create_user_message(
+            vec![ContentBlock::Text {
+                text: "incrementalmarker appended after steady index".to_owned(),
+            }],
+            MessageSource::User,
+        )),
+        Some(SurfaceOp::append()),
+        None,
+    )?;
+    writer.flush(&target_id).await?;
+    let inc_start = Instant::now();
+    let inc_page = engine
+        .search_sessions(SessionSearchRequest {
+            query: "incrementalmarker".into(),
+            limit: Some(10),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let inc_elapsed = inc_start.elapsed();
+    assert_eq!(inc_page.hits.len(), 1);
+    assert_eq!(inc_page.hits[0].session.header.id, target_id);
+
     let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
     println!(
-        "{SESSIONS} sessions × {EVENTS_PER_SESSION} events, {REPEATS} repeats: first {:.2} ms, repeated median {:.2} ms, corpus read median {:.2} ms",
+        "{SESSIONS} sessions × {EVENTS_PER_SESSION} events, {REPEATS} repeats: first {:.2} ms, repeated median {:.2} ms, single-append incremental {:.2} ms, corpus read median {:.2} ms",
         ms(first),
         ms(searches[REPEATS / 2]),
+        ms(inc_elapsed),
         ms(reads[REPEATS / 2])
     );
     Ok(())

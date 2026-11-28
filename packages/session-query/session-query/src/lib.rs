@@ -16,13 +16,15 @@ pub use export::{
     SESSION_MARKDOWN_EXPORT_PATH,
 };
 pub use extract::{
-    build_event_records, build_search_documents, classify_surface, compute_session_list_metadata,
-    extract_session_event_text, trace_event, trace_lineage,
+    build_event_records, build_search_documents, build_search_documents_from_tail,
+    classify_surface, compute_session_list_metadata, extract_session_event_text, trace_event,
+    trace_lineage,
 };
 pub use service::{
-    collect_live_preferred_corpus, compute_session_list_metadata_from_engine,
-    extract_event_window, get_query_engine, load_live_preferred_log, matches_event_filters,
-    matches_session_filters, register_query_engine, BasicSessionQueryEngine, SessionEventWindow,
+    collect_live_preferred_corpus, collect_live_preferred_infos,
+    compute_session_list_metadata_from_engine, extract_event_window, get_query_engine,
+    load_live_preferred_log, matches_event_filters, matches_session_filters,
+    register_query_engine, BasicSessionQueryEngine, LivePreferredSessionInfo, SessionEventWindow,
     SessionLogSnapshot, SessionQueryEngine, SessionQueryHandle,
 };
 pub use tools::{SessionLogExportPlugin, ToolSessionListPlugin, ToolSessionSearchPlugin};

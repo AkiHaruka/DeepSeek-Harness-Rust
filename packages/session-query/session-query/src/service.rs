@@ -71,47 +71,86 @@ pub trait SessionQueryEngine: Send + Sync {
     ) -> BoxFuture<'_, Result<SessionEventSearchPage, SessionQueryError>>;
 }
 
-/// Gather live-preferred `SessionRecord` list from `SessionStore` + configured persistence backend.
-pub async fn collect_live_preferred_corpus(ctx: &Context) -> Result<Vec<SessionRecord>, SessionQueryError> {
+#[derive(Debug, Clone)]
+pub struct LivePreferredSessionInfo {
+    pub record: SessionRecord,
+    pub persisted_revision: Option<String>,
+    pub live_seq: Option<u64>,
+    pub live_last_time: Option<u64>,
+    pub live_instance_id: Option<usize>,
+}
+
+/// Gather live-preferred `SessionRecord` metadata plus lightweight revision/seq tokens
+/// without opening or decompressing full historical session logs.
+pub async fn collect_live_preferred_infos(
+    ctx: &Context,
+) -> Result<Vec<LivePreferredSessionInfo>, SessionQueryError> {
     let Some(store) = ctx.get::<SessionStore>() else {
         return Ok(Vec::new());
     };
     let live_sessions = store.list();
-    let persisted_headers = store.list_persisted_headers().await.map_err(|e| {
+    let persisted_snapshots = store.list_persisted_snapshots().await.map_err(|e| {
         SessionQueryError::new(SessionQueryErrorCode::PersistenceFailed, e.to_string())
     })?;
-    let mut persisted_by_id: HashMap<String, SessionHeader> = persisted_headers
+    let mut persisted_by_id: HashMap<String, (SessionHeader, String)> = persisted_snapshots
         .into_iter()
-        .map(|h| (h.id.as_str().to_string(), h))
+        .map(|s| (s.header.id.as_str().to_string(), (s.header, s.revision)))
         .collect();
 
-    let mut records = Vec::new();
+    let mut infos = Vec::new();
     let mut seen = HashSet::new();
 
     for sess in live_sessions {
         let sid = sess.id();
-        let is_persisted = persisted_by_id.remove(sid.as_str()).is_some();
-        records.push(SessionRecord {
-            header: sess.header().clone(),
-            live: true,
-            persisted: is_persisted,
-            format_status: Some(FormatStatus::Current),
+        let persisted_rev = persisted_by_id
+            .remove(sid.as_str())
+            .map(|(_, rev)| rev);
+        let is_persisted = persisted_rev.is_some();
+        let live_seq = sess.seq();
+        let live_last_time = sess.last_event_meta().map(|(_, t)| t);
+        let live_instance_id = Some(Arc::as_ptr(&sess) as usize);
+        infos.push(LivePreferredSessionInfo {
+            record: SessionRecord {
+                header: sess.header().clone(),
+                live: true,
+                persisted: is_persisted,
+                format_status: Some(FormatStatus::Current),
+            },
+            persisted_revision: persisted_rev,
+            live_seq: Some(live_seq),
+            live_last_time,
+            live_instance_id,
         });
         seen.insert(sid.as_str().to_string());
     }
 
-    for (id_str, hdr) in persisted_by_id {
+    for (id_str, (hdr, rev)) in persisted_by_id {
         if seen.insert(id_str) {
-            records.push(SessionRecord {
-                header: hdr,
-                live: false,
-                persisted: true,
-                format_status: Some(FormatStatus::Current),
+            infos.push(LivePreferredSessionInfo {
+                record: SessionRecord {
+                    header: hdr,
+                    live: false,
+                    persisted: true,
+                    format_status: Some(FormatStatus::Current),
+                },
+                persisted_revision: Some(rev),
+                live_seq: None,
+                live_last_time: None,
+                live_instance_id: None,
             });
         }
     }
 
-    Ok(records)
+    Ok(infos)
+}
+
+/// Gather live-preferred `SessionRecord` list from `SessionStore` + configured persistence backend.
+pub async fn collect_live_preferred_corpus(ctx: &Context) -> Result<Vec<SessionRecord>, SessionQueryError> {
+    Ok(collect_live_preferred_infos(ctx)
+        .await?
+        .into_iter()
+        .map(|info| info.record)
+        .collect())
 }
 
 pub async fn compute_session_list_metadata_from_engine(

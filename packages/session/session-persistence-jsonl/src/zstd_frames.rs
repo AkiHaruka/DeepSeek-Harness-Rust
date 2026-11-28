@@ -1,8 +1,10 @@
 //! Zstandard concatenated-frame primitives with checksums and torn-tail scanning
 //! aligned with `packages/session/session-persistence-jsonl/src/zstd.ts`.
 
+use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
+use std::path::Path;
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 
@@ -133,4 +135,24 @@ pub fn decode_zstd_frame(frame: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     dec.read_to_end(&mut out)?;
     Ok(out)
+}
+
+/// Read and decompress only the first complete Zstandard frame from `path` without loading the tail.
+pub fn read_first_zstd_frame(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n]);
+            let scan = scan_zstd_frames(&buf)?;
+            if let Some(first) = scan.frames.first() {
+                return Ok(decode_zstd_frame(&buf[first.start..first.end])?);
+            }
+        }
+        if n == 0 {
+            anyhow::bail!("empty or header-less Zstandard session log {:?}", path);
+        }
+    }
 }

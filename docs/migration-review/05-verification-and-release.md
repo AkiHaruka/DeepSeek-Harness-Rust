@@ -45,7 +45,7 @@ $env:DSH_BENCH_ARTIFACTS = '<测量结果目录>'
 python docs/migration-review/fixtures/paired-headless.py
 ```
 
-同机 SQLite FTS5 试测使用 200 个历史 JSONL 会话，每个 32 条事件，搜索时从独立会话存储读取已落盘语料。SQLite 索引在内存中，首次搜索含建索引，总耗时 248.80 ms。之后 7 次搜索的中位数为 168.85 ms，单独枚举和加载同一批历史会话的中位数为 162.35 ms。结果支持优先优化全量重读，跨实现检索差分和 CPU 采样仍待执行，本轮未构建 PGO 或 SIMD 变体。
+同机 SQLite FTS5 试测使用 200 个历史 JSONL 会话，每个 32 条事件，搜索时从独立会话存储读取已落盘语料。全量重读基线（`dd52e4a`）中首次搜索含建索引 248.80 ms，之后 7 次搜索中位数为 168.85 ms（单独枚举和加载同一批历史会话中位数 162.35 ms）。完成增量索引与首帧头缓存后复测：首次搜索 237.00 ms，之后 7 次重复搜索中位数降至 **11.84 ms**，单会话追加 1 条事件后的增量更新搜索为 **13.96 ms**（单独全量重读语料中位数 145.25 ms）。跨实现检索差分和 1,000 / 10,000 会话规模及 CPU 采样仍待执行，PGO 与 SIMD 变体暂缓。
 
 ```sh
 cargo test --release --locked -p dsh-session-query-sqlite --test search_latency -- --ignored --nocapture

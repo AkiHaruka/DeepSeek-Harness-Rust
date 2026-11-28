@@ -205,6 +205,39 @@ pub fn build_search_documents(
     Ok(docs)
 }
 
+/// Build search documents strictly for append-only tail events when no surface
+/// replacement or image offload appears in the tail slice. Returns `Ok(None)` if
+/// a full-session rebuild is required.
+pub fn build_search_documents_from_tail(
+    session_id: &SessionId,
+    tail_events: &[SessionEvent],
+) -> Result<Option<Vec<SessionEventSearchDocument>>, SessionQueryError> {
+    let mut docs = Vec::new();
+    for ev in tail_events {
+        if matches!(ev.payload, SessionEventData::ImageOffload { .. }) {
+            return Ok(None);
+        }
+        let surface = match &ev.surface_op {
+            Some(SurfaceOp::Replace { .. }) => return Ok(None),
+            Some(SurfaceOp::Append(_)) => SessionEventSurface::Current,
+            None => SessionEventSurface::LogOnly,
+        };
+        let text = extract_session_event_text(ev);
+        if text.is_empty() {
+            continue;
+        }
+        docs.push(SessionEventSearchDocument {
+            session_id: session_id.clone(),
+            seq: ev.seq.as_u64(),
+            event_type: ev.event_type().to_string(),
+            time: ev.time as i64,
+            surface,
+            text,
+        });
+    }
+    Ok(Some(docs))
+}
+
 /// Trace one event's replacement chain, shadowed predecessors, and cited source events.
 pub fn trace_event(
     session_id: &SessionId,

@@ -4,23 +4,26 @@
 
 pub mod zstd_frames;
 
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_session::{
-    OpenedSession, SessionCreatedEvent, SessionEvent, SessionEventNotification, SessionHeader,
-    SessionPersistence, SessionStore, SESSION_FORMAT_VERSION,
+    OpenedSession, PersistedSessionSnapshot, SessionCreatedEvent, SessionEvent,
+    SessionEventNotification, SessionHeader, SessionPersistence, SessionStore,
+    SESSION_FORMAT_VERSION,
 };
 use dsh_util::{dsh_home_path, SessionId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use zstd_frames::{compress_zstd_frame, decode_zstd_frame, scan_zstd_frames};
+use zstd_frames::{
+    compress_zstd_frame, decode_zstd_frame, read_first_zstd_frame, scan_zstd_frames,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -233,10 +236,13 @@ impl WriterInner {
     }
 }
 
+type ListedHeaderCache = Mutex<HashMap<PathBuf, (String, Option<SessionHeader>)>>;
+
 pub struct JsonlSessionPersistence {
     root: PathBuf,
     compression: JsonlCompression,
     paths: Mutex<HashMap<SessionId, PathBuf>>,
+    listed_cache: Arc<ListedHeaderCache>,
     tx: Mutex<Option<mpsc::UnboundedSender<WriteCmd>>>,
 }
 
@@ -256,6 +262,7 @@ impl JsonlSessionPersistence {
             root,
             compression: config.compression,
             paths: Mutex::new(HashMap::new()),
+            listed_cache: Arc::new(Mutex::new(HashMap::new())),
             tx: Mutex::new(Some(tx)),
         })
     }
@@ -403,6 +410,63 @@ impl JsonlSessionPersistence {
         self.locate_artifact(id, cwd).is_some()
     }
 
+    fn file_revision(path: &Path, ver: u32, is_zstd: bool) -> anyhow::Result<String> {
+        let meta = fs::metadata(path)?;
+        let len = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(format!(
+            "jsonl:v{ver}:{}:{len}:{mtime_ns}",
+            if is_zstd { "z" } else { "p" }
+        ))
+    }
+
+    fn read_first_header_line(path: &Path, is_zstd: bool) -> anyhow::Result<String> {
+        if is_zstd {
+            let raw_bytes = read_first_zstd_frame(path)?;
+            let text = String::from_utf8(raw_bytes)?;
+            text.lines()
+                .find(|l| !l.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("empty session log {:?}", path))
+        } else {
+            let mut reader = BufReader::new(File::open(path)?);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    anyhow::bail!("empty session log {:?}", path);
+                }
+                if !line.trim().is_empty() {
+                    return Ok(line);
+                }
+            }
+        }
+    }
+
+    fn parse_listed_header(path: &Path, is_zstd: bool) -> Option<SessionHeader> {
+        let first_line = Self::read_first_header_line(path, is_zstd).ok()?;
+        let val = serde_json::from_str::<serde_json::Value>(&first_line).ok()?;
+        match dsh_session_format::migrate_header_to_current(&val) {
+            dsh_session_format::HeaderReadResult::Current { header, .. }
+            | dsh_session_format::HeaderReadResult::MigrationRequired { header, .. } => {
+                let mut parsed =
+                    serde_json::from_value::<SessionHeader>(serde_json::Value::Object(header))
+                        .ok()?;
+                if parsed.delegation_depth.is_none() {
+                    parsed.delegation_depth = Some(0);
+                }
+                Some(parsed)
+            }
+            dsh_session_format::HeaderReadResult::Unsupported { .. } => None,
+        }
+    }
+
     pub fn stat(
         &self,
         id: &SessionId,
@@ -411,22 +475,8 @@ impl JsonlSessionPersistence {
         let Some((path, _ver, is_zstd)) = self.locate_artifact(id, cwd) else {
             return Ok(None);
         };
-        let raw_bytes = if is_zstd {
-            let bytes = fs::read(&path)?;
-            let scan = scan_zstd_frames(&bytes)?;
-            let Some(first) = scan.frames.first() else {
-                anyhow::bail!("empty or header-less Zstandard session log {:?}", path);
-            };
-            decode_zstd_frame(&bytes[first.start..first.end])?
-        } else {
-            fs::read(&path)?
-        };
-        let text = String::from_utf8(raw_bytes)?;
-        let first_line = text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("empty session log {:?}", path))?;
-        let raw_val: serde_json::Value = serde_json::from_str(first_line)?;
+        let first_line = Self::read_first_header_line(&path, is_zstd)?;
+        let raw_val: serde_json::Value = serde_json::from_str(&first_line)?;
         match dsh_session_format::migrate_header_to_current(&raw_val) {
             dsh_session_format::HeaderReadResult::Current { header, .. } => {
                 let h: SessionHeader = serde_json::from_value(serde_json::Value::Object(header))?;
@@ -592,12 +642,24 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 
     fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
+        Box::pin(async move {
+            let snapshots = self.list_snapshots().await?;
+            Ok(snapshots.into_iter().map(|s| s.header).collect())
+        })
+    }
+
+    fn list_snapshots<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<PersistedSessionSnapshot>>> {
         let root = self.root.clone();
+        let listed_cache = Arc::clone(&self.listed_cache);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let mut out = Vec::new();
+                let mut entries: Vec<(PathBuf, u32, String, Option<SessionHeader>)> = Vec::new();
+                let mut seen_paths = HashSet::new();
                 let Ok(proj_dirs) = fs::read_dir(&root) else {
-                    return Ok(out);
+                    listed_cache.lock().clear();
+                    return Ok(Vec::new());
                 };
                 for proj_ent in proj_dirs.flatten() {
                     let Ok(sess_dirs) = fs::read_dir(proj_ent.path()) else {
@@ -605,52 +667,70 @@ impl SessionPersistence for JsonlSessionPersistence {
                     };
                     for sess_ent in sess_dirs.flatten() {
                         let dir = sess_ent.path();
-                        let Some((path, _ver, is_zstd)) = Self::probe_artifact_in_dir(&dir) else {
+                        let Some((path, ver, is_zstd)) = Self::probe_artifact_in_dir(&dir) else {
                             continue;
                         };
-                        let raw_bytes = if is_zstd {
-                            let bytes = match fs::read(&path) {
-                                Ok(b) => b,
-                                Err(_) => continue,
-                            };
-                            let Ok(scan) = scan_zstd_frames(&bytes) else {
-                                continue;
-                            };
-                            let Some(first) = scan.frames.first() else {
-                                continue;
-                            };
-                            match decode_zstd_frame(&bytes[first.start..first.end]) {
-                                Ok(b) => b,
-                                Err(_) => continue,
-                            }
-                        } else {
-                            match fs::read(&path) {
-                                Ok(b) => b,
-                                Err(_) => continue,
+                        let Ok(rev) = Self::file_revision(&path, ver, is_zstd) else {
+                            continue;
+                        };
+                        seen_paths.insert(path.clone());
+                        let cached = {
+                            let guard = listed_cache.lock();
+                            guard
+                                .get(&path)
+                                .filter(|(old_rev, _)| old_rev == &rev)
+                                .map(|(_, hdr)| hdr.clone())
+                        };
+                        let parsed = match cached {
+                            Some(hdr) => hdr,
+                            None => {
+                                let hdr = Self::parse_listed_header(&path, is_zstd);
+                                listed_cache
+                                    .lock()
+                                    .insert(path.clone(), (rev.clone(), hdr.clone()));
+                                hdr
                             }
                         };
-                        let text = String::from_utf8_lossy(&raw_bytes);
-                        if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty())
-                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(first_line)
-                        {
-                            match dsh_session_format::migrate_header_to_current(&val) {
-                                dsh_session_format::HeaderReadResult::Current { header, .. }
-                                | dsh_session_format::HeaderReadResult::MigrationRequired { header, .. } => {
-                                    if let Ok(mut parsed) =
-                                        serde_json::from_value::<SessionHeader>(serde_json::Value::Object(header))
-                                    {
-                                        if parsed.delegation_depth.is_none() {
-                                            parsed.delegation_depth = Some(0);
-                                        }
-                                        out.push(parsed);
-                                    }
-                                }
-                                dsh_session_format::HeaderReadResult::Unsupported { .. } => {}
-                            }
-                        }
+                        entries.push((path, ver, rev, parsed));
                     }
                 }
-                out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                listed_cache
+                    .lock()
+                    .retain(|path, _| seen_paths.contains(path));
+
+                let has_legacy = entries
+                    .iter()
+                    .any(|(_, ver, _, _)| *ver < SESSION_FORMAT_VERSION);
+                let corpus_tag = if has_legacy {
+                    let mut pairs: Vec<(&PathBuf, &str)> = entries
+                        .iter()
+                        .map(|(p, _, r, _)| (p, r.as_str()))
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    let mut tag = 0u64;
+                    for (p, r) in pairs {
+                        for b in p.to_string_lossy().as_bytes().iter().chain(r.as_bytes()) {
+                            tag = tag.wrapping_mul(0x100000001b3).wrapping_add(u64::from(*b));
+                        }
+                    }
+                    Some(format!("{tag:016x}"))
+                } else {
+                    None
+                };
+
+                let mut out: Vec<PersistedSessionSnapshot> = entries
+                    .into_iter()
+                    .filter_map(|(_, ver, rev, hdr)| {
+                        let header = hdr?;
+                        let revision = if ver < SESSION_FORMAT_VERSION {
+                            format!("{rev}:{}", corpus_tag.as_deref().unwrap_or(""))
+                        } else {
+                            rev
+                        };
+                        Some(PersistedSessionSnapshot { header, revision })
+                    })
+                    .collect();
+                out.sort_by_key(|s| std::cmp::Reverse(s.header.created_at));
                 Ok(out)
             })
             .await?

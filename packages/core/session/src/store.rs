@@ -36,6 +36,12 @@ pub struct SessionDisposedEvent {
 
 pub type OpenedSession = Option<(SessionHeader, Vec<SessionEvent>)>;
 
+#[derive(Debug, Clone)]
+pub struct PersistedSessionSnapshot {
+    pub header: SessionHeader,
+    pub revision: String,
+}
+
 /// Persistence backend seam (implemented by `dsh-session-persistence-jsonl`, SQLite, etc.).
 pub trait SessionPersistence: Send + Sync + 'static {
     fn open<'a>(
@@ -48,6 +54,21 @@ pub trait SessionPersistence: Send + Sync + 'static {
 
     fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_snapshots<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<PersistedSessionSnapshot>>> {
+        Box::pin(async move {
+            let headers = self.list_headers().await?;
+            Ok(headers
+                .into_iter()
+                .map(|header| PersistedSessionSnapshot {
+                    header,
+                    revision: String::new(),
+                })
+                .collect())
+        })
     }
 }
 
@@ -199,6 +220,14 @@ impl SessionStore {
         let backend = self.persistence.read().clone();
         match backend {
             Some(b) => b.list_headers().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn list_persisted_snapshots(&self) -> anyhow::Result<Vec<PersistedSessionSnapshot>> {
+        let backend = self.persistence.read().clone();
+        match backend {
+            Some(b) => b.list_snapshots().await,
             None => Ok(Vec::new()),
         }
     }

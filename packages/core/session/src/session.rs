@@ -76,6 +76,16 @@ impl Session {
         self.events.read().len() as u64
     }
 
+    pub fn last_event_meta(&self) -> Option<(SessionSeq, u64)> {
+        self.events.read().last().map(|ev| (ev.seq, ev.time))
+    }
+
+    pub fn events_from(&self, start_seq: u64) -> Vec<SessionEvent> {
+        let guard = self.events.read();
+        let idx = usize::try_from(start_seq).unwrap_or(usize::MAX);
+        guard.get(idx..).map(ToOwned::to_owned).unwrap_or_default()
+    }
+
     pub fn event_at(&self, seq: SessionSeq) -> Option<SessionEvent> {
         self.events.read().get(seq.as_u64() as usize).cloned()
     }

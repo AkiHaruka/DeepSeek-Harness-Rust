@@ -16,8 +16,8 @@ pub use repair::{
 };
 pub use session::{derive_messages_from_events, Session};
 pub use store::{
-    OpenedSession, SessionCreatedEvent, SessionDisposedEvent, SessionEventNotification,
-    SessionPersistence, SessionPlugin, SessionStore,
+    OpenedSession, PersistedSessionSnapshot, SessionCreatedEvent, SessionDisposedEvent,
+    SessionEventNotification, SessionPersistence, SessionPlugin, SessionStore,
 };
 pub use types::{
     decode_seq_ranges, encode_seq_ranges, validate_session_event_data, AgentCancelCause,
