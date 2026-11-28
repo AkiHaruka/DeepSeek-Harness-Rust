@@ -1,0 +1,210 @@
+//! Profile composition, `cordis.patch.yml` patching, fail-loud `!!js` expression evaluation,
+//! and dependency-ordered plugin mounting aligned with `@deepseek-ai/dsh-app-boot`.
+
+pub mod js_eval;
+pub mod patch;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use dsh_cordis::{Context, Plugin};
+use dsh_util::resolve_dsh_home;
+use serde_json::Value;
+
+pub use js_eval::eval_js_value;
+pub use patch::{apply_patches, normalize_js_tags, parse_patch_yaml, EntryOptions, PatchOptions};
+
+/// Registry of statically compiled built-in Cordis plugins.
+#[derive(Default)]
+pub struct PluginRegistry {
+    plugins: HashMap<String, Arc<dyn Plugin>>,
+}
+
+impl PluginRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, plugin: Arc<dyn Plugin>) {
+        self.plugins.insert(plugin.name().to_string(), plugin);
+    }
+
+    /// Resolve package name (e.g. `@deepseek-ai/dsh-agent-loop` -> `agent-loop`) or direct name.
+    pub fn get(&self, name_or_pkg: &str) -> Option<&Arc<dyn Plugin>> {
+        if let Some(p) = self.plugins.get(name_or_pkg) {
+            return Some(p);
+        }
+        let short = name_or_pkg
+            .strip_prefix("@deepseek-ai/dsh-")
+            .or_else(|| name_or_pkg.strip_prefix("@deepseek-ai/cordis-plugin-"));
+        if let Some(s) = short {
+            if let Some(p) = self.plugins.get(s) {
+                return Some(p);
+            }
+            if let Some(slash) = s.find('/') {
+                let joined = format!("{}-{}", &s[..slash], &s[slash + 1..]);
+                if let Some(p) = self.plugins.get(&joined) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Mount all enabled entries (expanding nested `group: true` containers),
+    /// respecting `inject` dependencies and failing loud on `!!js` or apply errors.
+    pub async fn mount_entries(
+        &self,
+        ctx: &Context,
+        entries: &[EntryOptions],
+    ) -> anyhow::Result<Vec<String>> {
+        let mut mounted = Vec::new();
+        let mut pending: Vec<(EntryOptions, Arc<dyn Plugin>)> = Vec::new();
+        collect_pending(entries, ctx, self, &mut pending)?;
+
+        let mut remaining = pending;
+        let max_passes = remaining.len() + 2;
+        for _ in 0..max_passes {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut next_round = Vec::new();
+            let mut progress = false;
+
+            for (entry, plugin) in remaining {
+                let mut deps: HashSet<&str> = plugin.inject().iter().copied().collect();
+                for inj in &entry.inject {
+                    deps.insert(inj.as_str());
+                }
+                let ready = deps.iter().all(|d| ctx.has_service(d));
+                if ready {
+                    let cfg = eval_js_value(&entry.config, ctx)?;
+                    let child_ctx = ctx.child(
+                        entry
+                            .id
+                            .clone()
+                            .unwrap_or_else(|| plugin.name().to_string()),
+                    );
+                    plugin.apply(&child_ctx, cfg).await?;
+                    mounted.push(plugin.name().to_string());
+                    progress = true;
+                } else {
+                    next_round.push((entry, plugin));
+                }
+            }
+
+            remaining = next_round;
+            if !progress {
+                break;
+            }
+        }
+
+        if !remaining.is_empty() {
+            let names: Vec<_> = remaining.iter().map(|(_, p)| p.name()).collect();
+            anyhow::bail!("unsatisfied inject dependencies for plugins: {:?}", names);
+        }
+
+        Ok(mounted)
+    }
+}
+
+fn collect_pending(
+    entries: &[EntryOptions],
+    ctx: &Context,
+    registry: &PluginRegistry,
+    out: &mut Vec<(EntryOptions, Arc<dyn Plugin>)>,
+) -> anyhow::Result<()> {
+    for entry in entries {
+        let evaluated_disabled = match &entry.disabled {
+            Some(v) => eval_js_value(v, ctx)?.as_bool().unwrap_or(false),
+            None => false,
+        };
+        if evaluated_disabled {
+            continue;
+        }
+        if entry.group {
+            collect_pending(&entry.children, ctx, registry, out)?;
+            continue;
+        }
+        let Some(ref pkg_name) = entry.name else {
+            continue;
+        };
+        if let Some(plugin) = registry.get(pkg_name) {
+            out.push((entry.clone(), Arc::clone(plugin)));
+        } else {
+            tracing::debug!("skipping unported plugin {pkg_name}");
+        }
+    }
+    Ok(())
+}
+
+/// Load profile patch layers from `$DSH_HOME/profiles/<name>/cordis.patch.yml`
+/// plus optional `--patch` files, layered on top of base/mode patches.
+pub fn compose_profile_entries(
+    base_patches: &[&str],
+    profile_name: &str,
+    extra_patch_files: &[&Path],
+) -> anyhow::Result<Vec<EntryOptions>> {
+    let mut patches: Vec<PatchOptions> = Vec::new();
+    for raw in base_patches {
+        patches.extend(parse_patch_yaml(raw)?);
+    }
+
+    let profile_patch = resolve_dsh_home(None)
+        .join("profiles")
+        .join(profile_name)
+        .join("cordis.patch.yml");
+    if profile_patch.exists() {
+        let text = std::fs::read_to_string(&profile_patch)?;
+        patches.extend(parse_patch_yaml(&text)?);
+    }
+
+    let home_patch = resolve_dsh_home(None).join("cordis.patch.yml");
+    if home_patch.exists() {
+        let text = std::fs::read_to_string(&home_patch)?;
+        patches.extend(parse_patch_yaml(&text)?);
+    }
+
+    for path in extra_patch_files {
+        let text = std::fs::read_to_string(path)?;
+        patches.extend(parse_patch_yaml(&text)?);
+    }
+
+    Ok(apply_patches(Vec::new(), &patches))
+}
+
+fn dump_entry(e: &EntryOptions, ctx: &Context) -> anyhow::Result<Value> {
+    let mut obj = serde_json::Map::new();
+    if let Some(ref id) = e.id {
+        obj.insert("id".into(), Value::String(id.clone()));
+    }
+    if let Some(ref name) = e.name {
+        obj.insert("name".into(), Value::String(name.clone()));
+    }
+    if let Some(ref dis) = e.disabled {
+        obj.insert("disabled".into(), eval_js_value(dis, ctx)?);
+    }
+    if e.group {
+        obj.insert("group".into(), Value::Bool(true));
+        let mut children = Vec::with_capacity(e.children.len());
+        for c in &e.children {
+            children.push(dump_entry(c, ctx)?);
+        }
+        obj.insert("config".into(), Value::Array(children));
+    } else if !e.config.is_null() {
+        obj.insert("config".into(), eval_js_value(&e.config, ctx)?);
+    }
+    Ok(Value::Object(obj))
+}
+
+/// Evaluate all `!!js` markers in entries for `--dump-config` display.
+pub fn resolve_entries_for_dump(entries: &[EntryOptions], ctx: &Context) -> anyhow::Result<Value> {
+    let mut list = Vec::with_capacity(entries.len());
+    for e in entries {
+        list.push(dump_entry(e, ctx)?);
+    }
+    Ok(Value::Array(list))
+}

@@ -1,0 +1,1169 @@
+//! Default `ReactLoopAgent` driver (`ctx.agentLoop`) and built-in retry handler (`LlmRetryPlugin`),
+//! aligned with `@deepseek-ai/dsh-agent-loop` and `@deepseek-ai/dsh-llm-retry`.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use dsh_agent::{
+    Agent, AgentAssistantStreamEvent, AgentErrorEvent, AgentFactory, AgentRegistry,
+    AgentRequestErrorInput, AgentRequestInput, AgentStatus, AgentStatusEvent,
+    AgentTurnStoppingInput, AssistantStreamFrame, InboxTarget, ModelSelection, PreStepDecision,
+    PreStepInput, RequestErrorAction, StreamEndOutcome,
+};
+use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin, ScopeId};
+use dsh_llm::{
+    create_developer_message, create_system_message, AssistantStreamAccumulator, BlockAssembler,
+    ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, LlmCallControls, LlmError,
+    LlmFailure, LlmRuntime, MessageSource, RequestMessage, ResolvedRetryPolicy, UserMessage,
+};
+use dsh_session::{
+    AgentCancelCause, EpochHeader, InboxTargetKind, OpenTurnCloseCause, RequestContext,
+    RequestHeaderReason, Session, SessionEventData, SurfaceOp, ToolCallRecovery, TurnEndReason,
+};
+use dsh_system_prompt::SystemPromptService;
+use dsh_tools::{ToolExecution, ToolsService};
+use dsh_util::{now_millis, LlmAttemptId, SessionId, ToolCallId};
+use futures::StreamExt;
+use parking_lot::Mutex;
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+struct InboxState {
+    next_turn: VecDeque<UserMessage>,
+    next_step: VecDeque<UserMessage>,
+    running: bool,
+    last_turn: u64,
+    last_reason: Option<TurnEndReason>,
+    active_cancel: Option<CancellationToken>,
+    cancel_cause: Option<AgentCancelCause>,
+}
+
+pub struct ReactLoopAgent {
+    weak_self: Weak<Self>,
+    ctx: Context,
+    scope: ScopeId,
+    session: Arc<Session>,
+    selection: ModelSelection,
+    state: Mutex<InboxState>,
+    idle_notify: Notify,
+    attempt_counter: AtomicU64,
+    stream_revision: AtomicU64,
+}
+
+impl ReactLoopAgent {
+    pub fn spawn(ctx: Context, session: Arc<Session>, selection: ModelSelection) -> Arc<Self> {
+        let scope = ScopeId::next();
+        let last_turn = session.last_turn_number();
+        Arc::new_cyclic(|weak| Self {
+            weak_self: weak.clone(),
+            ctx,
+            scope,
+            session,
+            selection,
+            state: Mutex::new(InboxState {
+                next_turn: VecDeque::new(),
+                next_step: VecDeque::new(),
+                running: false,
+                last_turn,
+                last_reason: None,
+                active_cancel: None,
+                cancel_cause: None,
+            }),
+            idle_notify: Notify::new(),
+            attempt_counter: AtomicU64::new(0),
+            stream_revision: AtomicU64::new(0),
+        })
+    }
+
+    fn emit_status(self: &Arc<Self>, status: AgentStatus) {
+        self.ctx.with_scope(self.scope).emit(
+            "agent/status",
+            &AgentStatusEvent {
+                agent: Arc::clone(self) as Arc<dyn Agent>,
+                status,
+            },
+        );
+    }
+
+    fn emit_error(self: &Arc<Self>, turn: u64, step: u64, msg: impl Into<String>) {
+        self.ctx.with_scope(self.scope).emit(
+            "agent/error",
+            &AgentErrorEvent {
+                agent: Arc::clone(self) as Arc<dyn Agent>,
+                turn,
+                step,
+                error: msg.into(),
+            },
+        );
+    }
+
+    fn start_if_idle(&self) {
+        let started_arc = {
+            let mut st = self.state.lock();
+            if st.running {
+                return;
+            }
+            st.running = true;
+            self.weak_self.upgrade()
+        };
+        if let Some(me) = started_arc {
+            me.emit_status(AgentStatus::Running);
+            tokio::spawn(async move {
+                me.run_loop().await;
+            });
+        }
+    }
+
+    async fn run_loop(self: Arc<Self>) {
+        loop {
+            let claimed = {
+                let mut st = self.state.lock();
+                if let Some(msg) = st.next_turn.pop_front() {
+                    let mut batch = vec![msg];
+                    while let Some(inj) = st.next_step.pop_front() {
+                        batch.push(inj);
+                    }
+                    Some(batch)
+                } else if !st.next_step.is_empty() {
+                    let mut batch = Vec::new();
+                    while let Some(inj) = st.next_step.pop_front() {
+                        batch.push(inj);
+                    }
+                    Some(batch)
+                } else {
+                    st.running = false;
+                    None
+                }
+            };
+
+            let Some(first_batch) = claimed else {
+                self.emit_status(AgentStatus::Idle);
+                self.idle_notify.notify_waiters();
+                return;
+            };
+
+            let reason = self.run_turn(first_batch).await;
+            {
+                let mut st = self.state.lock();
+                st.last_reason = Some(reason);
+                st.active_cancel = None;
+                st.cancel_cause = None;
+            }
+        }
+    }
+
+    async fn run_turn(self: &Arc<Self>, initial_messages: Vec<UserMessage>) -> TurnEndReason {
+        let (turn, cancel) = {
+            let mut st = self.state.lock();
+            st.last_turn += 1;
+            let cancel = CancellationToken::new();
+            st.active_cancel = Some(cancel.clone());
+            st.cancel_cause = None;
+            (st.last_turn, cancel)
+        };
+
+        if let Err(e) = self
+            .session
+            .append(SessionEventData::TurnStart { turn }, None, None)
+        {
+            self.emit_error(turn, 0, e.to_string());
+            return TurnEndReason::Error {
+                error: LlmFailure {
+                    message: e.to_string(),
+                    code: "SESSION_APPEND_FAILED".into(),
+                    status: None,
+                    provider_retry_after_ms: None,
+                    request_id: None,
+                    offload_images: None,
+                },
+            };
+        }
+
+        let scoped_ctx = self.ctx.with_scope(self.scope);
+        let mut step: u64 = 0;
+        let mut pending_messages = initial_messages;
+        let mut system_sent = self
+            .session
+            .snapshot_events()
+            .iter()
+            .any(|e| matches!(e.payload, SessionEventData::SystemMessage { .. }));
+        let mut request_header_logged = false;
+        let mut sticky_max_tokens = false;
+
+        let final_reason = loop {
+            if cancel.is_cancelled() {
+                let cause = self
+                    .state
+                    .lock()
+                    .cancel_cause
+                    .clone()
+                    .unwrap_or(AgentCancelCause::User);
+                break TurnEndReason::Aborted {
+                    reason: cause.into(),
+                };
+            }
+
+            step += 1;
+            let pre = scoped_ctx
+                .waterfall(
+                    "agent/pre-step",
+                    PreStepInput {
+                        session_id: self.session.id().clone(),
+                        turn,
+                        step,
+                        messages: pending_messages,
+                        selection: self.selection.clone(),
+                    },
+                    |inp| {
+                        Box::pin(async move {
+                            PreStepDecision::Enter {
+                                messages: inp.messages,
+                                starts_request_series: false,
+                            }
+                        })
+                    },
+                )
+                .await;
+
+            if cancel.is_cancelled() {
+                let cause = self
+                    .state
+                    .lock()
+                    .cancel_cause
+                    .clone()
+                    .unwrap_or(AgentCancelCause::User);
+                break TurnEndReason::Aborted {
+                    reason: cause.into(),
+                };
+            }
+
+            let (entered, starts_series_from_prestep) = match pre {
+                PreStepDecision::Reject => break TurnEndReason::Blocked,
+                PreStepDecision::Enter {
+                    messages,
+                    starts_request_series,
+                } => {
+                    if step == 1 && messages.is_empty() {
+                        break TurnEndReason::Completed;
+                    }
+                    (messages, starts_request_series)
+                }
+            };
+
+            let _ = self
+                .session
+                .append(SessionEventData::StepStart { turn, step }, None, None);
+
+            // Step loop allowing retries via `agent/request-error`.
+            let mut attempt_num: u32 = 0;
+            let mut first_attempt_in_step = true;
+            let mut step_tool_calls: Vec<(ToolCallId, String, String)> = Vec::new();
+            let mut step_finish: Option<FinishReason> = None;
+            let mut step_abort_or_err: Option<TurnEndReason> = None;
+
+            loop {
+                attempt_num += 1;
+                let seed_config = LlmCallConfig {
+                    provider: self.selection.provider.clone(),
+                    model: self.selection.model.clone(),
+                    controls: LlmCallControls {
+                        reasoning_effort: self.selection.reasoning_effort.clone(),
+                        temperature: None,
+                        max_tokens: None,
+                        stop: None,
+                    },
+                };
+
+                let proposed_config = scoped_ctx
+                    .waterfall(
+                        "agent/request",
+                        AgentRequestInput {
+                            session_id: self.session.id().clone(),
+                            turn,
+                            step,
+                            config: seed_config.clone(),
+                        },
+                        |inp| Box::pin(async move { inp.config }),
+                    )
+                    .await;
+
+                if cancel.is_cancelled() {
+                    let cause = self
+                        .state
+                        .lock()
+                        .cancel_cause
+                        .clone()
+                        .unwrap_or(AgentCancelCause::User);
+                    step_abort_or_err = Some(TurnEndReason::Aborted {
+                        reason: cause.into(),
+                    });
+                    break;
+                }
+
+                if proposed_config.provider != self.selection.provider
+                    || proposed_config.model != self.selection.model
+                    || proposed_config.controls.reasoning_effort != self.selection.reasoning_effort
+                {
+                    let msg = "agent/request cannot change provider, model, or reasoningEffort after step preparation";
+                    self.emit_error(turn, step, msg);
+                    step_abort_or_err = Some(TurnEndReason::Error {
+                        error: LlmFailure {
+                            message: msg.into(),
+                            code: "INVALID_REQUEST_OVERRIDE".into(),
+                            status: None,
+                            provider_retry_after_ms: None,
+                            request_id: None,
+                            offload_images: None,
+                        },
+                    });
+                    break;
+                }
+
+                if first_attempt_in_step {
+                    if !system_sent {
+                        let sys_text = self
+                            .ctx
+                            .get::<SystemPromptService>()
+                            .map(|sp| sp.assemble(&self.selection.model))
+                            .unwrap_or_default();
+                        let sys_msg = create_system_message(&sys_text);
+                        let _ = self.session.append(
+                            SessionEventData::SystemMessage {
+                                turn,
+                                step,
+                                message: sys_msg,
+                            },
+                            Some(SurfaceOp::append()),
+                            None,
+                        );
+                        system_sent = true;
+                    }
+                    for um in &entered {
+                        let _ = self.session.append(
+                            SessionEventData::UserMessage(um.clone()),
+                            Some(SurfaceOp::append()),
+                            None,
+                        );
+                    }
+                    first_attempt_in_step = false;
+                }
+
+                let tools_svc = self.ctx.get::<ToolsService>();
+                let tool_schemas = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
+
+                let header = EpochHeader {
+                    config: proposed_config.clone(),
+                    adapter_defaults: None,
+                    tools: if tool_schemas.is_empty() {
+                        None
+                    } else {
+                        Some(tool_schemas.clone())
+                    },
+                };
+
+                let baseline = self.session.latest_request_header();
+                let mut logged_header_seq = None;
+                if !request_header_logged {
+                    let reason = if baseline.is_some() {
+                        RequestHeaderReason::Resume
+                    } else {
+                        RequestHeaderReason::Initial
+                    };
+                    if let Ok(ev) = self.session.append(
+                        SessionEventData::RequestHeader {
+                            header: header.clone(),
+                            reason,
+                            starts_series: starts_series_from_prestep.then_some(true),
+                        },
+                        None,
+                        None,
+                    ) {
+                        logged_header_seq = Some(ev.seq);
+                    }
+                    request_header_logged = true;
+                } else if baseline.as_ref().is_none_or(|(_, b)| b != &header) {
+                    if let Ok(ev) = self.session.append(
+                        SessionEventData::RequestHeader {
+                            header: header.clone(),
+                            reason: RequestHeaderReason::Change,
+                            starts_series: starts_series_from_prestep.then_some(true),
+                        },
+                        None,
+                        None,
+                    ) {
+                        logged_header_seq = Some(ev.seq);
+                    }
+                } else if starts_series_from_prestep {
+                    let _ = self.session.append(
+                        SessionEventData::RequestHeader {
+                            header: header.clone(),
+                            reason: RequestHeaderReason::Series,
+                            starts_series: None,
+                        },
+                        None,
+                        None,
+                    );
+                }
+
+                // Record developer/message if tools changed mid-conversation.
+                if let (Some((_, prev_hdr)), Some(hdr_seq)) = (&baseline, logged_header_seq) {
+                    let prev_names: HashSet<&str> = prev_hdr
+                        .tools
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect();
+                    let cur_names: HashSet<&str> =
+                        tool_schemas.iter().map(|t| t.name.as_str()).collect();
+                    let mut dev_blocks = Vec::new();
+                    let mut has_add = false;
+                    for t in &tool_schemas {
+                        if !prev_names.contains(t.name.as_str()) {
+                            has_add = true;
+                            dev_blocks.push(ContentBlock::ToolAddition {
+                                tool_name: t.name.clone(),
+                            });
+                        }
+                    }
+                    for t in prev_hdr.tools.as_deref().unwrap_or(&[]) {
+                        if !cur_names.contains(t.name.as_str()) {
+                            dev_blocks.push(ContentBlock::ToolRemoval {
+                                tool_name: t.name.clone(),
+                            });
+                        }
+                    }
+                    if !dev_blocks.is_empty() {
+                        let _ = self.session.append(
+                            SessionEventData::DeveloperMessage {
+                                turn,
+                                step,
+                                message: create_developer_message(
+                                    dev_blocks,
+                                    MessageSource::Other(serde_json::json!({ "kind": "tool-registry" })),
+                                ),
+                                header_seq: has_add.then_some(hdr_seq),
+                            },
+                            Some(SurfaceOp::append()),
+                            None,
+                        );
+                    }
+                }
+
+                let llm = match self.ctx.get::<LlmRuntime>() {
+                    Some(l) => l,
+                    None => {
+                        let msg = "no LLM runtime available";
+                        self.emit_error(turn, step, msg);
+                        step_abort_or_err = Some(TurnEndReason::Error {
+                            error: LlmFailure {
+                                message: msg.into(),
+                                code: "NO_LLM_RUNTIME".into(),
+                                status: None,
+                                provider_retry_after_ms: None,
+                                request_id: None,
+                                offload_images: None,
+                            },
+                        });
+                        break;
+                    }
+                };
+
+                let resolved_model = llm
+                    .resolve_model(&proposed_config.provider, &proposed_config.model)
+                    .await
+                    .ok();
+                let req_ctx = RequestContext {
+                    provider: proposed_config.provider.clone(),
+                    model: proposed_config.model.clone(),
+                    context_window: resolved_model
+                        .as_ref()
+                        .and_then(|m| m.context.as_ref().map(|c| c.context_window)),
+                    system_prompt_update: resolved_model
+                        .as_ref()
+                        .and_then(|m| m.system_prompt_update),
+                };
+                if self.session.latest_request_context().as_ref() != Some(&req_ctx) {
+                    let _ = self.session.append(
+                        SessionEventData::RequestContext(req_ctx),
+                        None,
+                        None,
+                    );
+                }
+
+                let history: Vec<RequestMessage> = self
+                    .session
+                    .derive_messages()
+                    .into_iter()
+                    .map(RequestMessage::Durable)
+                    .collect();
+
+                let gen_opts = GenerateOptions {
+                    provider: proposed_config.provider.clone(),
+                    model: proposed_config.model.clone(),
+                    reasoning_effort: proposed_config.controls.reasoning_effort.clone(),
+                    messages: history,
+                    system: None,
+                    tools: (!tool_schemas.is_empty()).then_some(tool_schemas),
+                    tool_history: None,
+                    temperature: proposed_config.controls.temperature,
+                    max_tokens: proposed_config.controls.max_tokens,
+                    stop: proposed_config.controls.stop.clone(),
+                    cancel: cancel.clone(),
+                    session_id: Some(self.session.id().clone()),
+                    purpose: None,
+                };
+
+                let retry_policy = llm.retry_policy_for(&proposed_config.provider);
+                let stream_res = llm.stream(gen_opts).await;
+                let mut stream = match stream_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if cancel.is_cancelled() {
+                            let cause = self
+                                .state
+                                .lock()
+                                .cancel_cause
+                                .clone()
+                                .unwrap_or(AgentCancelCause::User);
+                            step_abort_or_err = Some(TurnEndReason::Aborted {
+                                reason: cause.into(),
+                            });
+                            break;
+                        }
+                        let failure = err.to_failure();
+                        let action = scoped_ctx
+                            .waterfall(
+                                "agent/request-error",
+                                AgentRequestErrorInput {
+                                    session_id: self.session.id().clone(),
+                                    turn,
+                                    step,
+                                    attempt: attempt_num,
+                                    provider: proposed_config.provider.clone(),
+                                    failure: failure.clone(),
+                                    retry_policy,
+                                    cancel: cancel.clone(),
+                                },
+                                |_| Box::pin(async { RequestErrorAction::Terminal }),
+                            )
+                            .await;
+                        if action == RequestErrorAction::Retry && !cancel.is_cancelled() {
+                            continue;
+                        }
+                        self.emit_error(turn, step, err.message);
+                        step_abort_or_err = Some(TurnEndReason::Error { error: failure });
+                        break;
+                    }
+                };
+
+                let attempt_num_id = self.attempt_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let attempt_id =
+                    LlmAttemptId::new(format!("{}:{}", self.session.id().as_str(), attempt_num_id));
+                let agent_dyn: Arc<dyn Agent> = Arc::clone(self) as Arc<dyn Agent>;
+
+                scoped_ctx.emit(
+                    "agent/assistant-stream",
+                    &AgentAssistantStreamEvent {
+                        agent: Arc::clone(&agent_dyn),
+                        frame: AssistantStreamFrame::Start {
+                            attempt_id: attempt_id.clone(),
+                            revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
+                            turn,
+                            step,
+                        },
+                    },
+                );
+
+                let mut acc = AssistantStreamAccumulator::new();
+                let mut asm = BlockAssembler::new();
+                let mut stream_err: Option<LlmError> = None;
+                let mut frame_index = 0usize;
+
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => {
+                            let t = now_millis();
+                            acc.push(t, chunk.clone());
+                            asm.push(&chunk);
+                            scoped_ctx.emit(
+                                "agent/assistant-stream",
+                                &AgentAssistantStreamEvent {
+                                    agent: Arc::clone(&agent_dyn),
+                                    frame: AssistantStreamFrame::Chunk {
+                                        attempt_id: attempt_id.clone(),
+                                        revision: self.stream_revision.fetch_add(1, Ordering::Relaxed)
+                                            + 1,
+                                        index: frame_index,
+                                        time: t,
+                                        chunk,
+                                    },
+                                },
+                            );
+                            frame_index += 1;
+                        }
+                        Err(e) => {
+                            stream_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = stream_err {
+                    let records = acc.snapshot();
+                    if cancel.is_cancelled() {
+                        let partial_blocks = asm.interrupted_blocks();
+                        let outcome = if !partial_blocks.is_empty() {
+                            let partial_msg = dsh_llm::create_assistant_message(
+                                partial_blocks,
+                                &self.selection.provider,
+                                &self.selection.model,
+                                None,
+                            );
+                            match self.session.append(
+                                SessionEventData::AssistantMessage {
+                                    turn,
+                                    step,
+                                    message: partial_msg,
+                                    stream: records,
+                                    usage: asm.usage().cloned(),
+                                    interrupted: Some(true),
+                                },
+                                Some(SurfaceOp::append()),
+                                None,
+                            ) {
+                                Ok(ev) => StreamEndOutcome::Committed {
+                                    event_type: "assistant/message",
+                                    seq: ev.seq,
+                                },
+                                Err(_) => StreamEndOutcome::Abandoned,
+                            }
+                        } else {
+                            match self.session.append(
+                                SessionEventData::AssistantAttempt {
+                                    turn,
+                                    step,
+                                    stream: records,
+                                },
+                                None,
+                                None,
+                            ) {
+                                Ok(ev) => StreamEndOutcome::Committed {
+                                    event_type: "assistant/attempt",
+                                    seq: ev.seq,
+                                },
+                                Err(_) => StreamEndOutcome::Abandoned,
+                            }
+                        };
+                        scoped_ctx.emit(
+                            "agent/assistant-stream",
+                            &AgentAssistantStreamEvent {
+                                agent: Arc::clone(&agent_dyn),
+                                frame: AssistantStreamFrame::End {
+                                    attempt_id,
+                                    revision: self.stream_revision.fetch_add(1, Ordering::Relaxed)
+                                        + 1,
+                                    index: frame_index,
+                                    outcome,
+                                },
+                            },
+                        );
+                        let cause = self
+                            .state
+                            .lock()
+                            .cancel_cause
+                            .clone()
+                            .unwrap_or(AgentCancelCause::User);
+                        step_abort_or_err = Some(TurnEndReason::Aborted {
+                            reason: cause.into(),
+                        });
+                        break;
+                    }
+
+                    let outcome = match self.session.append(
+                        SessionEventData::AssistantAttempt {
+                            turn,
+                            step,
+                            stream: records,
+                        },
+                        None,
+                        None,
+                    ) {
+                        Ok(ev) => StreamEndOutcome::Committed {
+                            event_type: "assistant/attempt",
+                            seq: ev.seq,
+                        },
+                        Err(_) => StreamEndOutcome::Abandoned,
+                    };
+                    scoped_ctx.emit(
+                        "agent/assistant-stream",
+                        &AgentAssistantStreamEvent {
+                            agent: Arc::clone(&agent_dyn),
+                            frame: AssistantStreamFrame::End {
+                                attempt_id,
+                                revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
+                                index: frame_index,
+                                outcome,
+                            },
+                        },
+                    );
+
+                    let failure = err.to_failure();
+                    let action = scoped_ctx
+                        .waterfall(
+                            "agent/request-error",
+                            AgentRequestErrorInput {
+                                session_id: self.session.id().clone(),
+                                turn,
+                                step,
+                                attempt: attempt_num,
+                                provider: proposed_config.provider.clone(),
+                                failure: failure.clone(),
+                                retry_policy,
+                                cancel: cancel.clone(),
+                            },
+                            |_| Box::pin(async { RequestErrorAction::Terminal }),
+                        )
+                        .await;
+                    if action == RequestErrorAction::Retry && !cancel.is_cancelled() {
+                        continue;
+                    }
+                    self.emit_error(turn, step, err.message);
+                    step_abort_or_err = Some(TurnEndReason::Error { error: failure });
+                    break;
+                }
+
+                let assistant_msg = asm.message(&self.selection.provider, &self.selection.model);
+                let usage = asm.usage().cloned();
+                let finish = asm.finish();
+                let records = acc.snapshot();
+
+                let outcome = match self.session.append(
+                    SessionEventData::AssistantMessage {
+                        turn,
+                        step,
+                        message: assistant_msg.clone(),
+                        stream: records,
+                        usage,
+                        interrupted: None,
+                    },
+                    Some(SurfaceOp::append()),
+                    None,
+                ) {
+                    Ok(ev) => StreamEndOutcome::Committed {
+                        event_type: "assistant/message",
+                        seq: ev.seq,
+                    },
+                    Err(_) => StreamEndOutcome::Abandoned,
+                };
+                scoped_ctx.emit(
+                    "agent/assistant-stream",
+                    &AgentAssistantStreamEvent {
+                        agent: Arc::clone(&agent_dyn),
+                        frame: AssistantStreamFrame::End {
+                            attempt_id,
+                            revision: self.stream_revision.fetch_add(1, Ordering::Relaxed) + 1,
+                            index: frame_index,
+                            outcome,
+                        },
+                    },
+                );
+
+                step_tool_calls = assistant_msg
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => Some((id.clone(), name.clone(), arguments.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                step_finish = Some(finish);
+                break;
+            }
+
+            if let Some(reason) = step_abort_or_err {
+                self.recover_pending_tool_calls();
+                let _ = self
+                    .session
+                    .append(SessionEventData::StepEnd { turn, step }, None, None);
+                break reason;
+            }
+
+            if !step_tool_calls.is_empty() {
+                let mut batch = Vec::with_capacity(step_tool_calls.len());
+                for (call_id, name, arguments) in step_tool_calls {
+                    let _ = self.session.append(
+                        SessionEventData::ToolCall {
+                            turn,
+                            step,
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                        None,
+                        None,
+                    );
+                    let parsed_args = serde_json::from_str(&arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    batch.push(ToolExecution {
+                        call_id,
+                        name,
+                        raw_arguments: arguments,
+                        arguments: parsed_args,
+                        session_id: self.session.id().clone(),
+                        scope: Some(self.scope),
+                        cancel: cancel.clone(),
+                    });
+                }
+
+                let results = match self.ctx.get::<ToolsService>() {
+                    Some(svc) => svc.execute_batch(batch).await,
+                    None => batch
+                        .into_iter()
+                        .map(|e| {
+                            dsh_tools::ToolExecutionResult::err_text(
+                                e.call_id,
+                                "no tools service available",
+                            )
+                        })
+                        .collect(),
+                };
+
+                for res in results {
+                    let msg = dsh_llm::create_tool_result_message(
+                        res.call_id,
+                        res.content,
+                        res.is_error,
+                    );
+                    let _ = self.session.append(
+                        SessionEventData::ToolResult {
+                            turn,
+                            step,
+                            message: msg,
+                            error: None,
+                            meta: res.meta,
+                        },
+                        Some(SurfaceOp::append()),
+                        None,
+                    );
+                }
+
+                let _ = self
+                    .session
+                    .append(SessionEventData::StepEnd { turn, step }, None, None);
+
+                if cancel.is_cancelled() {
+                    let cause = self
+                        .state
+                        .lock()
+                        .cancel_cause
+                        .clone()
+                        .unwrap_or(AgentCancelCause::User);
+                    break TurnEndReason::Aborted {
+                        reason: cause.into(),
+                    };
+                }
+
+                pending_messages = self.claim_next_step();
+                continue;
+            }
+
+            let _ = self
+                .session
+                .append(SessionEventData::StepEnd { turn, step }, None, None);
+
+            if matches!(step_finish, Some(FinishReason::MaxTokens)) {
+                sticky_max_tokens = true;
+            }
+
+            let extra = self.claim_next_step();
+            if !extra.is_empty() {
+                pending_messages = extra;
+                continue;
+            }
+
+            // Allow `agent/turn-stopping` listeners to steer additional input before closing.
+            let _ = scoped_ctx
+                .serial::<AgentTurnStoppingInput, ()>(
+                    "agent/turn-stopping",
+                    Arc::new(AgentTurnStoppingInput {
+                        agent: Arc::clone(self) as Arc<dyn Agent>,
+                        turn,
+                        cancel: cancel.clone(),
+                    }),
+                )
+                .await;
+
+            if cancel.is_cancelled() {
+                let cause = self
+                    .state
+                    .lock()
+                    .cancel_cause
+                    .clone()
+                    .unwrap_or(AgentCancelCause::User);
+                break TurnEndReason::Aborted {
+                    reason: cause.into(),
+                };
+            }
+
+            let steered = self.claim_next_step();
+            if !steered.is_empty() {
+                pending_messages = steered;
+                continue;
+            }
+
+            if sticky_max_tokens {
+                break TurnEndReason::MaxTokens;
+            }
+            match step_finish {
+                Some(FinishReason::Error { failure }) => break TurnEndReason::Error { error: failure },
+                Some(FinishReason::Aborted { .. }) => {
+                    break TurnEndReason::Aborted {
+                        reason: AgentCancelCause::User.into(),
+                    }
+                }
+                _ => break TurnEndReason::Completed,
+            }
+        };
+
+        let _ = self.session.append(
+            SessionEventData::TurnEnd {
+                turn,
+                reason: final_reason.clone(),
+            },
+            None,
+            None,
+        );
+        final_reason
+    }
+
+    fn claim_next_step(&self) -> Vec<UserMessage> {
+        let mut st = self.state.lock();
+        let mut v = Vec::new();
+        while let Some(m) = st.next_step.pop_front() {
+            v.push(m);
+        }
+        v
+    }
+
+    fn recover_pending_tool_calls(&self) {
+        let mut rec = ToolCallRecovery::new(OpenTurnCloseCause::Interrupted);
+        for ev in self.session.snapshot_events() {
+            rec.observe(&ev);
+        }
+        for synthetic in rec.results() {
+            let _ = self.session.append(
+                synthetic.payload,
+                synthetic.surface_op,
+                synthetic.source_event_seqs,
+            );
+        }
+    }
+}
+
+impl Agent for ReactLoopAgent {
+    fn id(&self) -> &SessionId {
+        self.session.id()
+    }
+
+    fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+
+    fn status(&self) -> AgentStatus {
+        if self.state.lock().running {
+            AgentStatus::Running
+        } else {
+            AgentStatus::Idle
+        }
+    }
+
+    fn send(&self, message: UserMessage, target: InboxTarget, wakeup: bool) {
+        let (target_kind, start_idx) = {
+            let mut st = self.state.lock();
+            match target {
+                InboxTarget::NextTurn => {
+                    let idx = st.next_turn.len();
+                    st.next_turn.push_back(message.clone());
+                    (InboxTargetKind::NextTurn, idx)
+                }
+                InboxTarget::NextStep => {
+                    let idx = st.next_step.len();
+                    st.next_step.push_back(message.clone());
+                    (InboxTargetKind::NextStep, idx)
+                }
+            }
+        };
+        let _ = self.session.append(
+            SessionEventData::AgentInboxSpliced {
+                target: target_kind,
+                start: start_idx,
+                removed_count: Some(0),
+                inserted: vec![message],
+                outcome: None,
+            },
+            None,
+            None,
+        );
+        if wakeup {
+            self.start_if_idle();
+        }
+    }
+
+    fn cancel_with_options(&self, cause: AgentCancelCause, keep_inbox: bool) {
+        let mut cleared_step = 0usize;
+        let mut cleared_turn = 0usize;
+        {
+            let mut st = self.state.lock();
+            if !keep_inbox {
+                cleared_step = st.next_step.len();
+                cleared_turn = st.next_turn.len();
+                st.next_step.clear();
+                st.next_turn.clear();
+            }
+            if st.cancel_cause.is_none() {
+                st.cancel_cause = Some(cause);
+            }
+            if let Some(ref token) = st.active_cancel {
+                token.cancel();
+            }
+        }
+        if cleared_step > 0 {
+            let _ = self.session.append(
+                SessionEventData::AgentInboxSpliced {
+                    target: InboxTargetKind::NextStep,
+                    start: 0,
+                    removed_count: Some(cleared_step),
+                    inserted: Vec::new(),
+                    outcome: Some("canceled".into()),
+                },
+                None,
+                None,
+            );
+        }
+        if cleared_turn > 0 {
+            let _ = self.session.append(
+                SessionEventData::AgentInboxSpliced {
+                    target: InboxTargetKind::NextTurn,
+                    start: 0,
+                    removed_count: Some(cleared_turn),
+                    inserted: Vec::new(),
+                    outcome: Some("canceled".into()),
+                },
+                None,
+                None,
+            );
+        }
+    }
+
+    fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>> {
+        Box::pin(async move {
+            loop {
+                let notified = self.idle_notify.notified();
+                {
+                    let st = self.state.lock();
+                    if !st.running && st.next_turn.is_empty() && st.next_step.is_empty() {
+                        return st.last_reason.clone();
+                    }
+                }
+                notified.await;
+            }
+        })
+    }
+}
+
+struct ReactLoopFactory {
+    ctx: Context,
+}
+
+impl AgentFactory for ReactLoopFactory {
+    fn create<'a>(
+        &'a self,
+        session: Arc<Session>,
+        selection: ModelSelection,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
+        Box::pin(async move {
+            Ok(ReactLoopAgent::spawn(self.ctx.clone(), session, selection) as Arc<dyn Agent>)
+        })
+    }
+}
+
+pub struct AgentLoopPlugin;
+
+impl Plugin for AgentLoopPlugin {
+    fn name(&self) -> &'static str {
+        "agent-loop"
+    }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["agents"]
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let registry = ctx
+                .get::<AgentRegistry>()
+                .ok_or_else(|| anyhow::anyhow!("agents service not available"))?;
+            registry.set_factory(Arc::new(ReactLoopFactory { ctx: ctx.clone() }));
+            Ok(())
+        })
+    }
+}
+
+/// Retry middleware aligned with `@deepseek-ai/dsh-llm-retry`: intercepts
+/// `agent/request-error` for transient failures and sleeps with backoff.
+pub struct LlmRetryPlugin;
+
+impl Plugin for LlmRetryPlugin {
+    fn name(&self) -> &'static str {
+        "llm-retry"
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            ctx.on_waterfall::<AgentRequestErrorInput, RequestErrorAction, _>(
+                "agent/request-error",
+                EventOptions::default(),
+                |inp, next| {
+                    Box::pin(async move {
+                        let policy: ResolvedRetryPolicy =
+                            inp.retry_policy.clone().unwrap_or_default();
+                        let err = LlmError::from_failure(&inp.failure);
+                        if !err.is_retryable() || inp.attempt > policy.max_retries {
+                            return next(inp).await;
+                        }
+                        let exp = policy
+                            .base_delay_ms
+                            .saturating_mul(1u64 << inp.attempt.saturating_sub(1).min(10))
+                            .min(policy.max_delay_ms);
+                        let delay_ms = inp
+                            .failure
+                            .provider_retry_after_ms
+                            .map(|d| d.min(policy.max_delay_ms))
+                            .unwrap_or(exp);
+                        tokio::select! {
+                            _ = inp.cancel.cancelled() => RequestErrorAction::Terminal,
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => RequestErrorAction::Retry,
+                        }
+                    })
+                },
+            );
+            Ok(())
+        })
+    }
+}

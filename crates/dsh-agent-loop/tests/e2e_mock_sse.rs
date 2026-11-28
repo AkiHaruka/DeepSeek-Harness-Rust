@@ -1,0 +1,514 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use dsh_agent::{AgentPlugin, AgentRegistry, ModelSelection, PreStepDecision, PreStepInput};
+use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin};
+use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin};
+use dsh_llm::{
+    create_user_message, extract_text_content, ContentBlock, LlmRuntime, MessageSource, ToolSchema,
+};
+use dsh_llm_deepseek::{DeepSeekAdapter, DeepSeekAdapterConfig};
+use dsh_session::{
+    AgentCancelCause, SessionEventData, SessionHeaderMeta, SessionPersistence, SessionPlugin,
+    SessionStore, TurnEndReason,
+};
+use dsh_session_persistence_jsonl::{
+    JsonlCompression, JsonlPersistenceConfig, JsonlSessionPersistence,
+};
+use dsh_system_prompt::{SystemPromptConfig, SystemPromptService};
+use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
+use dsh_util::{random_uuid, ReasoningEffortId, SessionId};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct AddTool;
+
+impl ToolDefinition for AddTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "add_numbers".into(),
+            description: "Add a and b".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "a": { "type": "integer" },
+                    "b": { "type": "integer" }
+                },
+                "required": ["a", "b"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let a = exec.arguments.get("a").and_then(|v| v.as_i64()).unwrap_or(0);
+            let b = exec.arguments.get("b").and_then(|v| v.as_i64()).unwrap_or(0);
+            ToolExecutionResult::ok_text(exec.call_id.clone(), format!("{}", a + b))
+        })
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut content_length: Option<usize> = None;
+    let mut header_end: Option<usize> = None;
+
+    loop {
+        let n = stream.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+            for line in hdrs.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().ok();
+                }
+            }
+        }
+        if let Some(he) = header_end {
+            let need = content_length.unwrap_or(0);
+            if buf.len() >= he + need {
+                return String::from_utf8_lossy(&buf[he..he + need]).into_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+fn sse_event(val: Value) -> String {
+    format!("data: {}\n\n", serde_json::to_string(&val).unwrap())
+}
+
+async fn setup_runtime(
+    base_url: String,
+    session_dir: std::path::PathBuf,
+) -> (Context, Arc<SessionStore>, Arc<AgentRegistry>) {
+    let ctx = Context::root();
+    let llm = LlmRuntime::new(ctx.clone());
+    llm.register_adapter(Arc::new(DeepSeekAdapter::from_config(
+        DeepSeekAdapterConfig {
+            provider: "deepseek-official".into(),
+            base_url: Some(base_url),
+            api_key: Some("test-key".into()),
+            max_tokens: 4096,
+            stream_idle_timeout_ms: 5_000,
+        },
+    )))
+    .unwrap();
+
+    SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+    let sessions = ctx.get::<SessionStore>().unwrap();
+    let jsonl = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+        root: Some(session_dir),
+        compression: JsonlCompression::Zstd,
+    });
+    sessions.set_persistence(Arc::clone(&jsonl) as Arc<dyn SessionPersistence>);
+
+    let jc = Arc::clone(&jsonl);
+    ctx.on_emit("session/created", move |ev: &dsh_session::SessionCreatedEvent| {
+        jc.enqueue_create(ev.session.header().clone(), ev.session.snapshot_events());
+    });
+    let je = Arc::clone(&jsonl);
+    ctx.on_emit(
+        "session/event",
+        move |ev: &dsh_session::SessionEventNotification| {
+            je.enqueue_append(
+                ev.session.id().clone(),
+                ev.session.header().cwd.clone(),
+                ev.event.clone(),
+            );
+        },
+    );
+
+    SystemPromptService::new(
+        ctx.clone(),
+        SystemPromptConfig {
+            persona_prefix: "Test {{model}}".into(),
+        },
+    );
+    let tools = ToolsService::new(ctx.clone());
+    tools.register(Arc::new(AddTool));
+
+    AgentPlugin.apply(&ctx, Value::Null).await.unwrap();
+    AgentLoopPlugin.apply(&ctx, Value::Null).await.unwrap();
+    LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
+
+    let agents = ctx.get::<AgentRegistry>().unwrap();
+    (ctx, sessions, agents)
+}
+
+#[tokio::test]
+async fn e2e_tool_loop_signature_replay_and_jsonl_resume() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = Arc::clone(&captured_bodies);
+    let step_counter = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&step_counter);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body_str = read_http_request(&mut sock).await;
+            let parsed: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+            bodies_srv.lock().push(parsed);
+            let call_num = sc.fetch_add(1, Ordering::SeqCst);
+
+            if call_num == 0 {
+                let mut sse = String::new();
+                sse.push_str(&sse_event(json!({
+                    "type": "message_start",
+                    "message": { "usage": { "input_tokens": 10, "output_tokens": 0 } }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "thinking", "thinking": "" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "thinking_delta", "thinking": "compute 2+3" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "signature_delta", "signature": "sig-step-1" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_stop",
+                    "index": 0
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_start",
+                    "index": 1,
+                    "content_block": { "type": "tool_use", "id": "call_add_1", "name": "add_numbers", "input": {} }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_delta",
+                    "index": 1,
+                    "delta": { "type": "input_json_delta", "partial_json": "{\"a\":2,\"b\":3}" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_stop",
+                    "index": 1
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "tool_use" },
+                    "usage": { "output_tokens": 12 }
+                })));
+                sse.push_str(&sse_event(json!({ "type": "message_stop" })));
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let mut sse = String::new();
+                sse.push_str(&sse_event(json!({
+                    "type": "message_start",
+                    "message": { "usage": { "input_tokens": 20, "output_tokens": 0 } }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "text", "text": "" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": "答案是 5" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_stop",
+                    "index": 0
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": 8 }
+                })));
+                sse.push_str(&sse_event(json!({ "type": "message_stop" })));
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("dsh-e2e-{}", random_uuid()));
+    let (ctx, sessions, agents) =
+        setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+    let agent = agents
+        .create(
+            Arc::clone(&sess),
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: Some(ReasoningEffortId::new("high")),
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text {
+            text: "2+3=?".into(),
+        }],
+        MessageSource::User,
+    ));
+    let reason = agent.when_idle().await;
+    assert_eq!(reason, Some(TurnEndReason::Completed));
+    sessions.flush(&sid).await.unwrap();
+
+    // Verify step 2 HTTP request carried replayed thinking signature & tool result.
+    {
+        let bodies = captured_bodies.lock();
+        assert_eq!(bodies.len(), 2);
+        let step2_msgs = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(step2_msgs[1]["role"], "assistant");
+        assert_eq!(step2_msgs[1]["content"][0]["signature"], "sig-step-1");
+        assert_eq!(step2_msgs[2]["role"], "user");
+        assert_eq!(step2_msgs[2]["content"][0]["type"], "tool_result");
+        assert_eq!(step2_msgs[2]["content"][0]["content"][0]["text"], "5");
+    }
+
+    // Reopen session from fresh SessionStore to verify JSONL v4 disk round-trip.
+    let ctx2 = Context::root();
+    SessionPlugin.apply(&ctx2, Value::Null).await.unwrap();
+    let sessions2 = ctx2.get::<SessionStore>().unwrap();
+    let jsonl2 = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+        root: Some(dir.clone()),
+        compression: JsonlCompression::Zstd,
+    });
+    sessions2.set_persistence(jsonl2 as Arc<dyn SessionPersistence>);
+    let resumed = sessions2.resume(&sid, None).await.unwrap();
+    let msgs = resumed.derive_messages();
+    let last_text = extract_text_content(msgs.last().unwrap().content(), "", false);
+    assert_eq!(last_text, "答案是 5");
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_pre_step_reject_returns_blocked() {
+    let dir = std::env::temp_dir().join(format!("dsh-e2e-blk-{}", random_uuid()));
+    let (ctx, sessions, agents) =
+        setup_runtime("http://127.0.0.1:9/anthropic".into(), dir.clone()).await;
+
+    ctx.on_waterfall::<PreStepInput, PreStepDecision, _>(
+        "agent/pre-step",
+        EventOptions::default(),
+        |_, _| Box::pin(async { PreStepDecision::Reject }),
+    );
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions.create(sid, SessionHeaderMeta::default()).unwrap();
+    let agent = agents
+        .create(
+            sess,
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text { text: "go".into() }],
+        MessageSource::User,
+    ));
+    let reason = agent.when_idle().await;
+    assert_eq!(reason, Some(TurnEndReason::Blocked));
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_request_error_triggers_retry_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let cnt = Arc::clone(&count);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = read_http_request(&mut sock).await;
+            let n = cnt.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let err_body = r#"{"error":{"type":"api_error","message":"temporary 500"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nRetry-After: 0.01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            } else {
+                let mut sse = String::new();
+                sse.push_str(&sse_event(json!({
+                    "type": "message_start",
+                    "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "text", "text": "recovered" }
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "content_block_stop",
+                    "index": 0
+                })));
+                sse.push_str(&sse_event(json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": 2 }
+                })));
+                sse.push_str(&sse_event(json!({ "type": "message_stop" })));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("dsh-e2e-retry-{}", random_uuid()));
+    let (ctx, sessions, agents) =
+        setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions.create(sid, SessionHeaderMeta::default()).unwrap();
+    let agent = agents
+        .create(
+            Arc::clone(&sess),
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text { text: "hi".into() }],
+        MessageSource::User,
+    ));
+    let reason = agent.when_idle().await;
+    assert_eq!(reason, Some(TurnEndReason::Completed));
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_mid_stream_abort_persists_interrupted_prefix() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = read_http_request(&mut sock).await;
+            let mut head = String::new();
+            head.push_str(&sse_event(json!({
+                "type": "message_start",
+                "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+            })));
+            head.push_str(&sse_event(json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            })));
+            head.push_str(&sse_event(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "partial prefix" }
+            })));
+            let resp_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{}\r\n",
+                head.len(),
+                head
+            );
+            let _ = sock.write_all(resp_hdr.as_bytes()).await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("dsh-e2e-abort-{}", random_uuid()));
+    let (ctx, sessions, agents) =
+        setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions.create(sid, SessionHeaderMeta::default()).unwrap();
+    let agent = agents
+        .create(
+            Arc::clone(&sess),
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text { text: "hi".into() }],
+        MessageSource::User,
+    ));
+
+    // Wait until partial text chunk arrives in stream, then abort.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    agent.cancel(AgentCancelCause::User);
+    let reason = agent.when_idle().await;
+    assert!(matches!(reason, Some(TurnEndReason::Aborted { .. })));
+
+    let has_interrupted_msg = sess.snapshot_events().iter().any(|ev| {
+        matches!(
+            &ev.payload,
+            SessionEventData::AssistantMessage {
+                interrupted: Some(true),
+                message,
+                ..
+            } if extract_text_content(&message.content, "", false) == "partial prefix"
+        )
+    });
+    assert!(has_interrupted_msg, "expected interrupted assistant/message persisted");
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}

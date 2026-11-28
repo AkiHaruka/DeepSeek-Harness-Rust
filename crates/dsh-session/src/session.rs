@@ -1,0 +1,377 @@
+//! In-memory append-only `Session` log and `derive_messages_from_events`.
+
+use std::sync::Arc;
+
+use dsh_cordis::Context;
+use dsh_llm::Message;
+use dsh_util::{now_millis, SessionId, SessionSeq};
+use parking_lot::RwLock;
+
+use crate::store::SessionEventNotification;
+use crate::types::{
+    validate_session_event_data, EpochHeader, RequestContext, SessionEvent, SessionEventData,
+    SessionHeader, SurfaceOp,
+};
+
+struct SurfaceNode {
+    seq: SessionSeq,
+    message: Message,
+}
+
+pub struct Session {
+    header: SessionHeader,
+    events: RwLock<Vec<SessionEvent>>,
+    ctx: Option<Context>,
+}
+
+impl Session {
+    pub fn new(header: SessionHeader, seed: Vec<SessionEvent>, ctx: Option<Context>) -> Self {
+        Self {
+            header,
+            events: RwLock::new(seed),
+            ctx,
+        }
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.header.id
+    }
+
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.events.read().len() as u64
+    }
+
+    pub fn event_at(&self, seq: SessionSeq) -> Option<SessionEvent> {
+        self.events.read().get(seq.as_u64() as usize).cloned()
+    }
+
+    pub fn snapshot_events(&self) -> Vec<SessionEvent> {
+        self.events.read().clone()
+    }
+
+    pub fn append(
+        self: &Arc<Self>,
+        payload: SessionEventData,
+        surface_op: Option<SurfaceOp>,
+        source_event_seqs: Option<Vec<SessionSeq>>,
+    ) -> anyhow::Result<SessionEvent> {
+        let event = {
+            let mut guard = self.events.write();
+            let seq = SessionSeq(guard.len() as u64);
+            let ev = SessionEvent {
+                payload,
+                seq,
+                time: now_millis(),
+                ignorable: None,
+                surface_op,
+                source_event_seqs,
+            };
+            validate_session_event_data(&ev).map_err(|e| anyhow::anyhow!(e))?;
+            guard.push(ev.clone());
+            ev
+        };
+
+        if let Some(ref ctx) = self.ctx {
+            ctx.emit(
+                "session/event",
+                &SessionEventNotification {
+                    session: Arc::clone(self),
+                    event: event.clone(),
+                },
+            );
+        }
+        Ok(event)
+    }
+
+    pub fn derive_messages(&self) -> Vec<Message> {
+        let guard = self.events.read();
+        derive_messages_from_events(&guard)
+    }
+
+    pub fn latest_request_header(&self) -> Option<(SessionSeq, EpochHeader)> {
+        let guard = self.events.read();
+        for ev in guard.iter().rev() {
+            if let SessionEventData::RequestHeader { header, .. } = &ev.payload {
+                return Some((ev.seq, header.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn latest_request_context(&self) -> Option<RequestContext> {
+        let guard = self.events.read();
+        for ev in guard.iter().rev() {
+            if let SessionEventData::RequestContext(ref rc) = ev.payload {
+                return Some(rc.clone());
+            }
+        }
+        None
+    }
+
+    pub fn last_turn_number(&self) -> u64 {
+        let guard = self.events.read();
+        for ev in guard.iter().rev() {
+            if let SessionEventData::TurnStart { turn } = &ev.payload {
+                return *turn;
+            }
+        }
+        0
+    }
+}
+
+/// Fold `SessionEvent`s into the model-visible `Message` list, respecting `surfaceOp`
+/// and omitting empty `system`/`developer`/`assistant` nodes (aligned with `surface.ts`).
+pub fn derive_messages_from_events(events: &[SessionEvent]) -> Vec<Message> {
+    let mut surface: Vec<Option<SurfaceNode>> = Vec::new();
+    let mut index_by_seq = std::collections::HashMap::<SessionSeq, usize>::new();
+
+    for ev in events {
+        let maybe_msg: Option<Message> = match &ev.payload {
+            SessionEventData::SystemMessage { message, .. } => {
+                (!message.content.is_empty()).then(|| Message::System(message.clone()))
+            }
+            SessionEventData::DeveloperMessage { message, .. } => {
+                (!message.content.is_empty()).then(|| Message::Developer(message.clone()))
+            }
+            SessionEventData::UserMessage(m) => Some(Message::User(m.clone())),
+            SessionEventData::AssistantMessage { message, .. } => {
+                (!message.content.is_empty()).then(|| Message::Assistant(message.clone()))
+            }
+            SessionEventData::ToolResult { message, .. } => Some(Message::Tool(message.clone())),
+            _ => continue,
+        };
+
+        // Surface position exists even if derived message is empty (e.g. empty system head).
+        let node = maybe_msg.map(|message| SurfaceNode {
+            seq: ev.seq,
+            message,
+        });
+
+        match &ev.surface_op {
+            Some(SurfaceOp::Replace {
+                start_seq, end_seq, ..
+            }) => {
+                if let (Some(&s), Some(&e)) =
+                    (index_by_seq.get(start_seq), index_by_seq.get(end_seq))
+                    && s <= e {
+                        for item in surface[s..=e].iter().flatten() {
+                            index_by_seq.remove(&item.seq);
+                        }
+                        surface.splice(s..=e, std::iter::once(node));
+                        // Rebuild index map after splice.
+                        index_by_seq.clear();
+                        for (idx, opt) in surface.iter().enumerate() {
+                            if let Some(n) = opt {
+                                index_by_seq.insert(n.seq, idx);
+                            }
+                        }
+                        // Also track empty replaced node seq if needed.
+                        if surface[s].is_none() {
+                            index_by_seq.insert(ev.seq, s);
+                        }
+                        continue;
+                    }
+                let pos = surface.len();
+                surface.push(node);
+                index_by_seq.insert(ev.seq, pos);
+            }
+            _ => {
+                let pos = surface.len();
+                surface.push(node);
+                index_by_seq.insert(ev.seq, pos);
+            }
+        }
+    }
+
+    surface.into_iter().flatten().map(|n| n.message).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repair::{open_turn_closers, OpenTurnCloseCause, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN};
+    use crate::types::TurnEndReason;
+    use dsh_llm::{
+        create_assistant_message, create_system_message, create_user_message, ContentBlock,
+        MessageSource,
+    };
+    use dsh_util::ToolCallId;
+
+    #[test]
+    fn session_event_rejects_unknown_required_and_accepts_ignorable() {
+        let unknown_required = serde_json::json!({
+            "type": "future/required",
+            "seq": 0,
+            "time": 1000,
+            "data": {}
+        });
+        assert!(serde_json::from_value::<SessionEvent>(unknown_required).is_err());
+
+        let unknown_ignorable = serde_json::json!({
+            "type": "future/info",
+            "seq": 0,
+            "time": 1000,
+            "ignorable": true,
+            "data": { "x": 1 }
+        });
+        let ev: SessionEvent = serde_json::from_value(unknown_ignorable).unwrap();
+        assert_eq!(ev.event_type(), "future/info");
+    }
+
+    #[test]
+    fn surface_replace_and_empty_system_derive_correctly() {
+        let ctx = Context::root();
+        let header = SessionHeader {
+            version: crate::types::SESSION_FORMAT_VERSION,
+            id: SessionId::new("s1"),
+            created_at: 1,
+            cwd: None,
+            parent_session: None,
+            is_seeded: false,
+            origin: None,
+            delegation_depth: Some(0),
+            agent_preset: None,
+        };
+        let sess = Arc::new(Session::new(header, Vec::new(), Some(ctx)));
+
+        // Empty system message produces no model message, keeps seq 0 slot.
+        sess.append(
+            SessionEventData::SystemMessage {
+                turn: 1,
+                step: 1,
+                message: create_system_message(""),
+            },
+            Some(SurfaceOp::append()),
+            None,
+        )
+        .unwrap();
+        let e1 = sess
+            .append(
+                SessionEventData::UserMessage(create_user_message(
+                    vec![ContentBlock::Text { text: "old1".into() }],
+                    MessageSource::User,
+                )),
+                Some(SurfaceOp::append()),
+                None,
+            )
+            .unwrap();
+        let e2 = sess
+            .append(
+                SessionEventData::UserMessage(create_user_message(
+                    vec![ContentBlock::Text { text: "old2".into() }],
+                    MessageSource::User,
+                )),
+                Some(SurfaceOp::append()),
+                None,
+            )
+            .unwrap();
+        sess.append(
+            SessionEventData::UserMessage(create_user_message(
+                vec![ContentBlock::Text { text: "compacted".into() }],
+                MessageSource::User,
+            )),
+            Some(SurfaceOp::replace(e1.seq, e2.seq)),
+            Some(vec![e1.seq, e2.seq]),
+        )
+        .unwrap();
+
+        let msgs = sess.derive_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role(), "user");
+        assert!(matches!(&msgs[0].content()[0], ContentBlock::Text { text } if text == "compacted"));
+    }
+
+    #[test]
+    fn open_turn_closers_recovers_started_and_unstarted_calls() {
+        let events = vec![
+            SessionEvent {
+                payload: SessionEventData::TurnStart { turn: 1 },
+                seq: SessionSeq(0),
+                time: 100,
+                ignorable: None,
+                surface_op: None,
+                source_event_seqs: None,
+            },
+            SessionEvent {
+                payload: SessionEventData::StepStart { turn: 1, step: 1 },
+                seq: SessionSeq(1),
+                time: 101,
+                ignorable: None,
+                surface_op: None,
+                source_event_seqs: None,
+            },
+            SessionEvent {
+                payload: SessionEventData::AssistantMessage {
+                    turn: 1,
+                    step: 1,
+                    message: create_assistant_message(
+                        vec![
+                            ContentBlock::ToolCall {
+                                id: ToolCallId::new("c1"),
+                                name: "t1".into(),
+                                arguments: "{}".into(),
+                            },
+                            ContentBlock::ToolCall {
+                                id: ToolCallId::new("c2"),
+                                name: "t2".into(),
+                                arguments: "{}".into(),
+                            },
+                        ],
+                        "deepseek-official",
+                        "deepseek-flash",
+                        None,
+                    ),
+                    stream: Vec::new(),
+                    usage: None,
+                    interrupted: None,
+                },
+                seq: SessionSeq(2),
+                time: 102,
+                ignorable: None,
+                surface_op: Some(SurfaceOp::append()),
+                source_event_seqs: None,
+            },
+            SessionEvent {
+                payload: SessionEventData::ToolCall {
+                    turn: 1,
+                    step: 1,
+                    call_id: ToolCallId::new("c1"),
+                    name: "t1".into(),
+                    arguments: "{}".into(),
+                },
+                seq: SessionSeq(3),
+                time: 103,
+                ignorable: None,
+                surface_op: None,
+                source_event_seqs: None,
+            },
+        ];
+
+        let closers = open_turn_closers(&events, OpenTurnCloseCause::Interrupted);
+        assert_eq!(closers.len(), 4);
+        match &closers[0].payload {
+            SessionEventData::ToolResult { error: Some(e), .. } => {
+                assert_eq!(e["code"], TOOL_OUTCOME_UNKNOWN);
+            }
+            other => panic!("unexpected closer[0]: {other:?}"),
+        }
+        match &closers[1].payload {
+            SessionEventData::ToolResult { error: Some(e), .. } => {
+                assert_eq!(e["code"], TOOL_NOT_STARTED);
+            }
+            other => panic!("unexpected closer[1]: {other:?}"),
+        }
+        assert!(matches!(closers[2].payload, SessionEventData::StepEnd { turn: 1, step: 1 }));
+        assert!(matches!(
+            closers[3].payload,
+            SessionEventData::TurnEnd {
+                turn: 1,
+                reason: TurnEndReason::Interrupted
+            }
+        ));
+    }
+}

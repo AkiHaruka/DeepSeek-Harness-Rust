@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dsh-cordis",
+    "crates/dsh-util",
+    "crates/dsh-llm",
+    "crates/dsh-llm-deepseek",
+    "crates/dsh-session",
+    "crates/dsh-session-persistence-jsonl",
+    "crates/dsh-tools",
+    "crates/dsh-system-prompt",
+    "crates/dsh-agent",
+    "crates/dsh-agent-loop",
+    "crates/dsh-boot",
+    "crates/dsh-headless",
+    "apps/dsh-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/deepseek-ai/deepseek-harness"
+
+[workspace.dependencies]
+dsh-cordis = { path = "crates/dsh-cordis" }
+dsh-util = { path = "crates/dsh-util" }
+dsh-llm = { path = "crates/dsh-llm" }
+dsh-llm-deepseek = { path = "crates/dsh-llm-deepseek" }
+dsh-session = { path = "crates/dsh-session" }
+dsh-session-persistence-jsonl = { path = "crates/dsh-session-persistence-jsonl" }
+dsh-tools = { path = "crates/dsh-tools" }
+dsh-system-prompt = { path = "crates/dsh-system-prompt" }
+dsh-agent = { path = "crates/dsh-agent" }
+dsh-agent-loop = { path = "crates/dsh-agent-loop" }
+dsh-boot = { path = "crates/dsh-boot" }
+dsh-headless = { path = "crates/dsh-headless" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+indexmap = { version = "2", features = ["serde"] }
+parking_lot = "0.12"
+futures = "0.3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "signal"] }
+tokio-util = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zstd = { version = "0.13", default-features = false }
+dirs = "6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3
