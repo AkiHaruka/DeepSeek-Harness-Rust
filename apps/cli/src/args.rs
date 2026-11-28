@@ -51,6 +51,9 @@ pub(crate) struct CliArgs {
     pub client_packages_root: Option<PathBuf>,
     pub client_boot_graph: Option<PathBuf>,
     pub open_browser: bool,
+    pub export_sqlite_sessions: bool,
+    pub sessions_root: Option<PathBuf>,
+    pub export_target: Option<PathBuf>,
     pub task: Option<String>,
     pub help: bool,
 }
@@ -73,6 +76,9 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
     let mut client_packages_root = None;
     let mut client_boot_graph = None;
     let mut open_browser = false;
+    let mut export_sqlite_sessions = false;
+    let mut sessions_root = None;
+    let mut export_target = None;
     let mut positional = Vec::new();
     let mut help = false;
 
@@ -164,6 +170,19 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
             }
             "--open-browser" => open_browser = true,
             "--no-open-browser" => open_browser = false,
+            "--export-sqlite-sessions" => export_sqlite_sessions = true,
+            "--sessions-root" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--sessions-root requires a path"))?;
+                sessions_root = Some(PathBuf::from(path));
+            }
+            "--export-target" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--export-target requires a path"))?;
+                export_target = Some(PathBuf::from(path));
+            }
             "--" => {
                 positional.extend(args);
                 break;
@@ -182,7 +201,7 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
             profile.as_str(),
             "web" | "sdk" | "sdk-minimal" | "acp"
         );
-        if !atty_is_tty() && !dump_config && !help && !interactive_or_server {
+        if !atty_is_tty() && !dump_config && !help && !export_sqlite_sessions && !interactive_or_server {
             let mut buf = String::new();
             std::io::stdin().read_to_string(&mut buf)?;
             let trimmed = buf.trim().to_string();
@@ -215,6 +234,9 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
         client_packages_root,
         client_boot_graph,
         open_browser,
+        export_sqlite_sessions,
+        sessions_root,
+        export_target,
         task,
         help,
     })
@@ -245,5 +267,8 @@ pub(crate) const HELP_TEXT: &str = "dsh (Rust port of DeepSeek Harness)\n\n\
                --open-browser                Open authenticated URL in default browser (web mode)\n\
                --no-open-browser             Do not open browser automatically\n\
                --patch <file>                Apply an extra cordis.patch.yml overlay\n\
+               --export-sqlite-sessions      Export SQLite segment sessions back to canonical V4 JSONL logs and exit\n\
+               --sessions-root <dir>         Override session directory for --export-sqlite-sessions\n\
+               --export-target <dir>         Target directory for --export-sqlite-sessions (defaults to --sessions-root)\n\
                --dump-config                 Print composed plugin entries and exit\n\
                -h, --help                    Show this help";

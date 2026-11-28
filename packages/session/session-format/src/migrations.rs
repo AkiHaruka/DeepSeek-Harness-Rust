@@ -443,9 +443,25 @@ pub fn migrate_v1_to_v2(input: RawSessionArtifact) -> Result<RawSessionArtifact,
             flush_chunks(&mut pending_chunks, &mut out, &mut mapping);
         }
 
-        if ev.event_type == "session/end-seed"
-            && ev.data.get("inherited").and_then(|v| v.as_bool()) == Some(true)
-        {
+        let mut is_seeded_cut = false;
+        if ev.event_type == "session/end-seed" {
+            let obj = ev.data.as_object_mut();
+            let already_inherited = obj
+                .as_ref()
+                .and_then(|d| d.get("inherited"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+            if already_inherited {
+                is_seeded_cut = true;
+            } else if is_seeded(&header)
+                && src_seq == input.inherited_event_count
+                && let Some(d) = obj
+            {
+                d.insert("inherited".into(), Value::Bool(true));
+                is_seeded_cut = true;
+            }
+        }
+        if is_seeded_cut {
             cut = out.len() as u64;
         }
         let target_seq = out.len() as u64;
@@ -464,6 +480,76 @@ pub fn migrate_v1_to_v2(input: RawSessionArtifact) -> Result<RawSessionArtifact,
         inherited_event_count: cut,
         events: out,
     })
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+fn rename_ptc_source(msg: &mut Map<String, Value>) {
+    if let Some(src) = msg.get_mut("source").and_then(|v| v.as_object_mut())
+        && src.get("kind").and_then(|v| v.as_str()) == Some("plugin")
+        && src.get("plugin").and_then(|v| v.as_str()) == Some("tools-code-mode")
+    {
+        src.insert("plugin".into(), Value::String("tools-ptc".into()));
+    }
 }
 
 /// Migrate a released V2 artifact to V3 (`system/message` head promotion, canonical PTC tags).
@@ -494,17 +580,36 @@ pub fn migrate_v2_to_v3(input: RawSessionArtifact) -> Result<RawSessionArtifact,
 
     let emit_system = |sys_prompt: &str,
                        at: &RawSessionEvent,
+                       anchor_src_seq: u64,
                        step: Option<(u64, u64)>,
                        head: &mut Option<u64>,
                        prompt: &mut String,
-                       out: &mut Vec<RawSessionEvent>| {
+                       out: &mut Vec<RawSessionEvent>| -> Result<(), SessionFormatError> {
         let Some((turn, step_no)) = step else {
-            return;
+            return Err(SessionFormatError::UnsupportedMigration(
+                "format v2 changed request prompt outside an open step cannot retain source chronology".into(),
+            ));
         };
         let seq = out.len() as u64;
-        let op = match *head {
-            None => Value::String("append".into()),
-            Some(prev) => json!({ "op": "replace", "startSeq": prev, "endSeq": prev }),
+        let (op, source_event_seqs) = match *head {
+            None => (Value::String("append".into()), None),
+            Some(prev) => (
+                json!({ "op": "replace", "startSeq": prev, "endSeq": prev }),
+                Some(vec![prev]),
+            ),
+        };
+        let identity = serde_json::to_string(&json!([
+            "session-format-v2-to-v3",
+            session_id,
+            anchor_src_seq,
+            at.event_type
+        ]))
+        .unwrap_or_default();
+        let msg_id = format!("v2-to-v3-system-{}", sha256_hex(identity.as_bytes()));
+        let content = if sys_prompt.is_empty() {
+            Value::Array(Vec::new())
+        } else {
+            json!([{ "type": "text", "text": sys_prompt }])
         };
         *head = Some(seq);
         *prompt = sys_prompt.to_string();
@@ -516,16 +621,17 @@ pub fn migrate_v2_to_v3(input: RawSessionArtifact) -> Result<RawSessionArtifact,
                 "turn": turn,
                 "step": step_no,
                 "message": {
-                    "id": format!("sys_{seq}"),
+                    "id": msg_id,
                     "role": "system",
-                    "source": { "kind": "system" },
-                    "content": [{ "type": "text", "text": sys_prompt }],
+                    "source": { "kind": "plugin", "plugin": "@deepseek-ai/dsh-system-prompt" },
+                    "content": content,
                 }
             }),
             ignorable: None,
-            source_event_seqs: None,
+            source_event_seqs,
             surface_op: Some(op),
         });
+        Ok(())
     };
 
     for mut ev in input.events {
@@ -547,11 +653,9 @@ pub fn migrate_v2_to_v3(input: RawSessionArtifact) -> Result<RawSessionArtifact,
                 .and_then(|h| h.as_object_mut())
                 .and_then(|h| h.remove("system"))
                 .and_then(|s| s.as_str().map(ToString::to_string));
-            if let Some(sys) = extracted_sys
-                && sys != prompt
-                && step.is_some()
-            {
-                emit_system(&sys, &ev, step, &mut head, &mut prompt, &mut out);
+            let next_prompt = extracted_sys.as_deref().unwrap_or("");
+            if next_prompt != prompt {
+                emit_system(next_prompt, &ev, src_seq, step, &mut head, &mut prompt, &mut out)?;
             }
         }
         if ev.event_type == "session/end-seed"
@@ -582,6 +686,32 @@ pub fn migrate_v2_to_v3(input: RawSessionArtifact) -> Result<RawSessionArtifact,
             ev.event_type = "tool/ptc-dispatch-start".into();
         } else if ev.event_type == "tool/code-dispatch" {
             ev.event_type = "tool/ptc-dispatch".into();
+        } else if ev.event_type == "agent-preset/selected"
+            && ev.data.get("agentPreset").and_then(|v| v.as_str()) == Some("code")
+            && let Some(obj) = ev.data.as_object_mut()
+        {
+            obj.insert("agentPreset".into(), Value::String("ptc".into()));
+        } else if ev.event_type == "user/message"
+            && let Some(obj) = ev.data.as_object_mut()
+        {
+            rename_ptc_source(obj);
+        } else if matches!(
+            ev.event_type.as_str(),
+            "agent/inbox/spliced" | "session/title-llm-request"
+        ) && let Some(obj) = ev.data.as_object_mut()
+        {
+            let key = if ev.event_type == "agent/inbox/spliced" {
+                "inserted"
+            } else {
+                "messages"
+            };
+            if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for msg in arr {
+                    if let Some(m) = msg.as_object_mut() {
+                        rename_ptc_source(m);
+                    }
+                }
+            }
         }
         if matches!(
             ev.event_type.as_str(),
@@ -624,7 +754,7 @@ pub fn migrate_v2_to_v3(input: RawSessionArtifact) -> Result<RawSessionArtifact,
                         source_event_seqs: None,
                         surface_op: None,
                     };
-                    emit_system("", &dummy, step, &mut head, &mut prompt, &mut out);
+                    emit_system("", &dummy, src_seq, step, &mut head, &mut prompt, &mut out)?;
                 }
             }
         } else if is_step_or_turn_end {
@@ -957,6 +1087,102 @@ fn migrate_v3_event_content(ev: &mut RawSessionEvent) -> Result<(), SessionForma
     Ok(())
 }
 
+fn v4_producer_kind(plugin: &str, role: Option<&str>) -> String {
+    if plugin == "@deepseek-ai/dsh-system-prompt" && role == Some("system") {
+        return "system-prompt".to_string();
+    }
+    match plugin {
+        "compact" => "compact-checkpoint".to_string(),
+        "tools-code-mode" | "tools-ptc" => "ptc-mode".to_string(),
+        "dsh-compaction-basic" => "compact-basic".to_string(),
+        "@deepseek-ai/dsh-system-prompt" => "runtime-context".to_string(),
+        "agent-instructions"
+        | "session-reference"
+        | "team-message"
+        | "goal"
+        | "skill-invocation"
+        | "skill-catalog"
+        | "coordinator"
+        | "subagent-report"
+        | "subagent-settled"
+        | "webhook"
+        | "agent-message"
+        | "model-selection"
+        | "plan-mode"
+        | "time-context"
+        | "tmux-context"
+        | "user-approval"
+        | "repeat-tool-reminder"
+        | "tool-cordis"
+        | "cordis-host-runner"
+        | "tool-goal"
+        | "tool-jobs"
+        | "hooks-codex"
+        | "hooks-claude-code"
+        | "schedule"
+        | "dsh-session-title-llm" => plugin.to_string(),
+        other => format!("plugin:{other}"),
+    }
+}
+
+fn rewrite_v3_message_plugin_source(
+    msg: &mut Map<String, Value>,
+    seq: u64,
+) -> Result<(), SessionFormatError> {
+    let role = msg.get("role").and_then(|v| v.as_str()).map(ToString::to_string);
+    let Some(src) = msg.get_mut("source").and_then(|v| v.as_object_mut()) else {
+        return Ok(());
+    };
+    if src.get("kind").and_then(|v| v.as_str()) != Some("plugin") {
+        return Ok(());
+    }
+    let plugin = src
+        .remove("plugin")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            SessionFormatError::Malformed(format!(
+                "plugin source at seq {seq} is not canonical: plugin requires a string"
+            ))
+        })?;
+    let next_kind = v4_producer_kind(&plugin, role.as_deref());
+    src.insert("kind".into(), Value::String(next_kind));
+    Ok(())
+}
+
+fn rewrite_v3_event_sources(ev: &mut RawSessionEvent) -> Result<(), SessionFormatError> {
+    let seq = ev.seq;
+    let Some(data) = ev.data.as_object_mut() else {
+        return Ok(());
+    };
+    match ev.event_type.as_str() {
+        "user/message" => rewrite_v3_message_plugin_source(data, seq)?,
+        "developer/message" | "system/message" | "assistant/message" | "tool/result" => {
+            if let Some(msg) = data.get_mut("message").and_then(|m| m.as_object_mut()) {
+                rewrite_v3_message_plugin_source(msg, seq)?;
+            }
+        }
+        "agent/inbox/spliced" | "session/title-llm-request" => {
+            let key = if ev.event_type == "agent/inbox/spliced" {
+                "inserted"
+            } else {
+                "messages"
+            };
+            if let Some(arr) = data.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for msg in arr {
+                    if let Some(m) = msg.as_object_mut() {
+                        rewrite_v3_message_plugin_source(m, seq)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Migrate a released V3 artifact to V4, appending historical child catalog facts.
 pub fn migrate_v3_to_v4(
     input: RawSessionArtifact,
@@ -1081,6 +1307,7 @@ pub fn migrate_v3_to_v4(
 
         remap_common_refs(&mut ev, src_seq, target_seq, &mapping)?;
         ev = lift_tool_result(ev)?;
+        rewrite_v3_event_sources(&mut ev)?;
         migrate_v3_event_content(&mut ev)?;
         out.push(ev);
     }

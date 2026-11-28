@@ -587,6 +587,80 @@ impl SqliteSessionPersistence {
             tracing::error!(session_id = %sid.as_str(), "failed SQLite session batch flush: {e}");
         }
     }
+
+    /// Export all committed and pending SQLite traces (including pre-existing imported history
+    /// and post-switch new events/forks) back into canonical V4 JSONL session logs for rollback.
+    pub fn export_to_jsonl(
+        &self,
+        target_root: Option<&Path>,
+        compression_override: Option<JsonlCompression>,
+    ) -> anyhow::Result<JsonlExportReport> {
+        {
+            let mut pending = self.pending_batches.lock();
+            let ids: Vec<SessionId> = pending.keys().cloned().collect();
+            for id in ids {
+                self.flush_pending(&mut pending, &id)?;
+            }
+        }
+
+        let dest_root = target_root.unwrap_or(&self.root).to_path_buf();
+        let compression = compression_override.unwrap_or(self.compression);
+        let mut exported_ids = Vec::new();
+        let mut total_events = 0usize;
+
+        let guard = self.inner.lock();
+        if guard.closed {
+            anyhow::bail!("SQLite persistence is closed");
+        }
+        let mut stmt = guard
+            .conn
+            .prepare("SELECT trace_uuid FROM traces ORDER BY rowid ASC")?;
+        let trace_ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for raw_id in trace_ids {
+            let sid = SessionId::new(raw_id);
+            let Some(trace) = Self::fetch_trace(&guard.conn, &sid)? else {
+                continue;
+            };
+            let events = Self::read_trace_events(&guard.conn, &trace)?;
+            let mut header = trace.header;
+            header.version = SESSION_FORMAT_VERSION;
+            let bytes = dsh_session_persistence_jsonl::encode_session_artifact_bytes(
+                &header,
+                &events,
+                compression,
+            )?;
+            let out_path = dsh_session_persistence_jsonl::session_log_path(
+                &dest_root,
+                header.cwd.as_deref(),
+                &header.id,
+                compression,
+            );
+            atomic_write_bytes(&out_path, &bytes)?;
+            total_events += events.len();
+            exported_ids.push(header.id);
+        }
+
+        Ok(JsonlExportReport {
+            target_root: dest_root,
+            compression,
+            exported_sessions: exported_ids.len(),
+            total_events,
+            session_ids: exported_ids,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JsonlExportReport {
+    pub target_root: PathBuf,
+    pub compression: JsonlCompression,
+    pub exported_sessions: usize,
+    pub total_events: usize,
+    pub session_ids: Vec<SessionId>,
 }
 
 impl SessionPersistence for SqliteSessionPersistence {

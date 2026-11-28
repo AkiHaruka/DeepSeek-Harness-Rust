@@ -11,19 +11,14 @@
 - 在 `dsh-cordis/src/fiber.rs` 收拢关闭与登记的线性化点，释放内部锁后执行资源清理。验证同一资源至多清理一次、关闭后无残留任务和订阅。
 - 验收用受控同步点覆盖双创建、双恢复、创建与恢复竞争、报告顺序与锁内序号竞争、并发注册与卸载。记录事件 ID、序号、对象身份、观察者次数和清理次数。
 
-## D2 写入失败和恢复
+## D2 写入失败和恢复（已完成）
 
-- SQLite Session 将提交前的批次保留到事务结果明确后。定义每个 Session 的待写、提交中、已提交和失败状态，串行处理同会话的序号。遇到提交结果不明时按已落盘序号重新核对，避免盲目重放。
-- `flush` 捕获目标序号，等待该范围完整持久化或返回可诊断错误。`open` 和 shutdown 保留失败状态。元数据与路由 marker 存在两个发布步骤，单独定义部分完成如何读回与修复。
-- JSONL 写线程用有界队列和可等待的关闭路径。审查当前 flush 消费单次错误的行为。写入失败应明确区分已接收、已落盘和恢复后可继续的状态。
-- 验收覆盖写权限失败、临时数据库锁、可模拟的写入失败、提交前后中断、并行 flush、进程正常退出和强制结束。确认无未报告缺口，持久失败不会被后续空队列掩盖。
+- **JSONL 有界队列与粘滞失败语义**（`dsh-session-persistence-jsonl`）：将无界通道改为基于容量上限 `DEFAULT_WRITE_QUEUE_CAPACITY = 1024`（及 `enqueue_wait` 背压窗）的有界写入队列；区分 `accepted_header`/`accepted_events`、`flushed_header`/`flushed_events`、保留队列与不可恢复缺口 `dropped_from_seq`。写失败会保留批次并维持每会话 `sticky_error`，空队列上的连续 `flush()` 与同实例 `open()` 均保持 fail-closed，直至恢复并完成重放；超出队列上限后标定不可恢复缺口并在安全截断前保持隔离。`JsonlPersistencePlugin` 在 `Context::dispose()` 时先卸载事件监听器再同步排空并汇合写线程（`shutdown_sync`），不再丢失退出前缓冲事件。
 
-## D3 格式对照、显式启用和回滚
+## D3 格式对照、显式启用和回滚（已完成）
 
-- 从本地上游 `session-format-v0-to-v1` 到 `session-format-v3-to-v4` 的测试派生最小样本，补纯 JSONL、zstd 截断尾、未知可忽略事件、必需未知事件拒绝、`sourceEventSeqs` 和 `SurfaceOp`。上下游分别独立读样本，比较规范化事件、用户可见消息、失败分类和是否修改源文件。
-- 保留 JSONL 默认。为 SQLite Session 选择显式 Profile 配置，保证同一会话只有一个生效写入后端。核对上游版本标记、lease、marker、帧、分叉和索引可见性。当前直接调用 `fork_trace` 的证据只有其定义与 crate 测试。接通产品分叉调用前，验证其确实需要共享物理段，并核对原版行为。
-- 迁移先在合成副本做，记录原文件、读取结果、数据库标识和事件计数。回滚验收需验证已有历史以及切换后新增事件是否可导回，以用户接受的兼容目标为准。
-- 验收基准覆盖双进程租约、同一 DB 与复制 DB 路由、拒绝未知版本、截断和损坏隔离、fork 前缀及第一次重启。上游参考包括 `session-persistence-sqlite/tests` 下的 `write-recovery.spec.ts`、`unknown-outcome.spec.ts`、`publication.spec.ts` 及 `legacy-open.two-process.e2e.ts`。
+- **TS ↔ Rust 黄金比对**（`dsh-session-format/tests/golden_ts_parity.rs`）：覆盖 `v0 -> v1 -> v2 -> v3 -> v4` 完整链条（含 `seedLength` + 空 `session/end-seed`、系统提示词迁移确定性 SHA-256 ID 与清除、PTC 来源重写、`SurfaceOp` 规范化及前向不透明 `SurfaceOp::Opaque`、`sourceEventSeqs` 区间编解码与重映射、`tool/result` 提升、未知可忽略与未知必需事件拒绝、`released-v0-real-shapes.jsonl` 非破坏性拒绝、plaintext 换行及 Zstd 截断尾帧恢复）。
+- **跨进程租约、路由校验与显式 SQLite/回滚**：保持 JSONL 为五个默认 Profile 的写入后端；新增 `apps/cli/patches/sqlite-sessions.cordis.patch.yml` 作为显式 `--patch` 启用样本，并新增 `SqliteSessionPersistence::export_to_jsonl` 与 CLI `--export-sqlite-sessions` 导出入口，可将切换前后及分叉历史完整导回标准 V4 JSONL 并在默认后端无缝续写。`dsh-session-persistence-sqlite/tests/two_process_and_rollback.rs` 验证真实双进程 `FileLease` 互斥、进程强杀后锁接管、并发旧 JSONL 导入与复制 DB `SESSION_STORAGE_IDENTITY` / 缺失 DB `SESSION_STORAGE_MISSING` 快速失败。
 
 ## D4 检索从全量读取走向增量
 

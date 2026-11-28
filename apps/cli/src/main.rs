@@ -24,6 +24,28 @@ fn main() -> anyhow::Result<()> {
         println!("{HELP_TEXT}");
         return Ok(());
     }
+    if cli.export_sqlite_sessions {
+        let root_path = cli
+            .sessions_root
+            .unwrap_or_else(|| dsh_util::dsh_home_path(&["sessions"]));
+        let sqlite = dsh_session_persistence_sqlite::SqliteSessionPersistence::open(
+            dsh_session_persistence_sqlite::SqlitePersistenceConfig {
+                root: Some(root_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )?;
+        let report = sqlite.export_to_jsonl(cli.export_target.as_deref(), None)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "exportedSessions": report.exported_sessions,
+                "totalEvents": report.total_events,
+                "targetRoot": report.target_root,
+                "sessionIds": report.session_ids.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            }))?
+        );
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -230,5 +252,83 @@ mod tests {
             }
             ctx.dispose();
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_opt_in_patch_replaces_default_jsonl_without_changing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let mut startup = Map::new();
+        startup.insert("task".into(), Value::Null);
+        startup.insert("sessionId".into(), Value::Null);
+        startup.insert("json".into(), Value::Bool(false));
+        startup.insert("additionalWritableRoots".into(), Value::Array(Vec::new()));
+        ctx.provide_named("headlessStartup", Arc::new(startup));
+
+        // Default remains JSONL.
+        let default_entries =
+            compose_profile_entries(&[BASE_PATCH_YAML, HEADLESS_PATCH_YAML], "headless", &[]).unwrap();
+        let default_dump = resolve_entries_for_dump(&default_entries, &ctx).unwrap();
+        let default_ids: Vec<_> = default_dump
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_str()))
+            .collect();
+        assert!(default_ids.contains(&"session-persistence-jsonl"));
+        assert!(!default_ids.contains(&"session-persistence-sqlite"));
+
+        // Explicit opt-in patch enables session-persistence-sqlite cleanly.
+        let sqlite_patch_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("patches/sqlite-sessions.cordis.patch.yml");
+        assert!(sqlite_patch_path.is_file(), "missing {}", sqlite_patch_path.display());
+        let mut entries = compose_profile_entries(
+            &[BASE_PATCH_YAML, HEADLESS_PATCH_YAML],
+            "headless",
+            &[sqlite_patch_path.as_path()],
+        )
+        .unwrap();
+        for e in &mut entries {
+            if matches!(
+                e.id.as_deref(),
+                Some("session-persistence-sqlite") | Some("session-persistence-jsonl")
+            ) {
+                e.config = json!({ "root": dir.path().join("sessions").to_string_lossy() });
+            } else if e.id.as_deref() == Some("credentials-local") {
+                e.config = json!({ "path": dir.path().join(".credentials.yaml").to_string_lossy() });
+            }
+        }
+        let patched_dump = resolve_entries_for_dump(&entries, &ctx).unwrap();
+        let rows = patched_dump.as_array().unwrap();
+        let jsonl_row = rows
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some("session-persistence-jsonl"))
+            .unwrap();
+        assert_eq!(jsonl_row.get("disabled"), Some(&Value::Bool(true)));
+        let sqlite_row = rows
+            .iter()
+            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some("session-persistence-sqlite"))
+            .expect("sqlite opt-in entry must be inserted");
+        assert_ne!(sqlite_row.get("disabled"), Some(&Value::Bool(true)));
+
+        // Mount persistence-enabled composition and confirm only SQLite persistence mounts.
+        let persistence_only: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.name.as_deref(),
+                    Some("@deepseek-ai/dsh-session")
+                        | Some("@deepseek-ai/dsh-session-persistence-jsonl")
+                        | Some("@deepseek-ai/dsh-session-persistence-sqlite")
+                )
+            })
+            .collect();
+        let mounted = build_plugin_registry()
+            .mount_entries(&ctx, &persistence_only)
+            .await
+            .unwrap();
+        assert!(!mounted.iter().any(|n| n == "session-persistence-jsonl"));
+        assert!(mounted.iter().any(|n| n == "session-persistence-sqlite"));
+        ctx.dispose();
     }
 }

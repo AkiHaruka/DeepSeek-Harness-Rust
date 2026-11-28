@@ -4,13 +4,15 @@
 
 pub mod zstd_frames;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_session::{
     OpenedSession, PersistedSessionSnapshot, SessionCreatedEvent, SessionEvent,
     SessionEventNotification, SessionHeader, SessionPersistence, SessionStore,
@@ -19,7 +21,7 @@ use dsh_session::{
 use dsh_util::{dsh_home_path, SessionId};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use zstd_frames::{
     compress_zstd_frame, decode_zstd_frame, read_first_zstd_frame, scan_zstd_frames,
@@ -145,6 +147,49 @@ pub fn session_log_path(
         .join(format!("session.v{SESSION_FORMAT_VERSION}{ext}"))
 }
 
+pub const DEFAULT_WRITE_QUEUE_CAPACITY: usize = 1024;
+pub const DEFAULT_ENQUEUE_WAIT: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonlDurabilitySnapshot {
+    pub accepted_header: bool,
+    pub accepted_events: u64,
+    pub flushed_header: bool,
+    pub flushed_events: u64,
+    pub pending_commands: usize,
+    pub retained_events: usize,
+    pub sticky_error: Option<String>,
+    pub unrecoverable_gap: bool,
+}
+
+#[derive(Default)]
+struct SessionDurabilityState {
+    accepted_header: bool,
+    accepted_events: u64,
+    flushed_header: bool,
+    flushed_events: u64,
+    retained_create: Option<(SessionHeader, Vec<SessionEvent>)>,
+    retained_events: Vec<(Option<String>, SessionEvent)>,
+    sticky_error: Option<String>,
+    unrecoverable_gap: bool,
+    dropped_from_seq: Option<u64>,
+}
+
+impl SessionDurabilityState {
+    fn snapshot(&self, pending_commands: usize) -> JsonlDurabilitySnapshot {
+        JsonlDurabilitySnapshot {
+            accepted_header: self.accepted_header,
+            accepted_events: self.accepted_events,
+            flushed_header: self.flushed_header,
+            flushed_events: self.flushed_events,
+            pending_commands,
+            retained_events: self.retained_events.len(),
+            sticky_error: self.sticky_error.clone(),
+            unrecoverable_gap: self.unrecoverable_gap,
+        }
+    }
+}
+
 enum WriteCmd {
     Create {
         header: SessionHeader,
@@ -161,14 +206,121 @@ enum WriteCmd {
     },
 }
 
+#[cfg(test)]
+type WriteHook = Arc<dyn Fn(&Path, bool) -> anyhow::Result<()> + Send + Sync>;
+
+struct WriterQueueShared {
+    queue: VecDeque<WriteCmd>,
+    capacity: usize,
+    closed: bool,
+    worker_exited: bool,
+    sessions: HashMap<SessionId, SessionDurabilityState>,
+    #[cfg(test)]
+    write_hook: Option<WriteHook>,
+}
+
+struct WriteQueue {
+    shared: StdMutex<WriterQueueShared>,
+    has_work: Condvar,
+    has_space: Condvar,
+}
+
+impl WriteQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            shared: StdMutex::new(WriterQueueShared {
+                queue: VecDeque::with_capacity(capacity.min(1024)),
+                capacity: capacity.max(1),
+                closed: false,
+                worker_exited: false,
+                sessions: HashMap::new(),
+                #[cfg(test)]
+                write_hook: None,
+            }),
+            has_work: Condvar::new(),
+            has_space: Condvar::new(),
+        })
+    }
+
+    fn count_session_pending(queue: &VecDeque<WriteCmd>, id: &SessionId) -> usize {
+        queue
+            .iter()
+            .filter(|cmd| match cmd {
+                WriteCmd::Create { header, .. } => &header.id == id,
+                WriteCmd::Append { id: cmd_id, .. } => cmd_id == id,
+                WriteCmd::Flush { .. } => false,
+            })
+            .count()
+    }
+}
+
+fn encode_header_line(header: &SessionHeader) -> anyhow::Result<String> {
+    let line = HeaderLine {
+        kind: "session".to_string(),
+        version: SESSION_FORMAT_VERSION,
+        id: header.id.clone(),
+        created_at: header.created_at,
+        cwd: header.cwd.clone(),
+        parent_session: header.parent_session.clone(),
+        is_seeded: header.is_seeded,
+        origin: header.origin.clone(),
+        delegation_depth: header.delegation_depth.unwrap_or(0),
+        agent_preset: header.agent_preset.clone(),
+    };
+    let mut text = serde_json::to_string(&line)?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// Encode a header + optional events using the physical JSONL wire/disk format
+/// (with header-only Frame 1 when Zstandard compression is enabled).
+pub fn encode_session_artifact_bytes(
+    header: &SessionHeader,
+    events: &[SessionEvent],
+    compression: JsonlCompression,
+) -> anyhow::Result<Vec<u8>> {
+    let header_line = encode_header_line(header)?;
+    let mut events_buf = String::new();
+    for ev in events {
+        events_buf.push_str(&serde_json::to_string(ev)?);
+        events_buf.push('\n');
+    }
+    match compression {
+        JsonlCompression::Zstd => {
+            let mut out = compress_zstd_frame(header_line.as_bytes())?;
+            if !events_buf.is_empty() {
+                out.extend_from_slice(&compress_zstd_frame(events_buf.as_bytes())?);
+            }
+            Ok(out)
+        }
+        JsonlCompression::None => {
+            let mut out = header_line.into_bytes();
+            out.extend_from_slice(events_buf.as_bytes());
+            Ok(out)
+        }
+    }
+}
+
 struct WriterInner {
     root: PathBuf,
     compression: JsonlCompression,
     paths: HashMap<SessionId, PathBuf>,
-    errors: HashMap<SessionId, String>,
+    queue: Arc<WriteQueue>,
 }
 
 impl WriterInner {
+    fn maybe_run_hook(&self, path: &Path, is_create: bool) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.queue.shared.lock().unwrap().write_hook.clone();
+            if let Some(h) = hook {
+                h(path, is_create)?;
+            }
+        }
+        let _ = (path, is_create);
+        Ok(())
+    }
+
     fn write_header_if_absent(
         &mut self,
         header: &SessionHeader,
@@ -184,28 +336,12 @@ impl WriterInner {
         if path.exists() {
             return Ok(());
         }
+        self.maybe_run_hook(&path, true)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let line = HeaderLine {
-            kind: "session".to_string(),
-            version: SESSION_FORMAT_VERSION,
-            id: header.id.clone(),
-            created_at: header.created_at,
-            cwd: header.cwd.clone(),
-            parent_session: header.parent_session.clone(),
-            is_seeded: header.is_seeded,
-            origin: header.origin.clone(),
-            delegation_depth: header.delegation_depth.unwrap_or(0),
-            agent_preset: header.agent_preset.clone(),
-        };
-        let mut text = serde_json::to_string(&line)?;
-        text.push('\n');
-        for ev in events {
-            text.push_str(&serde_json::to_string(ev)?);
-            text.push('\n');
-        }
-        self.append_raw(&path, text.as_bytes())
+        let bytes = encode_session_artifact_bytes(header, events, self.compression)?;
+        self.append_raw_bytes(&path, &bytes)
     }
 
     fn append_event(
@@ -219,19 +355,134 @@ impl WriterInner {
             .get(id)
             .cloned()
             .unwrap_or_else(|| session_log_path(&self.root, cwd, id, self.compression));
+        self.maybe_run_hook(&path, false)?;
         let mut line = serde_json::to_string(ev)?;
         line.push('\n');
-        self.append_raw(&path, line.as_bytes())
+        let bytes = match self.compression {
+            JsonlCompression::Zstd => compress_zstd_frame(line.as_bytes())?,
+            JsonlCompression::None => line.into_bytes(),
+        };
+        self.append_raw_bytes(&path, &bytes)
     }
 
-    fn append_raw(&self, path: &Path, plain: &[u8]) -> anyhow::Result<()> {
-        let bytes = match self.compression {
-            JsonlCompression::Zstd => compress_zstd_frame(plain)?,
-            JsonlCompression::None => plain.to_vec(),
-        };
+    fn append_raw_bytes(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_data()?;
+        Ok(())
+    }
+
+    fn record_failure(
+        &self,
+        id: &SessionId,
+        err: &anyhow::Error,
+        failed_create: Option<(SessionHeader, Vec<SessionEvent>)>,
+        failed_event: Option<(Option<String>, SessionEvent)>,
+        capacity: usize,
+    ) {
+        let mut shared = self.queue.shared.lock().unwrap();
+        let entry = shared.sessions.entry(id.clone()).or_default();
+        entry.sticky_error = Some(err.to_string());
+        if entry.unrecoverable_gap {
+            return;
+        }
+        if let Some(create) = failed_create
+            && entry.retained_create.is_none()
+        {
+            entry.retained_create = Some(create);
+        }
+        if let Some(ev) = failed_event {
+            if entry.retained_events.len() < capacity {
+                entry.retained_events.push(ev);
+            } else {
+                entry.unrecoverable_gap = true;
+                entry.sticky_error = Some(format!(
+                    "jsonl retry buffer overflow after prior write failure: {err}"
+                ));
+            }
+        }
+    }
+
+    fn flush_retained_for(&mut self, id: &SessionId) -> anyhow::Result<()> {
+        let (gap, sticky, mut retained_create, mut retained_events) = {
+            let mut shared = self.queue.shared.lock().unwrap();
+            let Some(entry) = shared.sessions.get_mut(id) else {
+                return Ok(());
+            };
+            if entry.unrecoverable_gap {
+                return Err(anyhow::anyhow!(
+                    entry
+                        .sticky_error
+                        .clone()
+                        .unwrap_or_else(|| "jsonl unrecoverable write gap".to_string())
+                ));
+            }
+            (
+                entry.unrecoverable_gap,
+                entry.sticky_error.clone(),
+                entry.retained_create.take(),
+                std::mem::take(&mut entry.retained_events),
+            )
+        };
+        if gap {
+            anyhow::bail!(
+                "{}",
+                sticky.unwrap_or_else(|| "jsonl unrecoverable write gap".to_string())
+            );
+        }
+        if let Some((ref header, ref seed)) = retained_create {
+            if let Err(e) = self.write_header_if_absent(header, seed) {
+                let mut shared = self.queue.shared.lock().unwrap();
+                let entry = shared.sessions.entry(id.clone()).or_default();
+                entry.retained_create = retained_create;
+                let mut combined = retained_events;
+                combined.append(&mut entry.retained_events);
+                entry.retained_events = combined;
+                entry.sticky_error = Some(e.to_string());
+                return Err(e);
+            }
+            let seed_len = seed.len() as u64;
+            let mut shared = self.queue.shared.lock().unwrap();
+            let entry = shared.sessions.entry(id.clone()).or_default();
+            entry.flushed_header = true;
+            entry.flushed_events = entry.flushed_events.max(seed_len);
+        }
+        retained_create = None;
+        let _ = retained_create;
+        let mut idx = 0usize;
+        while idx < retained_events.len() {
+            let (ref cwd, ref ev) = retained_events[idx];
+            if let Err(e) = self.append_event(id, cwd.as_deref(), ev) {
+                let rest = retained_events.split_off(idx);
+                let mut shared = self.queue.shared.lock().unwrap();
+                let entry = shared.sessions.entry(id.clone()).or_default();
+                let mut combined = rest;
+                combined.append(&mut entry.retained_events);
+                entry.retained_events = combined;
+                entry.sticky_error = Some(e.to_string());
+                return Err(e);
+            }
+            {
+                let mut shared = self.queue.shared.lock().unwrap();
+                let entry = shared.sessions.entry(id.clone()).or_default();
+                entry.flushed_events += 1;
+            }
+            idx += 1;
+        }
+        let mut shared = self.queue.shared.lock().unwrap();
+        let entry = shared.sessions.entry(id.clone()).or_default();
+        if let Some(ref err_msg) = entry.sticky_error {
+            // Only clear a sticky error when all accepted items reached disk cleanly and there was
+            // an actual retry attempt that landed them; otherwise keep failure sticky across empty flushes.
+            if idx == 0 && entry.retained_create.is_none() && entry.retained_events.is_empty() && entry.flushed_events < entry.accepted_events {
+                anyhow::bail!("{err_msg}");
+            }
+            if idx > 0 || (entry.flushed_header >= entry.accepted_header && entry.flushed_events >= entry.accepted_events) {
+                entry.sticky_error = None;
+            } else {
+                anyhow::bail!("{err_msg}");
+            }
+        }
         Ok(())
     }
 }
@@ -241,69 +492,239 @@ type ListedHeaderCache = Mutex<HashMap<PathBuf, (String, Option<SessionHeader>)>
 pub struct JsonlSessionPersistence {
     root: PathBuf,
     compression: JsonlCompression,
+    queue_capacity: usize,
+    enqueue_wait: Duration,
     paths: Mutex<HashMap<SessionId, PathBuf>>,
     listed_cache: Arc<ListedHeaderCache>,
-    tx: Mutex<Option<mpsc::UnboundedSender<WriteCmd>>>,
+    queue: Arc<WriteQueue>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl JsonlSessionPersistence {
     pub fn new(config: JsonlPersistenceConfig) -> Arc<Self> {
+        Self::new_with_queue_options(
+            config,
+            DEFAULT_WRITE_QUEUE_CAPACITY,
+            DEFAULT_ENQUEUE_WAIT,
+        )
+    }
+
+    pub fn new_with_queue_options(
+        config: JsonlPersistenceConfig,
+        queue_capacity: usize,
+        enqueue_wait: Duration,
+    ) -> Arc<Self> {
         let root = config.root.unwrap_or_else(|| dsh_home_path(&["sessions"]));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let cap = queue_capacity.max(1);
+        let queue = WriteQueue::new(cap);
         let writer = WriterInner {
             root: root.clone(),
             compression: config.compression,
             paths: HashMap::new(),
-            errors: HashMap::new(),
+            queue: Arc::clone(&queue),
         };
-        Self::spawn_writer(writer, rx);
+        let handle = Self::spawn_writer(writer, Arc::clone(&queue));
 
         Arc::new(Self {
             root,
             compression: config.compression,
+            queue_capacity: cap,
+            enqueue_wait,
             paths: Mutex::new(HashMap::new()),
             listed_cache: Arc::new(Mutex::new(HashMap::new())),
-            tx: Mutex::new(Some(tx)),
+            queue,
+            worker: Mutex::new(Some(handle)),
         })
     }
 
-    fn spawn_writer(mut writer: WriterInner, mut rx: mpsc::UnboundedReceiver<WriteCmd>) {
-        // Use a dedicated OS thread if no Tokio runtime is active during unit setup,
-        // or spawn blocking inside Tokio when available.
+    fn spawn_writer(mut writer: WriterInner, queue: Arc<WriteQueue>) -> JoinHandle<()> {
+        let cap = writer.queue.shared.lock().unwrap().capacity;
         std::thread::Builder::new()
             .name("dsh-jsonl-writer".to_string())
             .spawn(move || {
-                while let Some(cmd) = rx.blocking_recv() {
+                loop {
+                    let cmd = {
+                        let mut shared = queue.shared.lock().unwrap();
+                        while shared.queue.is_empty() && !shared.closed {
+                            shared = queue.has_work.wait(shared).unwrap();
+                        }
+                        match shared.queue.pop_front() {
+                            Some(cmd) => {
+                                queue.has_space.notify_one();
+                                cmd
+                            }
+                            None if shared.closed => break,
+                            None => continue,
+                        }
+                    };
+
                     match cmd {
                         WriteCmd::Create { header, seed } => {
                             let id = header.id.clone();
-                            if let Err(e) = writer.write_header_if_absent(&header, &seed) {
-                                tracing::error!("failed to write session header: {e}");
-                                writer.errors.insert(id, e.to_string());
+                            let seed_len = seed.len() as u64;
+                            match writer.write_header_if_absent(&header, &seed) {
+                                Ok(()) => {
+                                    let mut shared = queue.shared.lock().unwrap();
+                                    let entry = shared.sessions.entry(id).or_default();
+                                    entry.flushed_header = true;
+                                    entry.flushed_events = entry.flushed_events.max(seed_len);
+                                }
+                                Err(e) => {
+                                    tracing::error!("failed to write session header: {e}");
+                                    writer.record_failure(
+                                        &id,
+                                        &e,
+                                        Some((header, seed)),
+                                        None,
+                                        cap,
+                                    );
+                                }
                             }
                         }
                         WriteCmd::Append { id, cwd, event } => {
-                            if let Err(e) =
-                                writer.append_event(&id, cwd.as_deref(), &event)
-                            {
-                                tracing::error!("failed to append session event: {e}");
-                                writer.errors.insert(id, e.to_string());
+                            let ev_seq = event.seq.as_u64();
+                            let skip_or_retained = {
+                                let mut shared = queue.shared.lock().unwrap();
+                                let entry = shared.sessions.entry(id.clone()).or_default();
+                                if entry.dropped_from_seq.is_some_and(|d| ev_seq >= d) {
+                                    true
+                                } else if entry.retained_create.is_some()
+                                    || !entry.retained_events.is_empty()
+                                {
+                                    if entry.unrecoverable_gap {
+                                        true
+                                    } else if entry.retained_events.len() < cap {
+                                        entry.retained_events.push((cwd.clone(), (*event).clone()));
+                                        true
+                                    } else {
+                                        entry.unrecoverable_gap = true;
+                                        entry.dropped_from_seq = entry.dropped_from_seq.or(Some(ev_seq));
+                                        entry.sticky_error = Some(format!(
+                                            "jsonl retry buffer full (capacity {cap}) after prior write failure"
+                                        ));
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if skip_or_retained {
+                                let _ = writer.flush_retained_for(&id);
+                                continue;
+                            }
+                            match writer.append_event(&id, cwd.as_deref(), &event) {
+                                Ok(()) => {
+                                    let mut shared = queue.shared.lock().unwrap();
+                                    let entry = shared.sessions.entry(id).or_default();
+                                    entry.flushed_events += 1;
+                                }
+                                Err(e) => {
+                                    tracing::error!("failed to append session event: {e}");
+                                    writer.record_failure(
+                                        &id,
+                                        &e,
+                                        None,
+                                        Some((cwd, *event)),
+                                        cap,
+                                    );
+                                }
                             }
                         }
                         WriteCmd::Flush { id, ack } => {
-                            let res = match writer.errors.remove(&id) {
-                                Some(msg) => Err(anyhow::anyhow!("{msg}")),
-                                None => Ok(()),
-                            };
+                            let res = writer.flush_retained_for(&id);
                             let _ = ack.send(res);
                         }
                     }
                 }
+                // Best-effort final retry flush of retained sessions on shutdown.
+                let ids: Vec<SessionId> = {
+                    let shared = queue.shared.lock().unwrap();
+                    shared.sessions.keys().cloned().collect()
+                };
+                for id in ids {
+                    if let Err(e) = writer.flush_retained_for(&id) {
+                        tracing::error!(
+                            session_id = %id.as_str(),
+                            "failed JSONL session shutdown flush: {e}"
+                        );
+                    }
+                }
+                let mut shared = queue.shared.lock().unwrap();
+                shared.worker_exited = true;
+                queue.has_space.notify_all();
             })
-            .expect("spawn dsh-jsonl-writer thread");
+            .expect("spawn dsh-jsonl-writer thread")
     }
 
-    pub fn enqueue_create(&self, header: SessionHeader, seed: Vec<SessionEvent>) {
+    fn push_cmd_bounded(
+        &self,
+        session_id: &SessionId,
+        make_cmd: impl FnOnce() -> WriteCmd,
+        event_seq: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + self.enqueue_wait;
+        let mut shared = self.queue.shared.lock().unwrap();
+        if shared.closed || shared.worker_exited {
+            anyhow::bail!("jsonl persistence writer is closed");
+        }
+        if let Some(entry) = shared.sessions.get(session_id)
+            && entry.unrecoverable_gap
+            && entry.dropped_from_seq.is_some()
+        {
+            anyhow::bail!(
+                "{}",
+                entry
+                    .sticky_error
+                    .clone()
+                    .unwrap_or_else(|| "jsonl unrecoverable write gap".to_string())
+            );
+        }
+        {
+            let entry = shared.sessions.entry(session_id.clone()).or_default();
+            if event_seq.is_none() {
+                entry.accepted_header = true;
+            } else {
+                entry.accepted_events += 1;
+            }
+        }
+        let mark_overflow = |shared: &mut WriterQueueShared| -> anyhow::Error {
+            let entry = shared.sessions.entry(session_id.clone()).or_default();
+            entry.unrecoverable_gap = true;
+            if let Some(s) = event_seq {
+                entry.dropped_from_seq.get_or_insert(s);
+            }
+            let msg = format!(
+                "jsonl write queue full (capacity {}): write rejected for session {:?}",
+                self.queue_capacity,
+                session_id.as_str()
+            );
+            entry.sticky_error = Some(msg.clone());
+            anyhow::anyhow!("{msg}")
+        };
+        while shared.queue.len() >= shared.capacity && !shared.closed && !shared.worker_exited {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(mark_overflow(&mut shared));
+            }
+            let (next_shared, wait_res) = self
+                .queue
+                .has_space
+                .wait_timeout(shared, deadline.saturating_duration_since(now))
+                .unwrap();
+            shared = next_shared;
+            if wait_res.timed_out() && shared.queue.len() >= shared.capacity {
+                return Err(mark_overflow(&mut shared));
+            }
+        }
+        if shared.closed || shared.worker_exited {
+            anyhow::bail!("jsonl persistence writer is closed");
+        }
+        shared.queue.push_back(make_cmd());
+        self.queue.has_work.notify_one();
+        Ok(())
+    }
+
+    pub fn try_enqueue_create(&self, header: SessionHeader, seed: Vec<SessionEvent>) -> anyhow::Result<()> {
         let path = session_log_path(
             &self.root,
             header.cwd.as_deref(),
@@ -311,19 +732,77 @@ impl JsonlSessionPersistence {
             self.compression,
         );
         self.paths.lock().insert(header.id.clone(), path);
-        if let Some(ref tx) = *self.tx.lock() {
-            let _ = tx.send(WriteCmd::Create { header, seed });
+        let id = header.id.clone();
+        self.push_cmd_bounded(&id, || WriteCmd::Create { header, seed }, None)
+    }
+
+    pub fn try_enqueue_append(
+        &self,
+        id: SessionId,
+        cwd: Option<String>,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        let sid = id.clone();
+        let seq = event.seq.as_u64();
+        self.push_cmd_bounded(
+            &sid,
+            || WriteCmd::Append {
+                id,
+                cwd,
+                event: Box::new(event),
+            },
+            Some(seq),
+        )
+    }
+
+    pub fn enqueue_create(&self, header: SessionHeader, seed: Vec<SessionEvent>) {
+        if let Err(e) = self.try_enqueue_create(header, seed) {
+            tracing::error!("jsonl enqueue_create failed: {e}");
         }
     }
 
     pub fn enqueue_append(&self, id: SessionId, cwd: Option<String>, event: SessionEvent) {
-        if let Some(ref tx) = *self.tx.lock() {
-            let _ = tx.send(WriteCmd::Append {
-                id,
-                cwd,
-                event: Box::new(event),
-            });
+        if let Err(e) = self.try_enqueue_append(id, cwd, event) {
+            tracing::error!("jsonl enqueue_append failed: {e}");
         }
+    }
+
+    /// Inspect explicit accepted / flushed / sticky-error state for `id`.
+    pub fn durability_state(&self, id: &SessionId) -> Option<JsonlDurabilitySnapshot> {
+        let shared = self.queue.shared.lock().unwrap();
+        let pending = WriteQueue::count_session_pending(&shared.queue, id);
+        shared.sessions.get(id).map(|s| s.snapshot(pending))
+    }
+
+    /// Drain all queued writes cleanly and join the background writer thread. Idempotent.
+    pub fn shutdown_sync(&self) -> anyhow::Result<()> {
+        {
+            let mut shared = self.queue.shared.lock().unwrap();
+            shared.closed = true;
+            self.queue.has_work.notify_all();
+            self.queue.has_space.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+        let shared = self.queue.shared.lock().unwrap();
+        let mut errors = Vec::new();
+        for (id, st) in &shared.sessions {
+            if let Some(ref err) = st.sticky_error {
+                errors.push(format!("session {}: {err}", id.as_str()));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("jsonl shutdown errors: {}", errors.join("; "))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_hook_for_test(&self, hook: Option<WriteHook>) {
+        let mut shared = self.queue.shared.lock().unwrap();
+        shared.write_hook = hook;
     }
 
     fn parse_header(line: &str, expected_id: &SessionId) -> anyhow::Result<SessionHeader> {
@@ -347,7 +826,7 @@ impl JsonlSessionPersistence {
             );
         }
         if let Some(ref cwd) = hl.cwd
-            && !Path::new(cwd).is_absolute()
+            && !Path::new(cwd).has_root()
         {
             anyhow::bail!("session header cwd must be absolute, got {cwd:?}");
         }
@@ -595,6 +1074,7 @@ impl SessionPersistence for JsonlSessionPersistence {
         let id = id.clone();
         let cwd = cwd.map(|s| s.to_string());
         Box::pin(async move {
+            self.flush(&id).await?;
             let Some((path, _ver, is_zstd)) = self.locate_artifact(&id, cwd.as_deref()) else {
                 return Ok(None);
             };
@@ -626,13 +1106,19 @@ impl SessionPersistence for JsonlSessionPersistence {
         Box::pin(async move {
             let (ack_tx, ack_rx) = oneshot::channel();
             {
-                let guard = self.tx.lock();
-                if let Some(ref tx) = *guard {
-                    tx.send(WriteCmd::Flush { id, ack: ack_tx })
-                        .map_err(|_| anyhow::anyhow!("jsonl writer thread exited"))?;
-                } else {
-                    return Ok(());
+                let mut shared = self.queue.shared.lock().unwrap();
+                if shared.closed || shared.worker_exited {
+                    return match shared
+                        .sessions
+                        .get(&id)
+                        .and_then(|s| s.sticky_error.as_ref())
+                    {
+                        Some(err) => Err(anyhow::anyhow!("{err}")),
+                        None => Ok(()),
+                    };
                 }
+                shared.queue.push_back(WriteCmd::Flush { id, ack: ack_tx });
+                self.queue.has_work.notify_one();
             }
             ack_rx
                 .await
@@ -738,6 +1224,12 @@ impl SessionPersistence for JsonlSessionPersistence {
     }
 }
 
+impl Drop for JsonlSessionPersistence {
+    fn drop(&mut self) {
+        let _ = self.shutdown_sync();
+    }
+}
+
 pub struct JsonlPersistencePlugin;
 
 impl Plugin for JsonlPersistencePlugin {
@@ -758,27 +1250,52 @@ impl Plugin for JsonlPersistencePlugin {
             let cfg: JsonlPersistenceConfig = if config.is_null() {
                 JsonlPersistenceConfig::default()
             } else {
-                serde_json::from_value(config).unwrap_or_default()
+                serde_json::from_value(config.clone()).unwrap_or_default()
             };
-            let backend = JsonlSessionPersistence::new(cfg);
+            let queue_capacity = config
+                .get("queueCapacity")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(DEFAULT_WRITE_QUEUE_CAPACITY);
+            let enqueue_wait = config
+                .get("enqueueWaitMs")
+                .and_then(|v| v.as_u64())
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_ENQUEUE_WAIT);
+            let backend = JsonlSessionPersistence::new_with_queue_options(
+                cfg,
+                queue_capacity,
+                enqueue_wait,
+            );
             let store = ctx
                 .get::<SessionStore>()
                 .ok_or_else(|| anyhow::anyhow!("sessions service not available"))?;
             store.set_persistence(Arc::clone(&backend) as Arc<dyn SessionPersistence>);
 
+            // Register shutdown drain disposer BEFORE event listener disposers so LIFO
+            // disposal detaches listeners first and then synchronously drains & joins writer.
+            let b_close = Arc::clone(&backend);
+            ctx.fiber().add_disposer(Disposer::new(move || {
+                if let Err(e) = b_close.shutdown_sync() {
+                    tracing::error!("failed JSONL session shutdown drain: {e}");
+                }
+            }));
+
             let b_create = Arc::clone(&backend);
-            ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
+            let d1 = ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
                 b_create.enqueue_create(ev.session.header().clone(), ev.seed_events());
             });
+            ctx.fiber().add_disposer(d1);
 
             let b_ev = Arc::clone(&backend);
-            ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
+            let d2 = ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
                 b_ev.enqueue_append(
                     ev.session.id().clone(),
                     ev.session.header().cwd.clone(),
                     ev.event.clone(),
                 );
             });
+            ctx.fiber().add_disposer(d2);
 
             Ok(())
         })
@@ -789,7 +1306,22 @@ impl Plugin for JsonlPersistencePlugin {
 mod tests {
     use super::*;
     use dsh_llm::{create_user_message, ContentBlock, MessageSource};
-    use dsh_session::SessionEventData;
+    use dsh_session::{SessionEventData, SessionHeaderMeta, SessionPlugin};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_header(id: &str) -> SessionHeader {
+        SessionHeader {
+            version: SESSION_FORMAT_VERSION,
+            id: SessionId::new(id),
+            created_at: 1000,
+            cwd: None,
+            parent_session: None,
+            is_seeded: false,
+            origin: None,
+            delegation_depth: Some(0),
+            agent_preset: None,
+        }
+    }
 
     #[tokio::test]
     async fn zstd_checksum_frames_append_flush_and_recover_torn_tail() {
@@ -802,17 +1334,7 @@ mod tests {
         store.set_persistence(Arc::clone(&backend) as Arc<dyn SessionPersistence>);
 
         let sid = SessionId::new("sess-1");
-        let hdr = SessionHeader {
-            version: SESSION_FORMAT_VERSION,
-            id: sid.clone(),
-            created_at: 1000,
-            cwd: None,
-            parent_session: None,
-            is_seeded: false,
-            origin: None,
-            delegation_depth: Some(0),
-            agent_preset: None,
-        };
+        let hdr = test_header("sess-1");
         backend.enqueue_create(hdr.clone(), Vec::new());
 
         let sess = Arc::new(dsh_session::Session::new(hdr, Vec::new(), None));
@@ -848,6 +1370,200 @@ mod tests {
         let serialized = serde_json::to_value(&opened.1[0]).unwrap();
         assert_eq!(serialized["data"]["role"], "user");
 
+        backend.shutdown_sync().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn plaintext_jsonl_recovers_from_unterminated_trailing_line() {
+        let dir = std::env::temp_dir().join(format!("dsh-jsonl-plain-{}", dsh_util::random_uuid()));
+        let backend = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+            root: Some(dir.clone()),
+            compression: JsonlCompression::None,
+        });
+
+        let sid = SessionId::new("plain-torn");
+        let hdr = test_header("plain-torn");
+        let sess = Arc::new(dsh_session::Session::new(hdr.clone(), Vec::new(), None));
+        let e0 = sess
+            .append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+        backend.enqueue_create(hdr, vec![e0]);
+        backend.flush(&sid).await.unwrap();
+
+        let path = session_log_path(&dir, None, &sid, JsonlCompression::None);
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"type\":\"turn/end\",\"seq\":1").unwrap();
+        }
+
+        let (_, events) = backend.open(&sid, None).await.unwrap().unwrap();
+        assert_eq!(events.len(), 1);
+        backend.shutdown_sync().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn simulated_write_failure_is_sticky_across_empty_flushes_until_recovered() {
+        let dir = std::env::temp_dir().join(format!("dsh-jsonl-sticky-{}", dsh_util::random_uuid()));
+        let backend = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+            root: Some(dir.clone()),
+            compression: JsonlCompression::Zstd,
+        });
+
+        let fail_writes = Arc::new(AtomicBool::new(true));
+        let hook_flag = Arc::clone(&fail_writes);
+        backend.set_write_hook_for_test(Some(Arc::new(move |_, is_create| {
+            if !is_create && hook_flag.load(Ordering::SeqCst) {
+                anyhow::bail!("simulated ENOSPC write failure");
+            }
+            Ok(())
+        })));
+
+        let sid = SessionId::new("sticky-err");
+        let hdr = test_header("sticky-err");
+        let sess = Arc::new(dsh_session::Session::new(hdr.clone(), Vec::new(), None));
+        let e0 = sess
+            .append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+        let e1 = sess
+            .append(SessionEventData::StepStart { turn: 1, step: 1 }, None, None)
+            .unwrap();
+
+        backend.enqueue_create(hdr, Vec::new());
+        backend.enqueue_append(sid.clone(), None, e0.clone());
+
+        // First flush fails and exposes accepted != flushed gap.
+        let err1 = backend.flush(&sid).await.unwrap_err();
+        assert!(err1.to_string().contains("simulated ENOSPC"));
+        let snap = backend.durability_state(&sid).unwrap();
+        assert_eq!(snap.accepted_events, 1);
+        assert_eq!(snap.flushed_events, 0);
+        assert_eq!(snap.retained_events, 1);
+        assert!(snap.sticky_error.is_some());
+
+        // Second flush with empty queue MUST STILL FAIL (never masked by empty queue).
+        let err2 = backend.flush(&sid).await.unwrap_err();
+        assert!(err2.to_string().contains("simulated ENOSPC"));
+
+        // Reopen while write failure remains unresolved MUST fail closed.
+        assert!(backend.open(&sid, None).await.is_err());
+
+        // Additional append queues in order, and once disk recovers, flush writes all retained events.
+        backend.enqueue_append(sid.clone(), None, e1.clone());
+        fail_writes.store(false, Ordering::SeqCst);
+        backend.flush(&sid).await.unwrap();
+
+        let snap_ok = backend.durability_state(&sid).unwrap();
+        assert_eq!(snap_ok.accepted_events, 2);
+        assert_eq!(snap_ok.flushed_events, 2);
+        assert!(snap_ok.sticky_error.is_none());
+
+        let (_, reopened_events) = backend.open(&sid, None).await.unwrap().unwrap();
+        assert_eq!(reopened_events, vec![e0, e1]);
+
+        backend.shutdown_sync().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_backpressure_enforces_capacity_and_records_unrecoverable_gap() {
+        let dir = std::env::temp_dir().join(format!("dsh-jsonl-cap-{}", dsh_util::random_uuid()));
+        let backend = JsonlSessionPersistence::new_with_queue_options(
+            JsonlPersistenceConfig {
+                root: Some(dir.clone()),
+                compression: JsonlCompression::None,
+            },
+            2,
+            Duration::from_millis(20),
+        );
+
+        let pause_gate = Arc::new((StdMutex::new(true), Condvar::new()));
+        let gate_clone = Arc::clone(&pause_gate);
+        backend.set_write_hook_for_test(Some(Arc::new(move |_, _| {
+            let (lock, cv) = &*gate_clone;
+            let mut paused = lock.lock().unwrap();
+            while *paused {
+                paused = cv.wait(paused).unwrap();
+            }
+            Ok(())
+        })));
+
+        let sid = SessionId::new("cap-overflow");
+        let hdr = test_header("cap-overflow");
+        let sess = Arc::new(dsh_session::Session::new(hdr.clone(), Vec::new(), None));
+        let events: Vec<_> = (1..=4)
+            .map(|t| sess.append(SessionEventData::TurnStart { turn: t }, None, None).unwrap())
+            .collect();
+
+        // Create occupies writer thread in hook; next 2 appends fill bounded capacity = 2; 3rd must reject.
+        assert!(backend.try_enqueue_create(hdr, Vec::new()).is_ok());
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(backend.try_enqueue_append(sid.clone(), None, events[0].clone()).is_ok());
+        assert!(backend.try_enqueue_append(sid.clone(), None, events[1].clone()).is_ok());
+        let overflow = backend
+            .try_enqueue_append(sid.clone(), None, events[2].clone())
+            .unwrap_err();
+        assert!(overflow.to_string().contains("queue full (capacity 2)"));
+
+        // Release writer pause hook; gap remains sticky across empty flushes until reopened fresh.
+        {
+            let (lock, cv) = &*pause_gate;
+            *lock.lock().unwrap() = false;
+            cv.notify_all();
+        }
+        assert!(backend.flush(&sid).await.is_err());
+        assert!(backend.flush(&sid).await.is_err());
+        let st = backend.durability_state(&sid).unwrap();
+        assert!(st.unrecoverable_gap);
+
+        let _ = backend.shutdown_sync();
+        let fresh = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+            root: Some(dir.clone()),
+            compression: JsonlCompression::None,
+        });
+        let (_, disk_events) = fresh.open(&sid, None).await.unwrap().unwrap();
+        assert_eq!(disk_events.len(), 2);
+        fresh.shutdown_sync().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn context_dispose_drains_buffered_events_before_returning() {
+        let dir = std::env::temp_dir().join(format!("dsh-jsonl-disp-{}", dsh_util::random_uuid()));
+        let sid = SessionId::new("dispose-drain");
+
+        {
+            let ctx = Context::root();
+            SessionPlugin.apply(&ctx, serde_json::Value::Null).await.unwrap();
+            JsonlPersistencePlugin
+                .apply(
+                    &ctx,
+                    serde_json::json!({
+                        "root": dir,
+                        "compression": "zstd"
+                    }),
+                )
+                .await
+                .unwrap();
+
+            let store = ctx.get::<SessionStore>().unwrap();
+            let sess = store.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+            for t in 1..=5 {
+                sess.append(SessionEventData::TurnStart { turn: t }, None, None)
+                    .unwrap();
+            }
+            // Dispose immediately without calling explicit flush(): shutdown_sync disposer must drain all 5 events!
+            ctx.dispose();
+        }
+
+        let reopened = JsonlSessionPersistence::new(JsonlPersistenceConfig {
+            root: Some(dir.clone()),
+            compression: JsonlCompression::Zstd,
+        });
+        let (_, events) = reopened.open(&sid, None).await.unwrap().unwrap();
+        assert_eq!(events.len(), 5);
+        reopened.shutdown_sync().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

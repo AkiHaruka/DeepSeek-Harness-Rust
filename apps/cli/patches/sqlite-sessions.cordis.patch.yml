@@ -1,0 +1,13 @@
+# Explicit opt-in overlay switching session persistence from default JSONL
+# to SQLite Segment storage (`@deepseek-ai/dsh-session-persistence-sqlite`).
+# Use via: `dsh --profile <name> --patch apps/cli/patches/sqlite-sessions.cordis.patch.yml ...`
+- id: session-persistence-jsonl
+  disabled: true
+- insert:
+    - id: session-persistence-sqlite
+      name: '@deepseek-ai/dsh-session-persistence-sqlite'
+      inject: [sessions]
+      config:
+        root: !!js dshHomePath('sessions')
+        compression: zstd
+        frameEvents: 64

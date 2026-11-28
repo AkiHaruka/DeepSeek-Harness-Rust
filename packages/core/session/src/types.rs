@@ -189,6 +189,8 @@ pub enum SurfaceOp {
         #[serde(rename = "endSeq")]
         end_seq: SessionSeq,
     },
+    /// Opaque forward-compatible surface operation carried by `ignorable: true` future/plugin events.
+    Opaque(Value),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1439,26 +1441,29 @@ fn parse_event_payload(
 pub fn validate_session_event_data(ev: &SessionEvent) -> Result<(), String> {
     let ev_type = ev.event_type();
     if is_surface_eligible_type(ev_type) {
-        if ev.surface_op.is_none() {
-            return Err(format!(
-                "surface-eligible event {ev_type:?} requires surfaceOp"
-            ));
-        }
-        if let Some(SurfaceOp::Replace {
-            start_seq, end_seq, ..
-        }) = ev.surface_op
-            && (start_seq >= ev.seq || end_seq >= ev.seq) {
+        match &ev.surface_op {
+            None | Some(SurfaceOp::Opaque(_)) => {
+                return Err(format!(
+                    "surface-eligible event {ev_type:?} requires surfaceOp"
+                ));
+            }
+            Some(SurfaceOp::Replace {
+                start_seq, end_seq, ..
+            }) if start_seq >= &ev.seq || end_seq >= &ev.seq => {
                 return Err(format!(
                     "surface replace at seq {} must reference earlier events",
                     ev.seq
                 ));
             }
+            _ => {}
+        }
         if matches!(ev.payload, SessionEventData::AssistantMessage { .. })
             && ev.source_event_seqs.is_some()
         {
             return Err("assistant/message cannot carry sourceEventSeqs".to_string());
         }
-    } else if !matches!(ev.payload, SessionEventData::IgnorableUnknown { .. })
+    } else if ev.ignorable != Some(true)
+        && !matches!(ev.payload, SessionEventData::IgnorableUnknown { .. })
         && (ev.surface_op.is_some() || ev.source_event_seqs.is_some())
     {
         return Err(format!(

@@ -126,6 +126,7 @@ pub fn classify_surface(events: &[SessionEvent]) -> Result<HashMap<u64, SessionE
                 replacements.push((seq, shadowed));
                 active = next;
             }
+            SurfaceOp::Opaque(_) => {}
         }
     }
 
@@ -220,7 +221,7 @@ pub fn build_search_documents_from_tail(
         let surface = match &ev.surface_op {
             Some(SurfaceOp::Replace { .. }) => return Ok(None),
             Some(SurfaceOp::Append(_)) => SessionEventSurface::Current,
-            None => SessionEventSurface::LogOnly,
+            Some(SurfaceOp::Opaque(_)) | None => SessionEventSurface::LogOnly,
         };
         let text = extract_session_event_text(ev);
         if text.is_empty() {

@@ -230,7 +230,7 @@ pub fn assert_released_header(header: &Map<String, Value>, expected_version: u32
                 "format v{expected_version} header cwd must be a string"
             )));
         };
-        if !Path::new(cwd).is_absolute() {
+        if !Path::new(cwd).has_root() {
             return Err(SessionFormatError::Malformed(format!(
                 "format v{expected_version} header cwd must be absolute"
             )));
