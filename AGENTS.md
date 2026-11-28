@@ -37,6 +37,35 @@ cargo run -p dsh-cli -- --dump-config
 cargo run -p dsh-cli -- --profile headless "hello"
 ```
 
+Verification gates for a phase (all must pass before committing):
+
+```sh
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo test --offline --workspace
+cargo test --offline --workspace --doc
+```
+
+Linux/WSL gates for platform-touching changes:
+
+```sh
+wsl.exe -d Ubuntu -- env -u LD_LIBRARY_PATH bash -lc 'cd /mnt/c/TRAE/DeepSeek-Harness-Rust/dsh-rs && export CARGO_TARGET_DIR=$HOME/.cargo_target/dsh-rs && cargo test --offline -p dsh-sandbox -p dsh-subprocess -p dsh-terminal -p dsh-tool-shell --all-targets --no-fail-fast && cargo clippy --offline -p dsh-sandbox -p dsh-subprocess -p dsh-terminal -p dsh-tool-shell --all-targets -- -D warnings'
+```
+
+- **`cargo fmt --check` is not a gate.** The checked-in tree predates the current rustfmt output, so a repo-wide check reports drift in files nobody edited. Format only the files you change, and never run a crate-wide `cargo fmt -p` on a crate you barely touched: it rewrites untouched files and buries the real diff.
+- Never point `CARGO_TARGET_DIR` at a Windows-style path from WSL; an unexpanded `$HOME` creates a junk directory inside the repository.
+
+## Model-Facing Alignment Invariants
+
+These are enforced in code today; changing them is an upstream-alignment regression, not a refactor.
+
+- **Tool result text comes from a renderer module.** Model-facing strings live in per-crate `render.rs` (`dsh-tool-shell`, `dsh-fs`, `dsh-skill`, `dsh-terminal`); tools must not assemble result prose inline. A non-zero shell exit is a normal result (`is_error: false`) with a trailing `[exit code: N]`; only spawn/wait/abort failures are errors.
+- **Output caps are config, not constants.** Shell (`maxOutputBytes`, `maxSpillBytes`, `maxTimeoutMs`), read (`readLimit`, `readMaxLineLength`, `readMaxBytes`) and terminal (256 KiB full-result cap) limits are validated `Config` fields; a truncated result must carry its spill path or an explicit "could not be saved" note.
+- **Prompt changes are session events.** Dynamic sections and tool providers register through `SystemPromptService` (`add_dynamic_section`, `add_tool_provider`) and are compared with committed state by `PromptAssembly::system_updates`; disposers are per-registration, so a disposer for an old registration never removes a newer one. Never build the system prompt by string concatenation in a plugin.
+- **Mount order does not imply availability.** The upstream base bundle mounts `plan-mode` before `system-prompt`; consumers bind lazily (see `register_plan_sections` in `dsh-context`) instead of failing `apply` when a service is absent.
+- **The DeepSeek serializer rejects, it does not drop.** Unsupported or misplaced content returns `UNSUPPORTED_CONTENT`; tool call/result pairing is validated before the request leaves the process; `is_error` is always written explicitly (`Some(false)`, never `None`); images go through `prepare_images` and a retained image is never silently discarded.
+- **Settings read and write through one seam.** `SettingsForms` owns namespaces over `ConfigEditor`-recorded entries; the API controller only delegates. Do not reintroduce a parallel storage-domain copy of settings.
+- **Platform behavior lives in the platform module.** Confinement selection (bwrap probe → Landlock fallback → fail closed), canonical writable roots, and POSIX process-tree signalling belong in `dsh-sandbox`/`dsh-subprocess`; the POSIX PTY signal target is the foreground PGID, not the shell PID.
+
 ## Conventions
 
 - **Crate naming**: `dsh-<group-or-pkg>` mirroring `@deepseek-ai/dsh-<pkg>`.
