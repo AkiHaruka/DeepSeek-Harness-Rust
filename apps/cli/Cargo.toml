@@ -14,7 +14,7 @@ dsh-account.workspace = true
 dsh-agent.workspace = true
 dsh-agent-loop.workspace = true
 dsh-acp.workspace = true
-dsh-api = { path = "../../crates/dsh-api" }
+dsh-api = { path = "../../packages/api/api" }
 dsh-attachment.workspace = true
 dsh-boot.workspace = true
 dsh-browser-policy.workspace = true
@@ -28,7 +28,7 @@ dsh-deepseek-extensions.workspace = true
 dsh-deliverables.workspace = true
 dsh-forge.workspace = true
 dsh-fs.workspace = true
-dsh-gateway = { path = "../../crates/dsh-gateway" }
+dsh-gateway = { path = "../../packages/host/webserver" }
 dsh-generative-ui.workspace = true
 dsh-goal.workspace = true
 dsh-headless.workspace = true
@@ -58,7 +58,7 @@ dsh-session-query-sqlite.workspace = true
 dsh-skill.workspace = true
 dsh-speech.workspace = true
 dsh-ssh.workspace = true
-dsh-storage = { path = "../../crates/dsh-storage" }
+dsh-storage = { path = "../../packages/storage/storage" }
 dsh-storage-domain.workspace = true
 dsh-storage-sqlite.workspace = true
 dsh-subagent.workspace = true

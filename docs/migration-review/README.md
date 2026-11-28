@@ -4,6 +4,7 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [目录映射](directory-map.md) | 基线目录、新目录与上游包对应关系 |
 | [01 复审发现](01-findings.md) | 按优先级列出源码缺口、影响、证据及验证范围 |
 | [02 架构蓝图](02-architecture-blueprint.md) | 按 migrate-to-rust 的六节结构定义迁移边界、模块职责和实施顺序 |
 | [03 会话与持久化计划](03-session-durability.md) | 会话并发、SQLite 写入确认、JSONL 迁移、检索与回滚 |

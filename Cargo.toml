@@ -1,72 +1,72 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/dsh-cordis",
-    "crates/dsh-scope",
-    "crates/dsh-util",
-    "crates/dsh-llm",
-    "crates/dsh-llm-deepseek",
-    "crates/dsh-llm-pi-ai",
-    "crates/dsh-deepseek-extensions",
-    "crates/dsh-account",
-    "crates/dsh-session",
-    "crates/dsh-session-format",
-    "crates/dsh-session-projection",
-    "crates/dsh-session-persistence-jsonl",
-    "crates/dsh-session-persistence-sqlite",
-    "crates/dsh-session-query",
-    "crates/dsh-session-query-sqlite",
-    "crates/dsh-tools",
-    "crates/dsh-commands",
-    "crates/dsh-preset",
-    "crates/dsh-system-prompt",
-    "crates/dsh-agent",
-    "crates/dsh-agent-loop",
-    "crates/dsh-boot",
-    "crates/dsh-headless",
-    "crates/dsh-sandbox",
-    "crates/dsh-fs",
-    "crates/dsh-subprocess",
-    "crates/dsh-tool-shell",
-    "crates/dsh-compaction",
-    "crates/dsh-context",
-    "crates/dsh-goal",
-    "crates/dsh-subagent",
-    "crates/dsh-team",
-    "crates/dsh-deliverables",
-    "crates/dsh-web",
-    "crates/dsh-storage",
-    "crates/dsh-storage-sqlite",
-    "crates/dsh-storage-domain",
-    "crates/dsh-gateway",
-    "crates/dsh-api",
-    "crates/dsh-credentials",
-    "crates/dsh-attachment",
-    "crates/dsh-interaction",
-    "crates/dsh-terminal",
-    "crates/dsh-mcp",
-    "crates/dsh-lsp",
-    "crates/dsh-schedule",
-    "crates/dsh-skill",
-    "crates/dsh-sdk",
-    "crates/dsh-acp",
-    "crates/dsh-telemetry",
-    "crates/dsh-ssh",
-    "crates/dsh-plugin-spec",
-    "crates/dsh-plugin-runtime",
-    "crates/dsh-ptc-runtime",
-    "crates/dsh-workflow-ptc",
-    "crates/dsh-hooks",
-    "crates/dsh-worktree",
-    "crates/dsh-forge",
-    "crates/dsh-webhook",
-    "crates/dsh-connectors",
-    "crates/dsh-host",
-    "crates/dsh-browser-policy",
-    "crates/dsh-generative-ui",
-    "crates/dsh-office-preview",
-    "crates/dsh-speech",
-    "apps/dsh-cli",
+    "vendor/cordis",
+    "packages/core/scope",
+    "packages/util/util",
+    "packages/llm/llm",
+    "packages/llm/llm-deepseek",
+    "packages/llm/llm-pi-ai",
+    "packages/llm/deepseek-llm-api-extensions",
+    "packages/account/deepseek-account",
+    "packages/core/session",
+    "packages/session/session-format",
+    "packages/session/session-projection",
+    "packages/session/session-persistence-jsonl",
+    "packages/session/session-persistence-sqlite",
+    "packages/session-query/session-query",
+    "packages/session-query/session-query-sqlite",
+    "packages/core/tools",
+    "packages/interaction/commands",
+    "packages/preset/agent-preset-registry",
+    "packages/core/system-prompt",
+    "packages/core/agent",
+    "packages/core/agent-loop",
+    "packages/boot/app-boot",
+    "packages/bundle/headless",
+    "packages/sandbox/sandbox",
+    "packages/fs/fs",
+    "packages/subprocess/subprocess",
+    "packages/shell/shell",
+    "packages/compaction/compaction",
+    "packages/context/context",
+    "packages/goal/goal",
+    "packages/subagent/subagent",
+    "packages/team/agent-team",
+    "packages/deliverables/deliverables",
+    "packages/web/web",
+    "packages/storage/storage",
+    "packages/storage/storage-sqlite",
+    "packages/storage/storage-domain",
+    "packages/host/webserver",
+    "packages/api/api",
+    "packages/credentials/credentials",
+    "packages/attachment/attachment",
+    "packages/interaction/interaction",
+    "packages/terminal/terminal",
+    "packages/mcp/mcp-manager",
+    "packages/lsp/lsp",
+    "packages/schedule/schedule",
+    "packages/skill/skill",
+    "packages/sdk/server",
+    "packages/acp/acp",
+    "packages/telemetry/otel",
+    "packages/ssh/ssh",
+    "packages/boot/plugin-spec",
+    "packages/boot/plugin-runtime",
+    "packages/ptc-runtime/ptc-runtime",
+    "packages/workflow/workflow-ptc",
+    "packages/experimental/hooks",
+    "packages/experimental/worktree",
+    "packages/experimental/forge",
+    "packages/experimental/webhook",
+    "packages/connector/connectors",
+    "packages/host/host",
+    "packages/browser-use/browser-policy",
+    "packages/experimental/generative-ui",
+    "packages/document/office-preview",
+    "packages/experimental/speech-to-text",
+    "apps/cli",
 ]
 
 [workspace.package]
@@ -77,71 +77,71 @@ rust-version = "1.85"
 repository = "https://github.com/deepseek-ai/deepseek-harness"
 
 [workspace.dependencies]
-dsh-cordis = { path = "crates/dsh-cordis" }
-dsh-scope = { path = "crates/dsh-scope" }
-dsh-util = { path = "crates/dsh-util" }
-dsh-llm = { path = "crates/dsh-llm" }
-dsh-llm-deepseek = { path = "crates/dsh-llm-deepseek" }
-dsh-llm-pi-ai = { path = "crates/dsh-llm-pi-ai" }
-dsh-deepseek-extensions = { path = "crates/dsh-deepseek-extensions" }
-dsh-account = { path = "crates/dsh-account" }
-dsh-session = { path = "crates/dsh-session" }
-dsh-session-format = { path = "crates/dsh-session-format" }
-dsh-session-projection = { path = "crates/dsh-session-projection" }
-dsh-session-persistence-jsonl = { path = "crates/dsh-session-persistence-jsonl" }
-dsh-session-persistence-sqlite = { path = "crates/dsh-session-persistence-sqlite" }
-dsh-session-query = { path = "crates/dsh-session-query" }
-dsh-session-query-sqlite = { path = "crates/dsh-session-query-sqlite" }
-dsh-tools = { path = "crates/dsh-tools" }
-dsh-commands = { path = "crates/dsh-commands" }
-dsh-preset = { path = "crates/dsh-preset" }
-dsh-system-prompt = { path = "crates/dsh-system-prompt" }
-dsh-agent = { path = "crates/dsh-agent" }
-dsh-agent-loop = { path = "crates/dsh-agent-loop" }
-dsh-boot = { path = "crates/dsh-boot" }
-dsh-headless = { path = "crates/dsh-headless" }
-dsh-sandbox = { path = "crates/dsh-sandbox" }
-dsh-fs = { path = "crates/dsh-fs" }
-dsh-subprocess = { path = "crates/dsh-subprocess" }
-dsh-tool-shell = { path = "crates/dsh-tool-shell" }
-dsh-compaction = { path = "crates/dsh-compaction" }
-dsh-context = { path = "crates/dsh-context" }
-dsh-goal = { path = "crates/dsh-goal" }
-dsh-subagent = { path = "crates/dsh-subagent" }
-dsh-team = { path = "crates/dsh-team" }
-dsh-deliverables = { path = "crates/dsh-deliverables" }
-dsh-sdk = { path = "crates/dsh-sdk" }
-dsh-acp = { path = "crates/dsh-acp" }
-dsh-web = { path = "crates/dsh-web" }
-dsh-storage = { path = "crates/dsh-storage" }
-dsh-storage-sqlite = { path = "crates/dsh-storage-sqlite" }
-dsh-storage-domain = { path = "crates/dsh-storage-domain" }
-dsh-gateway = { path = "crates/dsh-gateway" }
-dsh-api = { path = "crates/dsh-api" }
-dsh-credentials = { path = "crates/dsh-credentials" }
-dsh-attachment = { path = "crates/dsh-attachment" }
-dsh-interaction = { path = "crates/dsh-interaction" }
-dsh-terminal = { path = "crates/dsh-terminal" }
-dsh-mcp = { path = "crates/dsh-mcp" }
-dsh-lsp = { path = "crates/dsh-lsp" }
-dsh-schedule = { path = "crates/dsh-schedule" }
-dsh-skill = { path = "crates/dsh-skill" }
-dsh-telemetry = { path = "crates/dsh-telemetry" }
-dsh-ssh = { path = "crates/dsh-ssh" }
-dsh-plugin-spec = { path = "crates/dsh-plugin-spec" }
-dsh-plugin-runtime = { path = "crates/dsh-plugin-runtime" }
-dsh-ptc-runtime = { path = "crates/dsh-ptc-runtime" }
-dsh-workflow-ptc = { path = "crates/dsh-workflow-ptc" }
-dsh-hooks = { path = "crates/dsh-hooks" }
-dsh-worktree = { path = "crates/dsh-worktree" }
-dsh-forge = { path = "crates/dsh-forge" }
-dsh-webhook = { path = "crates/dsh-webhook" }
-dsh-connectors = { path = "crates/dsh-connectors" }
-dsh-host = { path = "crates/dsh-host" }
-dsh-browser-policy = { path = "crates/dsh-browser-policy" }
-dsh-generative-ui = { path = "crates/dsh-generative-ui" }
-dsh-office-preview = { path = "crates/dsh-office-preview" }
-dsh-speech = { path = "crates/dsh-speech" }
+dsh-cordis = { path = "vendor/cordis" }
+dsh-scope = { path = "packages/core/scope" }
+dsh-util = { path = "packages/util/util" }
+dsh-llm = { path = "packages/llm/llm" }
+dsh-llm-deepseek = { path = "packages/llm/llm-deepseek" }
+dsh-llm-pi-ai = { path = "packages/llm/llm-pi-ai" }
+dsh-deepseek-extensions = { path = "packages/llm/deepseek-llm-api-extensions" }
+dsh-account = { path = "packages/account/deepseek-account" }
+dsh-session = { path = "packages/core/session" }
+dsh-session-format = { path = "packages/session/session-format" }
+dsh-session-projection = { path = "packages/session/session-projection" }
+dsh-session-persistence-jsonl = { path = "packages/session/session-persistence-jsonl" }
+dsh-session-persistence-sqlite = { path = "packages/session/session-persistence-sqlite" }
+dsh-session-query = { path = "packages/session-query/session-query" }
+dsh-session-query-sqlite = { path = "packages/session-query/session-query-sqlite" }
+dsh-tools = { path = "packages/core/tools" }
+dsh-commands = { path = "packages/interaction/commands" }
+dsh-preset = { path = "packages/preset/agent-preset-registry" }
+dsh-system-prompt = { path = "packages/core/system-prompt" }
+dsh-agent = { path = "packages/core/agent" }
+dsh-agent-loop = { path = "packages/core/agent-loop" }
+dsh-boot = { path = "packages/boot/app-boot" }
+dsh-headless = { path = "packages/bundle/headless" }
+dsh-sandbox = { path = "packages/sandbox/sandbox" }
+dsh-fs = { path = "packages/fs/fs" }
+dsh-subprocess = { path = "packages/subprocess/subprocess" }
+dsh-tool-shell = { path = "packages/shell/shell" }
+dsh-compaction = { path = "packages/compaction/compaction" }
+dsh-context = { path = "packages/context/context" }
+dsh-goal = { path = "packages/goal/goal" }
+dsh-subagent = { path = "packages/subagent/subagent" }
+dsh-team = { path = "packages/team/agent-team" }
+dsh-deliverables = { path = "packages/deliverables/deliverables" }
+dsh-sdk = { path = "packages/sdk/server" }
+dsh-acp = { path = "packages/acp/acp" }
+dsh-web = { path = "packages/web/web" }
+dsh-storage = { path = "packages/storage/storage" }
+dsh-storage-sqlite = { path = "packages/storage/storage-sqlite" }
+dsh-storage-domain = { path = "packages/storage/storage-domain" }
+dsh-gateway = { path = "packages/host/webserver" }
+dsh-api = { path = "packages/api/api" }
+dsh-credentials = { path = "packages/credentials/credentials" }
+dsh-attachment = { path = "packages/attachment/attachment" }
+dsh-interaction = { path = "packages/interaction/interaction" }
+dsh-terminal = { path = "packages/terminal/terminal" }
+dsh-mcp = { path = "packages/mcp/mcp-manager" }
+dsh-lsp = { path = "packages/lsp/lsp" }
+dsh-schedule = { path = "packages/schedule/schedule" }
+dsh-skill = { path = "packages/skill/skill" }
+dsh-telemetry = { path = "packages/telemetry/otel" }
+dsh-ssh = { path = "packages/ssh/ssh" }
+dsh-plugin-spec = { path = "packages/boot/plugin-spec" }
+dsh-plugin-runtime = { path = "packages/boot/plugin-runtime" }
+dsh-ptc-runtime = { path = "packages/ptc-runtime/ptc-runtime" }
+dsh-workflow-ptc = { path = "packages/workflow/workflow-ptc" }
+dsh-hooks = { path = "packages/experimental/hooks" }
+dsh-worktree = { path = "packages/experimental/worktree" }
+dsh-forge = { path = "packages/experimental/forge" }
+dsh-webhook = { path = "packages/experimental/webhook" }
+dsh-connectors = { path = "packages/connector/connectors" }
+dsh-host = { path = "packages/host/host" }
+dsh-browser-policy = { path = "packages/browser-use/browser-policy" }
+dsh-generative-ui = { path = "packages/experimental/generative-ui" }
+dsh-office-preview = { path = "packages/document/office-preview" }
+dsh-speech = { path = "packages/experimental/speech-to-text" }
 mlua = { version = "0.12", features = ["luau", "luau-jit", "serde", "async", "send"] }
 notify = "8"
 regex = "1"

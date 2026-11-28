@@ -21,36 +21,11 @@
 
 ## Workspace Layout
 
-See `Cargo.toml` for the complete list of workspace members (65 crates under `crates/` + `apps/dsh-cli`). Core layers and key mappings:
+See [Cargo.toml](Cargo.toml) for all 66 workspace members and the [directory map](docs/migration-review/directory-map.md) for the upstream correspondence.
 
-```text
-dsh-rs/
-├── Cargo.toml
-├── AGENTS.md
-├── crates/
-│   ├── dsh-cordis/                    <- vendor/cordis (Context, Fiber, Disposer, 5-mode EventBus, ScopeId)
-│   ├── dsh-scope/                     <- Cordis scope/lifecycle helpers
-│   ├── dsh-util/                      <- packages/util/* (Branded IDs, home paths, atomic write, HarnessError)
-│   ├── dsh-llm/                       <- packages/llm/llm (Message, ContentBlock, StreamChunk, BlockAssembler, LlmRuntime)
-│   ├── dsh-llm-deepseek/              <- packages/llm/llm-deepseek (DeepSeek Messages API + SSE translator)
-│   ├── dsh-llm-pi-ai/                 <- packages/llm/llm-pi-ai
-│   ├── dsh-session/                   <- packages/core/session (v4 SessionEvent, SessionStore, derive_messages)
-│   ├── dsh-session-persistence-jsonl/ <- packages/session/session-persistence-jsonl (v4 JSONL + zstd)
-│   ├── dsh-session-persistence-sqlite/<- SQLite session persistence + dsh-session-query*
-│   ├── dsh-tools/                     <- packages/core/tools (ToolsService, pre/execute/post waterfalls)
-│   ├── dsh-system-prompt/             <- packages/core/system-prompt (SystemPromptService)
-│   ├── dsh-agent/                     <- packages/core/agent (Agent trait, AgentRegistry, ModelSelection)
-│   ├── dsh-agent-loop/                <- packages/core/agent-loop (ReactLoopAgent Turn/Step state machine)
-│   ├── dsh-boot/                      <- packages/boot/app-boot + vendor/include (patch.yml + !!js evaluator)
-│   ├── dsh-headless/                  <- packages/bundle/headless (HeadlessRunnerPlugin)
-│   ├── dsh-web/ / dsh-gateway/ / dsh-api/ <- Web server, gateway, OpenAPI/REST & SSE/WS routes
-│   ├── dsh-sdk/ / dsh-acp/            <- SDK & Agent Client Protocol
-│   ├── dsh-plugin-spec/ / dsh-plugin-runtime/ <- Luau plugin contract & runtime (ref: opencode-rune)
-│   ├── dsh-ptc-runtime/ / dsh-workflow-ptc/   <- Programmatic tool calling & workflow runtime
-│   └── dsh-browser-policy/, dsh-generative-ui/, dsh-office-preview/, dsh-terminal/, dsh-speech/ <- Subsystems (ref: opencode-rune)
-└── apps/
-    └── dsh-cli/                       <- apps/cli (`dsh` binary entrypoint)
-```
+- `apps/cli/` is the `dsh-cli` package and builds the `dsh` executable.
+- `packages/<subsystem>/<package>/` groups Rust crates by DeepSeek Harness responsibility. Combined and Rust-specific crates live under their owning subsystem.
+- `vendor/cordis/` is the `dsh-cordis` crate.
 
 ## Commands
 

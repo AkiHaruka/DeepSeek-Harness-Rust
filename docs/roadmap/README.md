@@ -1,5 +1,7 @@
 # `dsh-rs` 全量对齐审计与下一阶段工程迭代计划（Phase 5 – Phase 8）
 
+> 历史规划，基于 Phase 4 提交 ad6d775。这里的 Rust 路径指向当时的目录。当前路径见[目录映射](../migration-review/directory-map.md)。
+
 > 本规划套件基于对原版 **DeepSeek Harness**（`deepseek-harness/`：402 个 `@deepseek-ai/dsh-*` 包、6 个应用、5 套启动 Profile、4 套 Agent Preset）、当前 Rust 重构版 **dsh-rs**（`dsh-rs/`：31 个 library crate + `apps/dsh-cli`，基准提交 `ad6d775544730e0312d19a49199a700c60551854`）以及开源 Rust 参考项目 **OpenCode (Rune)**（`opencode-rune/`：28 个核心 crate、29 个 `features/*`、17 个 `--!strict` Luau 插件、6 个应用）的源码级全量审查编写而成。
 
 ---
