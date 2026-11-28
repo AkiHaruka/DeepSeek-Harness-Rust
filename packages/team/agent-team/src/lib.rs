@@ -1027,6 +1027,10 @@ impl Plugin for ToolAgentTeamPlugin {
         "tool-agent-team"
     }
 
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "teams"]
+    }
+
     fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let tools = ctx

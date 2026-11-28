@@ -342,6 +342,10 @@ impl Plugin for ToolSubagentPlugin {
     fn name(&self) -> &'static str {
         "tool-subagent"
     }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "subagents"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolSubagentConfig = serde_json::from_value(config)?;
@@ -443,6 +447,10 @@ pub struct ToolSubagentControlPlugin;
 impl Plugin for ToolSubagentControlPlugin {
     fn name(&self) -> &'static str {
         "tool-subagent-control"
+    }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "subagents"]
     }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {

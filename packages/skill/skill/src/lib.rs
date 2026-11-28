@@ -273,6 +273,10 @@ impl Plugin for ToolSkillPlugin {
         "tool-skill"
     }
 
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "skills"]
+    }
+
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,

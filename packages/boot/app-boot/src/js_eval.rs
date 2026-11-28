@@ -4,16 +4,26 @@
 use dsh_cordis::Context;
 use dsh_util::dsh_home_path;
 use serde_json::Value;
+use std::path::Path;
 
 use crate::patch::JS_EXPR_KEY;
+
+pub(crate) const JS_SOURCE_KEY: &str = "$dshPatchSource";
+pub(crate) const SDK_PRESET_SKILLS_EXPR: &str = "process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')";
 
 pub fn eval_js_value(val: &Value, ctx: &Context) -> anyhow::Result<Value> {
     match val {
         Value::Object(map) => {
+            if map.get(JS_EXPR_KEY).and_then(Value::as_str) == Some(SDK_PRESET_SKILLS_EXPR)
+                && let Some(source) = map.get(JS_SOURCE_KEY).and_then(Value::as_str)
+            {
+                return preset_skills_directory(Path::new(source));
+            }
             if map.len() == 1
-                && let Some(expr) = map.get(JS_EXPR_KEY).and_then(|v| v.as_str()) {
-                    return eval_js_expr(expr.trim(), ctx);
-                }
+                && let Some(expr) = map.get(JS_EXPR_KEY).and_then(Value::as_str)
+            {
+                return eval_js_expr(expr.trim(), ctx);
+            }
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 out.insert(k.clone(), eval_js_value(v, ctx)?);
@@ -29,6 +39,29 @@ pub fn eval_js_value(val: &Value, ctx: &Context) -> anyhow::Result<Value> {
         }
         other => Ok(other.clone()),
     }
+}
+
+fn preset_skills_directory(patch: &Path) -> anyhow::Result<Value> {
+    let source = patch.canonicalize()?;
+    for ancestor in source.ancestors().skip(1) {
+        for root in [
+            ancestor.join("node_modules/@deepseek-ai/dsh-agent-preset"),
+            ancestor.join("packages/preset/agent-preset"),
+        ] {
+            let Ok(manifest) = std::fs::read(root.join("package.json")) else {
+                continue;
+            };
+            let Ok(package) = serde_json::from_slice::<Value>(&manifest) else {
+                continue;
+            };
+            let skills = root.join("skills");
+            if package["name"] == "@deepseek-ai/dsh-agent-preset" && skills.is_dir() {
+                let canonical = skills.canonicalize()?;
+                return Ok(Value::String(canonical.to_string_lossy().into_owned()));
+            }
+        }
+    }
+    anyhow::bail!("could not resolve @deepseek-ai/dsh-agent-preset skills from patch {}", patch.display())
 }
 
 pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
@@ -99,6 +132,15 @@ pub fn eval_js_expr(expr: &str, ctx: &Context) -> anyhow::Result<Value> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_string());
         return Ok(Value::String(cwd));
+    }
+
+    if let Some(inner) = expr.strip_prefix("process.getBuiltinModule('node:path').resolve(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let value = eval_js_expr(inner, ctx)?;
+        let path = value.as_str().ok_or_else(|| anyhow::anyhow!("node:path.resolve requires a string"))?;
+        let absolute = if path.is_empty() { std::env::current_dir()? } else { std::path::absolute(path)? };
+        return Ok(Value::String(absolute.to_string_lossy().into_owned()));
     }
 
     // 2. process.platform comparisons

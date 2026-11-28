@@ -16,7 +16,7 @@ use dsh_api::{
     WorkspaceControllerPlugin, WorkspaceFilesPlugin,
 };
 use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
-use dsh_boot::{compose_profile_entries, resolve_entries_for_dump, ConfigEditorPlugin, PluginRegistry};
+use dsh_boot::{compose_profile_entries, compose_profile_entries_from_files, resolve_entries_for_dump, ConfigEditorPlugin, PluginRegistry};
 use dsh_browser_policy::BrowserPolicyPlugin;
 use dsh_commands::CommandsPlugin;
 use dsh_compaction::{
@@ -763,6 +763,7 @@ struct CliArgs {
     permission_mode: Option<SandboxMode>,
     add_dirs: Vec<String>,
     patch_files: Vec<PathBuf>,
+    bundle_files: Vec<PathBuf>,
     host: Option<String>,
     port: Option<u16>,
     trusted_hosts: Vec<String>,
@@ -784,6 +785,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
     let mut permission_mode = None;
     let mut add_dirs = Vec::new();
     let mut patch_files = Vec::new();
+    let mut bundle_files = Vec::new();
     let mut host = None;
     let mut port = None;
     let mut trusted_hosts = Vec::new();
@@ -839,6 +841,11 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--patch requires a path"))?;
                 patch_files.push(PathBuf::from(p));
+            }
+            "--bundle-patch" => {
+                let path = args.next()
+                    .ok_or_else(|| anyhow::anyhow!("--bundle-patch requires a path"))?;
+                bundle_files.push(PathBuf::from(path));
             }
             "--host" => {
                 host = Some(
@@ -920,6 +927,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
         permission_mode,
         add_dirs,
         patch_files,
+        bundle_files,
         host,
         port,
         trusted_hosts,
@@ -966,6 +974,7 @@ fn main() -> anyhow::Result<()> {
                --frontend-dist <dir>         Path to built web frontend dist directory\n\
                --client-packages-root <dir>  Path to packages root for client modules\n\
                --client-boot-graph <file>    Use a matching upstream Web boot manifest\n\
+               --bundle-patch <file>         Replace built-in bundles with explicit ordered files (repeatable)\n\
                --open-browser                Open authenticated URL in default browser (web mode)\n\
                --no-open-browser             Do not open browser automatically\n\
                --patch <file>                Apply an extra cordis.patch.yml overlay\n\
@@ -1033,12 +1042,18 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     let is_acp = cli.profile == "acp";
 
     let extra_refs: Vec<&std::path::Path> = cli.patch_files.iter().map(|p| p.as_path()).collect();
-    let mut entries = match cli.profile.as_str() {
-        "sdk-minimal" => compose_profile_entries(&[SDK_MINIMAL_PATCH_YAML], &cli.profile, &extra_refs)?,
-        "sdk" => compose_profile_entries(&[BASE_PATCH_YAML, SDK_PATCH_YAML], &cli.profile, &extra_refs)?,
-        "acp" => compose_profile_entries(&[BASE_PATCH_YAML, ACP_PATCH_YAML], &cli.profile, &extra_refs)?,
-        "web" => compose_profile_entries(&[BASE_PATCH_YAML, WEB_PATCH_YAML], &cli.profile, &extra_refs)?,
-        _ => compose_profile_entries(&[BASE_PATCH_YAML, HEADLESS_PATCH_YAML], &cli.profile, &extra_refs)?,
+    let mut entries = if !cli.bundle_files.is_empty() {
+        let bundles: Vec<_> = cli.bundle_files.iter().map(|file| file.as_path()).collect();
+        compose_profile_entries_from_files(&bundles, &cli.profile, &extra_refs)?
+    } else {
+        let layers: &[&str] = match cli.profile.as_str() {
+            "sdk-minimal" => &[SDK_MINIMAL_PATCH_YAML],
+            "sdk" => &[BASE_PATCH_YAML, SDK_PATCH_YAML],
+            "acp" => &[BASE_PATCH_YAML, ACP_PATCH_YAML],
+            "web" => &[BASE_PATCH_YAML, WEB_PATCH_YAML],
+            _ => &[BASE_PATCH_YAML, HEADLESS_PATCH_YAML],
+        };
+        compose_profile_entries(layers, &cli.profile, &extra_refs)?
     };
 
     if is_web {
@@ -1144,6 +1159,7 @@ fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(ToolPwshPlugin));
     registry.register(Arc::new(ToolJobsPlugin));
     registry.register(Arc::new(TimeoutPolicyPlugin));
+    registry.register_alias("@deepseek-ai/dsh-tool-call-timeout-policy", "timeout-policy");
     registry.register(Arc::new(TokenMeterPlugin));
     registry.register(Arc::new(SpillLocalPlugin));
     registry.register(Arc::new(SpillPolicyPlugin));
@@ -1302,9 +1318,16 @@ async fn async_main_continue(
     is_acp: bool,
 ) -> anyhow::Result<()> {
     let registry = build_plugin_registry();
-    if let Err(err) = registry.mount_entries(&ctx, &entries).await {
+    let mounted = match registry.mount_entries(&ctx, &entries).await {
+        Ok(mounted) => mounted,
+        Err(error) => {
+            ctx.dispose();
+            return Err(error);
+        }
+    };
+    if cli.profile == "headless" && !mounted.iter().any(|name| name == "headless-runner") {
         ctx.dispose();
-        return Err(err);
+        anyhow::bail!("Headless runner did not mount");
     }
     if let Some(preset_reg) = ctx.get::<AgentPresetRegistry>() {
         preset_reg.set_plugin_registry(Arc::new(build_plugin_registry()));

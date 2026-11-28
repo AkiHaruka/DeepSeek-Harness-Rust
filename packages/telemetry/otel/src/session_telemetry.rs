@@ -25,7 +25,9 @@ const DISABLED_FEEDBACK_WARNING: &str =
 #[serde(rename_all = "kebab-case")]
 pub enum SessionTelemetryMode {
     #[default]
+    #[serde(alias = "FEEDBACK_ONLY")]
     FeedbackOnly,
+    #[serde(alias = "DISABLED")]
     Disabled,
 }
 

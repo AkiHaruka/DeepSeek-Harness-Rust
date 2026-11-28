@@ -68,6 +68,10 @@ impl Plugin for ToolFsSearchPlugin {
         "tool-fs-search"
     }
 
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "fs"]
+    }
+
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,

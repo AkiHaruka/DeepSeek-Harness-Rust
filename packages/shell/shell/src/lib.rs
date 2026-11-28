@@ -90,6 +90,9 @@ impl Plugin for ToolPwshPlugin {
     fn name(&self) -> &'static str {
         "tool-pwsh"
     }
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         apply_shell_tool(ctx, config, ShellDialect::Pwsh)
     }
@@ -99,6 +102,9 @@ pub struct ToolBashPlugin;
 impl Plugin for ToolBashPlugin {
     fn name(&self) -> &'static str {
         "tool-bash"
+    }
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
     }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         apply_shell_tool(ctx, config, ShellDialect::Bash)
@@ -110,6 +116,9 @@ impl Plugin for ToolPwshPersistentPlugin {
     fn name(&self) -> &'static str {
         "tool-pwsh-persistent"
     }
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         apply_persistent_shell_tool(ctx, config, ShellDialect::Pwsh)
     }
@@ -119,6 +128,9 @@ pub struct ToolBashPersistentPlugin;
 impl Plugin for ToolBashPersistentPlugin {
     fn name(&self) -> &'static str {
         "tool-bash-persistent"
+    }
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
     }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         apply_persistent_shell_tool(ctx, config, ShellDialect::Bash)

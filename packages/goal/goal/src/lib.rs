@@ -565,6 +565,10 @@ impl Plugin for ToolGoalPlugin {
         "tool-goal"
     }
 
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools"]
+    }
+
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolGoalConfig = if config.is_null() {

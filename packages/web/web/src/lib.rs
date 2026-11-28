@@ -461,6 +461,10 @@ impl Plugin for ToolWebPlugin {
     fn name(&self) -> &'static str {
         "tool-web"
     }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "web"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let cfg: ToolWebConfig = if config.is_null() {

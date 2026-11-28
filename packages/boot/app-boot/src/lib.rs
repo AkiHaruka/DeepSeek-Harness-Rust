@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use dsh_cordis::{Context, Plugin};
 use dsh_util::resolve_dsh_home;
 use serde_json::Value;
@@ -118,14 +119,14 @@ impl PluginRegistry {
                 }
                 let ready = deps.iter().all(|d| ctx.has_service(d));
                 if ready {
-                    let cfg = eval_js_value(&entry.config, ctx)?;
-                    let child_ctx = ctx.child(
-                        entry
-                            .id
-                            .clone()
-                            .unwrap_or_else(|| plugin.name().to_string()),
-                    );
-                    plugin.apply(&child_ctx, cfg).await?;
+                    let id = entry.id.as_deref().unwrap_or_else(|| plugin.name());
+                    let cfg = eval_js_value(&entry.config, ctx)
+                        .with_context(|| format!("resolve config for {id}"))?;
+                    let child_ctx = ctx.child(id);
+                    plugin
+                        .apply(&child_ctx, cfg)
+                        .await
+                        .with_context(|| format!("mount {id} ({})", plugin.name()))?;
                     mounted.push(plugin.name().to_string());
                     progress = true;
                 } else {
@@ -140,8 +141,21 @@ impl PluginRegistry {
         }
 
         if !remaining.is_empty() {
-            let names: Vec<_> = remaining.iter().map(|(_, p)| p.name()).collect();
-            anyhow::bail!("unsatisfied inject dependencies for plugins: {:?}", names);
+            let mut missing = Vec::new();
+            for (entry, plugin) in remaining {
+                let mut services: Vec<_> = plugin
+                    .inject()
+                    .iter()
+                    .copied()
+                    .chain(entry.inject.iter().map(String::as_str))
+                    .filter(|service| !ctx.has_service(service))
+                    .collect();
+                services.sort_unstable();
+                services.dedup();
+                let id = entry.id.as_deref().unwrap_or_else(|| plugin.name());
+                missing.push(format!("{id} requires {}", services.join(", ")));
+            }
+            anyhow::bail!("unsatisfied inject dependencies: {}", missing.join("; "));
         }
 
         Ok(mounted)
@@ -189,28 +203,100 @@ pub fn compose_profile_entries(
     for raw in base_patches {
         patches.extend(parse_patch_yaml(raw)?);
     }
+    apply_profile_overlays(patches, profile_name, extra_patch_files)
+}
 
+/// Compose an explicit ordered set of bundle files followed by the normal profile overlays.
+pub fn compose_profile_entries_from_files(
+    bundle_files: &[&Path],
+    profile_name: &str,
+    extra_patch_files: &[&Path],
+) -> anyhow::Result<Vec<EntryOptions>> {
+    let mut patches = Vec::new();
+    for file in bundle_files {
+        patches.extend(load_patch_file(file)?);
+    }
+    apply_profile_overlays(patches, profile_name, extra_patch_files)
+}
+
+fn apply_profile_overlays(
+    mut patches: Vec<PatchOptions>,
+    profile_name: &str,
+    extra_patch_files: &[&Path],
+) -> anyhow::Result<Vec<EntryOptions>> {
     let profile_patch = resolve_dsh_home(None)
         .join("profiles")
         .join(profile_name)
         .join("cordis.patch.yml");
     if profile_patch.exists() {
-        let text = std::fs::read_to_string(&profile_patch)?;
-        patches.extend(parse_patch_yaml(&text)?);
+        patches.extend(load_patch_file(&profile_patch)?);
     }
 
     let home_patch = resolve_dsh_home(None).join("cordis.patch.yml");
     if home_patch.exists() {
-        let text = std::fs::read_to_string(&home_patch)?;
-        patches.extend(parse_patch_yaml(&text)?);
+        patches.extend(load_patch_file(&home_patch)?);
     }
 
     for path in extra_patch_files {
-        let text = std::fs::read_to_string(path)?;
-        patches.extend(parse_patch_yaml(&text)?);
+        patches.extend(load_patch_file(path)?);
     }
 
     Ok(apply_patches(Vec::new(), &patches))
+}
+
+fn load_patch_file(path: &Path) -> anyhow::Result<Vec<PatchOptions>> {
+    fn scope_value(value: &mut Value, source: &str) {
+        match value {
+            Value::Object(fields)
+                if fields.len() == 1
+                    && fields.get(patch::JS_EXPR_KEY).and_then(Value::as_str)
+                        == Some(js_eval::SDK_PRESET_SKILLS_EXPR) =>
+            {
+                fields.insert(
+                    js_eval::JS_SOURCE_KEY.to_owned(),
+                    Value::String(source.to_owned()),
+                );
+            }
+            Value::Object(fields) => {
+                for value in fields.values_mut() {
+                    scope_value(value, source);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    scope_value(value, source);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scope_entry(entry: &mut EntryOptions, source: &str) {
+        scope_value(&mut entry.config, source);
+        if let Some(disabled) = &mut entry.disabled {
+            scope_value(disabled, source);
+        }
+        for child in &mut entry.children {
+            scope_entry(child, source);
+        }
+    }
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read patch {}", path.display()))?;
+    let mut patches = parse_patch_yaml(&raw)
+        .with_context(|| format!("parse patch {}", path.display()))?;
+    let source = path.to_string_lossy();
+    for patch in &mut patches {
+        for value in patch.overrides.values_mut() {
+            scope_value(value, &source);
+        }
+        if let Some(entries) = &mut patch.insert {
+            for entry in entries {
+                scope_entry(entry, &source);
+            }
+        }
+    }
+    Ok(patches)
 }
 
 fn dump_entry(e: &EntryOptions, ctx: &Context) -> anyhow::Result<Value> {

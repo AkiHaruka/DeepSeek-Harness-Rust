@@ -2,6 +2,33 @@ use crate::{apply_patches, normalize_js_tags, parse_patch_yaml, resolve_entries_
 use dsh_cordis::Context;
 
 #[test]
+fn explicit_bundle_resolves_sdk_package_assets_from_its_own_directory() {
+    let root = std::env::temp_dir().join(format!("dsh-bundle-{}", dsh_util::random_uuid()));
+    let preset = root.join("packages/preset/agent-preset");
+    let skills = preset.join("skills");
+    let sdk = root.join("packages/bundle/sdk-app");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::create_dir_all(&sdk).unwrap();
+    std::fs::write(
+        preset.join("package.json"),
+        r#"{"name":"@deepseek-ai/dsh-agent-preset"}"#,
+    ).unwrap();
+    let source = sdk.join("cordis.patch.yml");
+    std::fs::write(
+        &source,
+        format!("- insert:\n    - id: skill-filesystem\n      name: local\n      config:\n        directories:\n          - !!js {}\n", crate::js_eval::SDK_PRESET_SKILLS_EXPR),
+    ).unwrap();
+    let entries = crate::compose_profile_entries_from_files(
+        &[&source],
+        "fixture-explicit-bundle",
+        &[],
+    ).unwrap();
+    let config = resolve_entries_for_dump(&entries, &Context::root()).unwrap();
+    assert_eq!(config[0]["config"]["directories"][0], skills.canonicalize().unwrap().to_string_lossy().as_ref());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn tagged_js_is_preserved_and_evaluated() {
     let yaml = r#"
 - insert:

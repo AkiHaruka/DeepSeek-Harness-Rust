@@ -420,6 +420,10 @@ impl Plugin for ToolJobsPlugin {
     fn name(&self) -> &'static str {
         "tool-jobs"
     }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["tools", "jobs"]
+    }
     fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let tools = ctx
