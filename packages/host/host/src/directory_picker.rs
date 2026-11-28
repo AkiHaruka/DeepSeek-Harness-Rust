@@ -99,6 +99,64 @@ impl DirectoryPickerService {
         })
     }
 
+    pub fn pick_home(&self) -> PathBuf {
+        dirs::home_dir().unwrap_or_else(|| self.default_root.clone())
+    }
+
+    pub fn create_directory(&self, parent_path: &str, name: &str) -> Result<String, RpcFailure> {
+        let trimmed_parent = parent_path.trim();
+        let trimmed_name = name.trim();
+        if trimmed_parent.is_empty()
+            || trimmed_parent.contains('\0')
+            || trimmed_name.is_empty()
+            || trimmed_name.contains('\0')
+            || trimmed_name.contains('/')
+            || trimmed_name.contains('\\')
+            || trimmed_name == "."
+            || trimmed_name == ".."
+        {
+            return Err(RpcFailure::new(
+                "gateway/bad-request",
+                "invalid directory name or parent path",
+            ));
+        }
+        let parent_canon = std::fs::canonicalize(trimmed_parent)
+            .map_err(|e| RpcFailure::new("not-found", format!("cannot open parent directory: {e}")))?;
+        if !parent_canon.is_dir() {
+            return Err(RpcFailure::new("not-found", "parent path is not a directory"));
+        }
+        let target = parent_canon.join(trimmed_name);
+        std::fs::create_dir(&target)
+            .map_err(|e| RpcFailure::new("io_error", format!("failed to create directory: {e}")))?;
+        let canon = std::fs::canonicalize(&target).unwrap_or(target);
+        Ok(canon.to_string_lossy().into_owned())
+    }
+
+    pub fn list_upstream(&self, path: Option<&str>, show_hidden: bool) -> Result<Value, RpcFailure> {
+        let res = self.browse(path, show_hidden)?;
+        let cur = PathBuf::from(&res.path);
+        let mut crumbs = Vec::new();
+        let mut acc = PathBuf::new();
+        for comp in cur.components() {
+            acc.push(comp);
+            let cname = comp.as_os_str().to_string_lossy().into_owned();
+            crumbs.push(json!({
+                "name": if cname.is_empty() { acc.to_string_lossy().into_owned() } else { cname },
+                "path": acc.to_string_lossy().into_owned(),
+                "isDir": true,
+                "hidden": false,
+            }));
+        }
+        Ok(json!({
+            "path": res.path,
+            "parent": res.parent,
+            "home": self.pick_home().to_string_lossy().into_owned(),
+            "crumbs": crumbs,
+            "entries": res.entries,
+            "truncated": false,
+        }))
+    }
+
     pub async fn pick(&self, initial_dir: Option<&str>) -> Result<Value, RpcFailure> {
         let Some(cmd_parts) = self.picker_command.as_ref().filter(|p| !p.is_empty()) else {
             return Ok(json!({ "supported": false, "cancelled": false }));
@@ -179,6 +237,47 @@ impl Plugin for DirectoryPickerPlugin {
                             .unwrap_or(false);
                         let res = svc_c.browse(path, show_hidden)?;
                         serde_json::to_value(res).map_err(|e| RpcFailure::new("internal", e.to_string()))
+                    })
+                });
+
+                let svc_c = Arc::clone(&svc);
+                let ctx_c = ctx.clone();
+                gw.register_rpc("directoryPicker/list", move |params| {
+                    let svc_c = Arc::clone(&svc_c);
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        ensure_owner(&ctx_c)?;
+                        let path = params
+                            .get("path")
+                            .or_else(|| params.get("args").and_then(|a| a.get(0)))
+                            .and_then(|v| v.as_str());
+                        let show_hidden = params
+                            .get("showHidden")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        svc_c.list_upstream(path, show_hidden)
+                    })
+                });
+
+                let svc_c = Arc::clone(&svc);
+                let ctx_c = ctx.clone();
+                gw.register_rpc("directoryPicker/createDirectory", move |params| {
+                    let svc_c = Arc::clone(&svc_c);
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        ensure_owner(&ctx_c)?;
+                        let path = params
+                            .get("path")
+                            .or_else(|| params.get("args").and_then(|a| a.get(0)))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing path"))?;
+                        let name = params
+                            .get("name")
+                            .or_else(|| params.get("args").and_then(|a| a.get(1)))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| RpcFailure::new("gateway/bad-request", "missing directory name"))?;
+                        let created = svc_c.create_directory(path, name)?;
+                        Ok(Value::String(created))
                     })
                 });
 

@@ -934,6 +934,12 @@ fn default_permission_presets() -> Vec<PermissionPresetDefinition> {
             description: "Read-only sandbox with interactive approval on escalations".into(),
         },
         PermissionPresetDefinition {
+            name: "read-only".into(),
+            mode: SandboxMode::ReadOnly,
+            approval: ApprovalPolicy::Ask,
+            description: "Read-only sandbox with interactive approval on escalations".into(),
+        },
+        PermissionPresetDefinition {
             name: "acceptEdits".into(),
             mode: SandboxMode::WorkspaceWrite,
             approval: ApprovalPolicy::Ask,
@@ -1050,7 +1056,38 @@ impl Plugin for PermissionPresetsPlugin {
             let cfg: PermissionPresetsConfig = if config.is_null() {
                 PermissionPresetsConfig::default()
             } else {
-                serde_json::from_value(config).unwrap_or_default()
+                let mut parsed: PermissionPresetsConfig =
+                    serde_json::from_value(config.clone()).unwrap_or_default();
+                if parsed.presets.is_empty()
+                    && let Some(obj) = config.get("presets").and_then(|v| v.as_object())
+                {
+                    for (name, val) in obj {
+                        let mode_str = val
+                            .get("mode")
+                            .or_else(|| val.get("sandbox"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("workspace-write");
+                        let app_str = val
+                            .get("approval")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ask");
+                        if let (Ok(mode), Ok(approval)) =
+                            (SandboxMode::parse_str(mode_str), ApprovalPolicy::parse_str(app_str))
+                        {
+                            parsed.presets.push(PermissionPresetDefinition {
+                                name: name.clone(),
+                                mode,
+                                approval,
+                                description: val
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+                parsed
             };
             let svc = PermissionPresetsService::new(ctx, cfg);
             if let Some(default_name) = svc.default_preset_name() {

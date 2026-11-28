@@ -10,15 +10,58 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::ContentBlock;
 use dsh_util::atomic_write::atomic_write_bytes;
 use dsh_util::{dsh_home_path, random_uuid, SessionId};
+use futures::{Stream, StreamExt};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
-pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 10;
+pub const DEFAULT_MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: usize = 200 * 1024 * 1024;
+pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 20;
+pub const DEFAULT_MAX_IMAGE_PIXELS: usize = 64_000_000;
+pub const DEFAULT_MAX_IMAGE_DIMENSION: usize = 65_535;
+pub const DEFAULT_NORMALIZED_IMAGE_MAX_PIXELS: usize = 2048 * 2048;
+pub const DEFAULT_NORMALIZED_IMAGE_MAX_DIMENSION: usize = 8192;
+pub const DEFAULT_NORMALIZED_IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageNormalizationPolicy {
+    pub max_pixels: usize,
+    pub max_dimension: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for ImageNormalizationPolicy {
+    fn default() -> Self {
+        Self {
+            max_pixels: DEFAULT_NORMALIZED_IMAGE_MAX_PIXELS,
+            max_dimension: DEFAULT_NORMALIZED_IMAGE_MAX_DIMENSION,
+            max_bytes: DEFAULT_NORMALIZED_IMAGE_MAX_BYTES,
+        }
+    }
+}
+
+/// Returns whether a validated image already fits the stored normalized target without re-encoding.
+pub fn can_pass_through_normalization(
+    media_type: &str,
+    bytes: usize,
+    width: usize,
+    height: usize,
+    policy: &ImageNormalizationPolicy,
+) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) && bytes <= policy.max_bytes
+        && width > 0
+        && height > 0
+        && width.saturating_mul(height) <= policy.max_pixels
+        && width.max(height) <= policy.max_dimension
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +86,33 @@ pub struct StagedUpload {
 /// Content-addressed local attachment store (`ctx.attachments`).
 pub struct AttachmentStore {
     root: PathBuf,
+}
+
+/// Optional callback validating the leading bytes of an uploaded stream before staging completes.
+pub type PrefixInspector = dyn Fn(&[u8]) -> anyhow::Result<()> + Send + Sync;
+
+/// Guard deleting an uncommitted temporary blob file when dropped.
+pub struct TempBlobGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempBlobGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn defuse(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempBlobGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl AttachmentStore {
@@ -122,6 +192,141 @@ impl AttachmentStore {
         Ok(att_ref)
     }
 
+    /// Stream chunks to an uncommitted temporary file while computing incremental SHA-256.
+    /// The returned `TempBlobGuard` removes the temp file automatically if dropped before commit.
+    pub async fn stream_to_temp_with_digest<S, B, E>(
+        &self,
+        mut stream: S,
+        max_bytes: Option<usize>,
+        require_non_empty: bool,
+        inspect_prefix: Option<&PrefixInspector>,
+    ) -> anyhow::Result<(TempBlobGuard, String, usize)>
+    where
+        S: Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Display,
+    {
+        let blobs_dir = self.root.join("blobs");
+        tokio::fs::create_dir_all(&blobs_dir).await?;
+        let tmp_path = blobs_dir.join(format!(".tmp-{}", random_uuid()));
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let guard = TempBlobGuard {
+            path: tmp_path,
+            active: true,
+        };
+
+        let mut hasher = Sha256::new();
+        let mut total_bytes: usize = 0;
+        let mut prefix_buf = Vec::with_capacity(64);
+        let mut prefix_checked = false;
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| anyhow::anyhow!("stream read failed: {e}"))?;
+            let bytes = chunk.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            let next_total = total_bytes
+                .checked_add(bytes.len())
+                .ok_or_else(|| anyhow::anyhow!("uploaded attachment size overflow"))?;
+            if let Some(cap) = max_bytes
+                && next_total > cap
+            {
+                anyhow::bail!("uploaded attachment exceeds the {cap}-byte size limit");
+            }
+            if prefix_buf.len() < 64 {
+                let take = (64 - prefix_buf.len()).min(bytes.len());
+                prefix_buf.extend_from_slice(&bytes[..take]);
+            }
+            if !prefix_checked
+                && prefix_buf.len() >= 16
+                && let Some(check) = inspect_prefix
+            {
+                check(&prefix_buf)?;
+                prefix_checked = true;
+            }
+            hasher.update(bytes);
+            file.write_all(bytes).await?;
+            total_bytes = next_total;
+        }
+
+        if require_non_empty && total_bytes == 0 {
+            anyhow::bail!("uploaded attachment must not be empty");
+        }
+        if !prefix_checked
+            && let Some(check) = inspect_prefix
+        {
+            check(&prefix_buf)?;
+        }
+
+        file.flush().await?;
+        drop(file);
+        let digest = format!("{:x}", hasher.finalize());
+        Ok((guard, digest, total_bytes))
+    }
+
+    /// Commit a validated temporary blob to `<root>/blobs/<sha256>` and write its metadata JSON.
+    pub async fn commit_temp_blob(
+        &self,
+        guard: TempBlobGuard,
+        kind: &str,
+        digest: &str,
+        byte_len: usize,
+        media_type: &str,
+        name: Option<&str>,
+    ) -> anyhow::Result<AttachmentRef> {
+        let blobs_dir = self.root.join("blobs");
+        let meta_dir = self.root.join("meta");
+        tokio::fs::create_dir_all(&meta_dir).await?;
+        let blob_path = blobs_dir.join(digest);
+        if !blob_path.exists() {
+            match tokio::fs::rename(guard.path(), &blob_path).await {
+                Ok(()) => guard.defuse(),
+                Err(_) if blob_path.exists() => drop(guard),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop(guard);
+        }
+        let att_ref = AttachmentRef {
+            id: digest.to_string(),
+            kind: kind.to_string(),
+            sha256: digest.to_string(),
+            bytes: byte_len,
+            media_type: media_type.to_string(),
+            name: name.map(ToString::to_string),
+            path: blob_path.to_string_lossy().into_owned(),
+        };
+        let meta_path = meta_dir.join(format!("{digest}.json"));
+        if !meta_path.exists() {
+            let meta_bytes = serde_json::to_vec_pretty(&att_ref)?;
+            tokio::task::spawn_blocking(move || atomic_write_bytes(&meta_path, &meta_bytes))
+                .await??;
+        }
+        Ok(att_ref)
+    }
+
+    /// Stream an arbitrary-size file blob directly to content-addressed disk storage.
+    pub async fn save_file_stream<S, B, E>(
+        &self,
+        stream: S,
+        media_type: Option<&str>,
+        name: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> anyhow::Result<AttachmentRef>
+    where
+        S: Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Display,
+    {
+        let (guard, digest, total_bytes) = self
+            .stream_to_temp_with_digest(stream, max_bytes, false, None)
+            .await?;
+        let mime = media_type.unwrap_or("application/octet-stream");
+        self.commit_temp_blob(guard, "file", &digest, total_bytes, mime, name)
+            .await
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -141,6 +346,48 @@ impl FileUploadService {
         });
         ctx.provide_named("fileUploads", Arc::clone(&svc));
         svc
+    }
+
+    pub fn attachments(&self) -> &Arc<AttachmentStore> {
+        &self.attachments
+    }
+
+    pub fn stage_attachment_ref(
+        &self,
+        session_id: &SessionId,
+        att: AttachmentRef,
+    ) -> StagedUpload {
+        let receipt_id = format!("rcpt-{}", random_uuid());
+        let upload = StagedUpload {
+            receipt_id: receipt_id.clone(),
+            attachment: att,
+        };
+        self.staged
+            .write()
+            .entry(session_id.clone())
+            .or_default()
+            .insert(receipt_id, upload.clone());
+        upload
+    }
+
+    pub async fn stage_file_stream<S, B, E>(
+        &self,
+        session_id: &SessionId,
+        stream: S,
+        media_type: Option<&str>,
+        name: Option<&str>,
+        max_bytes: Option<usize>,
+    ) -> anyhow::Result<StagedUpload>
+    where
+        S: Stream<Item = Result<B, E>> + Unpin,
+        B: AsRef<[u8]>,
+        E: std::fmt::Display,
+    {
+        let att = self
+            .attachments
+            .save_file_stream(stream, media_type, name, max_bytes)
+            .await?;
+        Ok(self.stage_attachment_ref(session_id, att))
     }
 
     pub fn upload_bytes(
@@ -277,7 +524,7 @@ impl FileUploadService {
     }
 }
 
-fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
     }

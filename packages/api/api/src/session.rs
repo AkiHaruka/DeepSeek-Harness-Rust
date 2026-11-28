@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dsh_agent::{
     AgentAssistantStreamEvent, AgentDefaultModelService, AgentErrorEvent, AgentRegistry,
@@ -9,12 +10,14 @@ use dsh_agent::{
 use dsh_context::{fold_session_todos, PlanModeController};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_gateway::RpcFailure;
+use dsh_host::OpenInAppService;
 use dsh_llm::{create_user_message, ContentBlock, LlmRuntime, MessageSource};
-use dsh_sandbox::WorkingDirectoryService;
+use dsh_sandbox::{lexical_normalize, WorkingDirectoryService};
 use dsh_session::{
     Session, SessionCreatedEvent, SessionEventData, SessionEventNotification, SessionHeader,
     SessionHeaderMeta, SessionStore,
 };
+use dsh_session_projection::{ProjectionChangeNotification, SessionProjectionRegistry};
 use dsh_storage::{SessionProjectionCacheService, StorageJsonService, WorkspaceRegistryService};
 use dsh_util::{random_uuid, SessionId, SessionSeq};
 use parking_lot::RwLock;
@@ -52,10 +55,43 @@ enum SessionStreamPayload {
     },
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
+struct SessionReadRecord {
+    completed_turn: u64,
+    failed: bool,
+    read_turn: u64,
+    manual_unread: bool,
+}
+
+impl SessionReadRecord {
+    fn view(&self, session_id: &str) -> Value {
+        json!({
+            "sessionId": session_id,
+            "completedTurn": self.completed_turn,
+            "failed": self.failed,
+            "readTurn": self.read_turn,
+            "manualUnread": self.manual_unread,
+        })
+    }
+}
+
 struct SessionControllerState {
     selected_models: RwLock<HashMap<SessionId, ModelSelection>>,
     browser_streams: BrowserStreams,
+    read_statuses: RwLock<HashMap<String, SessionReadRecord>>,
+    status_tx: broadcast::Sender<Value>,
+}
+
+impl Default for SessionControllerState {
+    fn default() -> Self {
+        let (status_tx, _) = broadcast::channel(256);
+        Self {
+            selected_models: RwLock::new(HashMap::new()),
+            browser_streams: BrowserStreams::default(),
+            read_statuses: RwLock::new(HashMap::new()),
+            status_tx,
+        }
+    }
 }
 
 pub(crate) fn serialize_stream_frame(frame: &AssistantStreamFrame) -> Value {
@@ -398,8 +434,16 @@ impl Plugin for SessionControllerPlugin {
             {
                 let gw = Arc::clone(&gateway);
                 let tx = stream_tx.clone();
+                let st_ev = Arc::clone(&state);
                 let d = ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
                     let sid = ev.session.id().as_str().to_string();
+                    if matches!(ev.event.payload, SessionEventData::TurnEnd { .. }) {
+                        let mut guard = st_ev.read_statuses.write();
+                        let rec = guard.entry(sid.clone()).or_default();
+                        rec.completed_turn = ev.session.last_turn_number();
+                        let view = rec.view(&sid);
+                        let _ = st_ev.status_tx.send(json!({ "type": "changed", "state": view }));
+                    }
                     if !has_central_remotes {
                         gw.emit_remote_event(
                             "session/event",
@@ -1218,6 +1262,569 @@ impl Plugin for SessionControllerPlugin {
                         })?;
                         let resolved = uq.answer(&id, answers);
                         Ok(json!({ "questionId": id, "resolved": resolved }))
+                    })
+                });
+            }
+
+            // session/control stream (baseline + live projection frames)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_stream("session/control", move |_params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
+                            &ctx_c,
+                            "remoteAccess",
+                        );
+                        let proj_reg = get_service::<SessionProjectionRegistry>(
+                            &ctx_c,
+                            "sessionProjections",
+                        );
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                        let ra_c = ra.clone();
+                        let disposer = ctx_c.on_emit(
+                            "session-projection/changed",
+                            move |n: &ProjectionChangeNotification| {
+                                let sid = n.session_id.as_str();
+                                if let Some(ref access) = ra_c
+                                    && !access.allows(&dsh_gateway::RemoteAccessResource::Session {
+                                        id: sid.to_string(),
+                                    })
+                                {
+                                    return;
+                                }
+                                let _ = tx.send(json!({
+                                    "type": "projection",
+                                    "sessionId": sid,
+                                    "seq": n.seq,
+                                    "changes": { n.key.clone(): n.value.clone() },
+                                }));
+                            },
+                        );
+
+                        let mut projections = serde_json::Map::new();
+                        for sess in store.list() {
+                            let sid = sess.id().as_str().to_string();
+                            if let Some(ref access) = ra
+                                && !access.allows(&dsh_gateway::RemoteAccessResource::Session {
+                                    id: sid.clone(),
+                                })
+                            {
+                                continue;
+                            }
+                            let block = if let Some(ref reg) = proj_reg {
+                                let snap = reg.snapshot(&sess, None);
+                                json!({ "asOfSeq": snap.as_of_seq, "values": snap.values })
+                            } else {
+                                json!({ "asOfSeq": sess.seq(), "values": {} })
+                            };
+                            projections.insert(sid, block);
+                        }
+                        if out_tx
+                            .send(json!({
+                                "type": "baseline",
+                                "value": { "projections": projections },
+                            }))
+                            .is_err()
+                        {
+                            disposer.dispose();
+                            return Ok(());
+                        }
+
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Some(frame) => {
+                                            if out_tx.send(frame).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        disposer.dispose();
+                        Ok(())
+                    })
+                });
+            }
+
+            // sessionStatus/follow & sessionStatus/mark
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_stream("sessionStatus/follow", move |_params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
+                            &ctx_c,
+                            "remoteAccess",
+                        );
+                        let mut rx = st.status_tx.subscribe();
+                        let items: Vec<Value> = st
+                            .read_statuses
+                            .read()
+                            .iter()
+                            .filter(|(sid, _)| {
+                                ra.as_ref().is_none_or(|a| {
+                                    a.allows(&dsh_gateway::RemoteAccessResource::Session {
+                                        id: (*sid).clone(),
+                                    })
+                                })
+                            })
+                            .map(|(sid, rec)| rec.view(sid))
+                            .collect();
+                        if out_tx
+                            .send(json!({ "type": "baseline", "items": items }))
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Ok(frame) => {
+                                            if out_tx.send(frame).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+            }
+
+            {
+                let st = Arc::clone(&state);
+                gateway.register_rpc("sessionStatus/mark", move |params| {
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let args = params.get("args").and_then(|v| v.as_array());
+                        let sid = params
+                            .get("sessionId")
+                            .or_else(|| args.and_then(|a| a.first()))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                RpcFailure::new("invalid_params", "missing sessionId")
+                            })?
+                            .to_string();
+                        let action = params
+                            .get("action")
+                            .or_else(|| args.and_then(|a| a.get(1)))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("read");
+                        let view = {
+                            let mut guard = st.read_statuses.write();
+                            let rec = guard.entry(sid.clone()).or_default();
+                            if action == "unread" {
+                                rec.manual_unread = true;
+                            } else {
+                                rec.manual_unread = false;
+                                rec.read_turn = rec.completed_turn;
+                            }
+                            rec.view(&sid)
+                        };
+                        let _ = st
+                            .status_tx
+                            .send(json!({ "type": "changed", "state": view }));
+                        Ok(Value::Null)
+                    })
+                });
+            }
+
+            // Peripheral session/* endpoints aligned with @deepseek-ai/dsh-api-session-controller
+            {
+                gateway.register_rpc("session/initializeDefaultModel", move |_| {
+                    Box::pin(async move { Ok(Value::Null) })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/canOpenWorkspacePath", move |_| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let has_opener =
+                            get_service::<OpenInAppService>(&ctx_c, "openInApp").is_some();
+                        Ok(Value::Bool(
+                            has_opener
+                                || cfg!(any(
+                                    target_os = "windows",
+                                    target_os = "macos",
+                                    target_os = "linux"
+                                )),
+                        ))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/openWorkspacePath", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let raw_path = params
+                            .get("path")
+                            .or_else(|| params.pointer("/request/path"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                RpcFailure::new(
+                                    "gateway/bad-request",
+                                    "A non-empty file path is required",
+                                )
+                            })?;
+                        let root = get_service::<WorkingDirectoryService>(&ctx_c, "workingDirectory")
+                            .map(|w| w.fallback_root())
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                        let norm = lexical_normalize(Path::new(raw_path));
+                        if norm.as_os_str().is_empty() || !norm.exists() {
+                            return Err(RpcFailure::new(
+                                "gateway/bad-request",
+                                "Path has no verified Host path",
+                            ));
+                        }
+                        let _ = root;
+                        Ok(json!({ "opened": false }))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/workspacePathApplications", move |_| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let apps: Vec<Value> = get_service::<OpenInAppService>(&ctx_c, "openInApp")
+                            .map(|svc| {
+                                svc.probe_all()
+                                    .into_iter()
+                                    .map(|(id, app)| {
+                                        json!({
+                                            "id": id,
+                                            "name": app.label,
+                                            "label": app.label,
+                                            "command": app.command,
+                                            "available": true,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(Value::Array(apps))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/updateQueue", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let _ = resolve_session(&store, &sid).await?;
+                        Ok(json!({ "sessionId": sid.as_str(), "queue": [] }))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/wait", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        let timeout_ms = params
+                            .get("timeoutMs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(5_000)
+                            .min(30_000);
+                        let agent_opt = get_service::<AgentRegistry>(&ctx_c, "agents")
+                            .and_then(|agents| agents.get(&sid));
+                        let reason = if let Some(agent) = agent_opt {
+                            if tokio::time::timeout(Duration::from_millis(timeout_ms), agent.when_idle())
+                                .await
+                                .is_ok()
+                            {
+                                "idle"
+                            } else {
+                                "timeout"
+                            }
+                        } else {
+                            "idle"
+                        };
+                        let titles = load_titles(&ctx_c);
+                        let state_val = session_summary_json(&session, &st, &ctx_c, &titles);
+                        let (records, has_more) = log_page(&session.snapshot_events(), &params);
+                        Ok(json!({
+                            "reason": reason,
+                            "state": {
+                                "cursor": session.seq(),
+                                "active": false,
+                                "running": state_val.get("status").and_then(|v| v.as_str()) == Some("running"),
+                                "queue": [],
+                                "pendingInput": [],
+                                "summary": state_val,
+                            },
+                            "output": {
+                                "records": records,
+                                "hasMore": has_more,
+                            },
+                        }))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                let tx = stream_tx.clone();
+                gateway.register_stream("session/observeEvent", move |params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    let mut rx = tx.subscribe();
+                    Box::pin(async move {
+                        let sid_str = crate::web_timeline::session_id(&params)?;
+                        let sid = SessionId::new(sid_str.clone());
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        if out_tx
+                            .send(json!({ "type": "ready", "seq": session.seq() }))
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Ok(SessionStreamPayload::Event { session_id, event }) if session_id == sid_str => {
+                                            if out_tx.send(json!({ "type": "event", "event": event })).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_stream(
+                    "session/observeProjections",
+                    move |params, out_tx, cancel| {
+                        let ctx_c = ctx_c.clone();
+                        Box::pin(async move {
+                            let sid_str = crate::web_timeline::session_id(&params)?;
+                            let sid = SessionId::new(sid_str.clone());
+                            let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                                .ok_or_else(|| {
+                                    RpcFailure::new("unavailable", "sessions not mounted")
+                                })?;
+                            let session = resolve_session(&store, &sid).await?;
+                            let proj_reg = get_service::<SessionProjectionRegistry>(
+                                &ctx_c,
+                                "sessionProjections",
+                            );
+                            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                            let target_sid = sid_str.clone();
+                            let disposer = ctx_c.on_emit(
+                                "session-projection/changed",
+                                move |n: &ProjectionChangeNotification| {
+                                    if n.session_id.as_str() == target_sid {
+                                        let _ = tx.send(json!({
+                                            "type": "projection",
+                                            "sessionId": target_sid,
+                                            "seq": n.seq,
+                                            "changes": { n.key.clone(): n.value.clone() },
+                                        }));
+                                    }
+                                },
+                            );
+                            let baseline = if let Some(ref reg) = proj_reg {
+                                let snap = reg.snapshot(&session, None);
+                                json!({ "type": "baseline", "asOfSeq": snap.as_of_seq, "values": snap.values })
+                            } else {
+                                json!({ "type": "baseline", "asOfSeq": session.seq(), "values": {} })
+                            };
+                            if out_tx.send(baseline).is_err() {
+                                disposer.dispose();
+                                return Ok(());
+                            }
+                            loop {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    msg = rx.recv() => {
+                                        match msg {
+                                            Some(frame) => {
+                                                if out_tx.send(frame).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            None => break,
+                                        }
+                                    }
+                                }
+                            }
+                            disposer.dispose();
+                            Ok(())
+                        })
+                    },
+                );
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                let tx = stream_tx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_stream("session/observeState", move |params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    let mut rx = tx.subscribe();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let sid_str = crate::web_timeline::session_id(&params)?;
+                        let sid = SessionId::new(sid_str.clone());
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        let state_payload = |sess: &Session, status_override: Option<AgentStatus>| {
+                            let titles = load_titles(&ctx_c);
+                            let summary = session_summary_json(sess, &st, &ctx_c, &titles);
+                            let running = status_override
+                                .map(|s| s != AgentStatus::Idle)
+                                .unwrap_or_else(|| {
+                                    summary.get("status").and_then(|v| v.as_str())
+                                        == Some("running")
+                                });
+                            json!({
+                                "cursor": sess.seq(),
+                                "active": true,
+                                "running": running,
+                                "queue": [],
+                                "pendingInput": [],
+                            })
+                        };
+                        if out_tx.send(state_payload(&session, None)).is_err() {
+                            return Ok(());
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Ok(SessionStreamPayload::Status { session_id, status }) if session_id == sid_str => {
+                                            if out_tx.send(state_payload(&session, Some(status))).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(SessionStreamPayload::Event { session_id, .. }) if session_id == sid_str => {
+                                            if out_tx.send(state_payload(&session, None)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("sessionReferenceResolver/candidates", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let query = params
+                            .get("query")
+                            .or_else(|| params.get("args").and_then(|a| a.get(0)))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_lowercase();
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
+                            &ctx_c,
+                            "remoteAccess",
+                        );
+                        let titles = load_titles(&ctx_c);
+                        let mut seen = HashSet::new();
+                        let mut items = Vec::new();
+                        for s in store.list() {
+                            seen.insert(s.id().as_str().to_string());
+                            let summary = session_summary_json(&s, &st, &ctx_c, &titles);
+                            if session_summary_allowed(ra.as_deref(), &summary) {
+                                items.push(summary);
+                            }
+                        }
+                        if let Ok(headers) = store.list_persisted_headers().await {
+                            for hdr in headers {
+                                if seen.insert(hdr.id.as_str().to_string()) {
+                                    let summary = cold_header_summary_json(&hdr, &ctx_c, &titles);
+                                    if session_summary_allowed(ra.as_deref(), &summary) {
+                                        items.push(summary);
+                                    }
+                                }
+                            }
+                        }
+                        let filtered: Vec<Value> = items
+                            .into_iter()
+                            .filter(|v| {
+                                if query.is_empty() {
+                                    return true;
+                                }
+                                let title = v
+                                    .get("title")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let id = v
+                                    .get("sessionId")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                title.contains(&query) || id.contains(&query)
+                            })
+                            .take(20)
+                            .collect();
+                        Ok(Value::Array(filtered))
                     })
                 });
             }

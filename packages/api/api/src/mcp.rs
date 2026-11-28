@@ -1,9 +1,23 @@
+use std::time::Duration;
+
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_gateway::RpcFailure;
 use dsh_mcp::McpManagerService;
 use serde_json::{Value, json};
 
-use crate::{get_service, require_gateway, require_str};
+use crate::{get_service, require_gateway};
+
+fn extract_name_param(params: &Value) -> Result<String, RpcFailure> {
+    params
+        .get("name")
+        .or_else(|| params.get("args").and_then(|a| a.get(0)))
+        .or_else(|| params.as_array().and_then(|a| a.first()))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| RpcFailure::new("invalid_params", "missing non-empty server name"))
+}
 
 pub struct McpControllerPlugin;
 
@@ -40,7 +54,7 @@ impl Plugin for McpControllerPlugin {
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
                             .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
-                        let name = require_str(&params, "name")?;
+                        let name = extract_name_param(&params)?;
                         let server = mgr
                             .reconnect_server(&name)
                             .await
@@ -57,12 +71,85 @@ impl Plugin for McpControllerPlugin {
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
                             .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
-                        let name = require_str(&params, "name")?;
+                        let name = extract_name_param(&params)?;
                         let tools = mgr
                             .load_server_tools(&name)
                             .await
                             .map_err(|e| RpcFailure::new("mcp_load_failed", e.to_string()))?;
                         Ok(json!({ "tools": tools }))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("mcpManager/restart", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                        let name = extract_name_param(&params)?;
+                        let _ = mgr
+                            .reconnect_server(&name)
+                            .await
+                            .map_err(|e| RpcFailure::new("mcp_reconnect_failed", e.to_string()))?;
+                        Ok(Value::Null)
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("mcpManager/probe", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                        let name = extract_name_param(&params)?;
+                        let server = mgr
+                            .reconnect_server(&name)
+                            .await
+                            .map_err(|e| RpcFailure::new("mcp_probe_failed", e.to_string()))?;
+                        let tools = mgr.load_server_tools(&name).await.unwrap_or_default();
+                        Ok(json!({
+                            "ok": true,
+                            "name": name,
+                            "server": server,
+                            "tools": tools,
+                        }))
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_stream("mcpManager/watch", move |_params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                        let mut last = serde_json::to_value(mgr.list_servers().await)
+                            .unwrap_or_else(|_| json!([]));
+                        if out_tx.send(last.clone()).is_err() {
+                            return Ok(());
+                        }
+                        let mut interval = tokio::time::interval(Duration::from_millis(500));
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = interval.tick() => {
+                                    let next = serde_json::to_value(mgr.list_servers().await)
+                                        .unwrap_or_else(|_| json!([]));
+                                    if next != last {
+                                        last = next.clone();
+                                        if out_tx.send(next).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
                     })
                 });
             }

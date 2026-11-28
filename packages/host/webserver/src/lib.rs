@@ -40,6 +40,7 @@ pub use remote_access::{
 };
 pub use rpc::{
     ClientRequest, HttpEndpointContext, HttpEndpointHandlerFn, RpcFailure, ServerResponse,
+    StreamingHttpEndpointContext,
     TypertGatewayService,
 };
 pub use static_files::{ClientPackagesIndex, WebBootGraph, scan_client_packages};
@@ -182,7 +183,12 @@ pub async fn start_webserver(
         .route("/api/file-upload", post(handle_file_upload_route))
         .route("/api/session.export", get(handle_session_export_route))
         .route("/api/session.markdown", get(handle_session_markdown_route))
-        .route("/api/{*endpoint}", get(handle_api_get).post(handle_api_rpc))
+        .route(
+            "/api/{*endpoint}",
+            get(handle_api_get)
+                .post(handle_api_rpc)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route("/plugins/{*rest}", get(handle_plugin_asset))
         .route("/plugins/", get(handle_plugin_batch))
         .route("/", get(handle_root))
@@ -440,7 +446,7 @@ async fn handle_api_rpc(
     headers: HeaderMap,
     uri: Uri,
     AxumPath(endpoint): AxumPath<String>,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
@@ -450,6 +456,32 @@ async fn handle_api_rpc(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let full_path = format!("/api/{endpoint}");
+    if let Some(ep_handler) = st
+        .gateway
+        .match_streaming_http_endpoint(&Method::POST, &full_path)
+    {
+        let ep_ctx = StreamingHttpEndpointContext {
+            principal: principal.clone(),
+            method: Method::POST,
+            path: full_path,
+            query,
+            headers,
+            body,
+        };
+        return remote_access::with_invocation(principal, endpoint, ep_handler(ep_ctx)).await;
+    }
+
+    let body = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(json!({ "ok": false, "error": "request body exceeds 64 MiB limit" })),
+            )
+                .into_response();
+        }
+    };
+
     if let Some(ep_handler) = st.gateway.match_http_endpoint(&Method::POST, &full_path) {
         let ep_ctx = HttpEndpointContext {
             principal: principal.clone(),

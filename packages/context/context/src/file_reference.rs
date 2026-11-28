@@ -245,23 +245,27 @@ impl Plugin for FileReferenceLocalPlugin {
                 );
             }
             if let Some(gw) = ctx.get::<TypertGatewayService>() {
-                let s = Arc::clone(&svc);
-                gw.register_rpc("fileReference/list", move |payload| {
-                    let s = Arc::clone(&s);
-                    Box::pin(async move {
-                        let query = payload
-                            .get("query")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let sid = payload.get("sessionId").and_then(|v| v.as_str());
-                        let root = s.resolve_root(sid);
-                        let items = tokio::task::spawn_blocking(move || s.list(&root, &query))
-                            .await
-                            .map_err(|e| RpcFailure::new("fileReference/join-failed", e.to_string()))?;
-                        Ok(json!({ "candidates": items }))
-                    })
-                });
+                for endpoint in ["fileReference/list", "fileReferences/list"] {
+                    let s = Arc::clone(&svc);
+                    gw.register_rpc(endpoint, move |payload| {
+                        let s = Arc::clone(&s);
+                        Box::pin(async move {
+                            let query = payload
+                                .get("query")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let sid = payload.get("sessionId").and_then(|v| v.as_str());
+                            let root = s.resolve_root(sid);
+                            let items = tokio::task::spawn_blocking(move || s.list(&root, &query))
+                                .await
+                                .map_err(|e| {
+                                    RpcFailure::new("fileReference/join-failed", e.to_string())
+                                })?;
+                            Ok(json!({ "candidates": items }))
+                        })
+                    });
+                }
             }
             Ok(())
         })

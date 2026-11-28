@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
@@ -458,6 +458,85 @@ impl Plugin for WorkspaceFilesPlugin {
                 });
             }
 
+            // workspaceFiles/search (aligned with @deepseek-ai/dsh-api-workspace-files)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("workspaceFiles/search", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let args = params
+                            .get("args")
+                            .and_then(|v| v.as_array())
+                            .or_else(|| params.as_array());
+                        let scope_val = args
+                            .and_then(|a| a.first())
+                            .or_else(|| params.get("workspaceFileScope"))
+                            .unwrap_or(&params);
+                        let req_val = args.and_then(|a| a.get(1)).unwrap_or(&params);
+
+                        let ws_id = scope_val
+                            .get("workspaceId")
+                            .or_else(|| params.get("workspaceId"))
+                            .and_then(|v| v.as_str());
+                        if let Some(_denied) = check_workspace_access(&ctx_c, ws_id) {
+                            return Err(RpcFailure::new(
+                                "remote-access/denied",
+                                "workspace access denied",
+                            ));
+                        }
+                        let root = if let Some(wr) =
+                            scope_val.get("workspaceRoot").and_then(|v| v.as_str())
+                        {
+                            lexical_normalize(Path::new(wr))
+                        } else {
+                            resolve_workspace_root(&ctx_c, scope_val)?
+                        };
+                        let raw_query = req_val
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if raw_query.is_empty() {
+                            return Err(RpcFailure::new(
+                                "gateway/bad-request",
+                                "search query must not be empty",
+                            ));
+                        }
+                        let include_hidden = req_val
+                            .get("includeHidden")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let respect_ignore = req_val
+                            .get("respectIgnore")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let excluded: Vec<String> = req_val
+                            .get("excludedPaths")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.replace('\\', "/")))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let search_res = tokio::task::spawn_blocking(move || {
+                            search_workspace_files(
+                                &root,
+                                &raw_query,
+                                &excluded,
+                                include_hidden,
+                                respect_ignore,
+                            )
+                        })
+                        .await
+                        .map_err(|e| RpcFailure::new("gateway/internal", e.to_string()))?;
+                        Ok(search_res)
+                    })
+                });
+            }
+
             // HTTP binary streaming download with Range support (no 256 KiB cap)
             {
                 let ctx_c = ctx.clone();
@@ -638,4 +717,105 @@ impl Plugin for WorkspaceFilesPlugin {
             Ok(())
         })
     }
+}
+
+fn search_workspace_files(
+    root: &Path,
+    query: &str,
+    excluded: &[String],
+    include_hidden: bool,
+    respect_ignore: bool,
+) -> Value {
+    const MAX_MATCHES: usize = 200;
+    const MAX_SCANNED_FILES: usize = 50_000;
+    let q_lower = query.to_ascii_lowercase();
+    let match_full_path = q_lower.contains('/');
+    let walk_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut builder = ignore::WalkBuilder::new(&walk_root);
+    builder
+        .hidden(!include_hidden)
+        .git_ignore(respect_ignore)
+        .git_global(respect_ignore)
+        .git_exclude(respect_ignore)
+        .ignore(respect_ignore);
+    let mut scanned = 0usize;
+    let mut incomplete = false;
+    let mut file_hits: BTreeSet<String> = BTreeSet::new();
+    let mut dir_hits: BTreeSet<String> = BTreeSet::new();
+
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else {
+            incomplete = true;
+            continue;
+        };
+        let path = entry.path();
+        if path == walk_root || path == root {
+            continue;
+        }
+        let Ok(rel_os) = path.strip_prefix(&walk_root).or_else(|_| path.strip_prefix(root)) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        if rel == ".git" || rel.starts_with(".git/") {
+            continue;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        if excluded.iter().any(|ex| {
+            let ex = ex.trim_matches('/');
+            if ex.contains('/') {
+                rel == ex || rel.starts_with(&format!("{ex}/"))
+            } else {
+                name == ex
+            }
+        }) {
+            continue;
+        }
+        scanned += 1;
+        if scanned > MAX_SCANNED_FILES {
+            incomplete = true;
+            break;
+        }
+        let hay = if match_full_path {
+            rel.to_ascii_lowercase()
+        } else {
+            name.to_ascii_lowercase()
+        };
+        if hay.contains(&q_lower) {
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            if is_dir {
+                dir_hits.insert(rel);
+            } else {
+                file_hits.insert(rel.clone());
+                let mut cur = rel.as_str();
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    dir_hits.insert(parent.to_string());
+                    cur = parent;
+                }
+            }
+        }
+    }
+
+    let mut all: Vec<(usize, String, &'static str)> = Vec::new();
+    for d in dir_hits {
+        let depth = d.matches('/').count();
+        all.push((depth, d, "directory"));
+    }
+    for f in file_hits {
+        let depth = f.matches('/').count();
+        all.push((depth, f, "file"));
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let truncated = all.len() > MAX_MATCHES;
+    if truncated {
+        all.truncate(MAX_MATCHES);
+    }
+    let matches: Vec<Value> = all
+        .into_iter()
+        .map(|(_, path, kind)| json!({ "path": path, "kind": kind }))
+        .collect();
+    json!({
+        "matches": matches,
+        "truncated": truncated,
+        "incomplete": incomplete,
+    })
 }

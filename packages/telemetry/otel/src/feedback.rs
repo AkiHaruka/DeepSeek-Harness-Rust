@@ -129,16 +129,20 @@ impl Plugin for CommandFeedbackPlugin {
         Box::pin(async move {
             let svc = SessionFeedbackService::new(ctx);
             if let Some(gw) = ctx.get::<TypertGatewayService>() {
-                let s = Arc::clone(&svc);
-                gw.register_rpc("feedback/record", move |payload| {
-                    let s = Arc::clone(&s);
-                    Box::pin(async move {
-                        let req: SessionFeedbackRecordRequest = serde_json::from_value(payload)
-                            .map_err(|e| RpcFailure::new("feedback/invalid-params", e.to_string()))?;
-                        s.record(req)
-                            .map_err(|e| RpcFailure::new("feedback/invalid-category", e))
-                    })
-                });
+                for endpoint in ["feedback/record", "sessionFeedback/record"] {
+                    let s = Arc::clone(&svc);
+                    gw.register_rpc(endpoint, move |payload| {
+                        let s = Arc::clone(&s);
+                        Box::pin(async move {
+                            let req: SessionFeedbackRecordRequest = serde_json::from_value(payload)
+                                .map_err(|e| {
+                                    RpcFailure::new("feedback/invalid-params", e.to_string())
+                                })?;
+                            s.record(req)
+                                .map_err(|e| RpcFailure::new("feedback/invalid-category", e))
+                        })
+                    });
+                }
             }
 
             let cmds = ctx

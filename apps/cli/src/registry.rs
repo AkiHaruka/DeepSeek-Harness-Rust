@@ -7,7 +7,7 @@ use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin, SessionCheckpointPolicyPlu
 use dsh_api::{
     ApiRemotesPlugin, CredentialsControllerPlugin, JobControllerPlugin, McpControllerPlugin,
     ScheduleControllerPlugin, SessionControllerPlugin, SessionExportControllerPlugin,
-    SettingsControllerPlugin, TerminalControllerPlugin, UploadControllerPlugin,
+    SettingsControllerPlugin, TerminalControllerPlugin, UploadControllerPlugin, WebPeripheralsPlugin,
     WorkspaceControllerPlugin, WorkspaceFilesPlugin,
 };
 use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
@@ -300,6 +300,7 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(PluginRuntimePlugin));
     registry.register(Arc::new(RemoteAccessPlugin));
     registry.register(Arc::new(ApiRemotesPlugin));
+    registry.register(Arc::new(WebPeripheralsPlugin));
     registry.register(Arc::new(OpenInAppPlugin));
     registry.register(Arc::new(DirectoryPickerPlugin));
     registry.register(Arc::new(PluginInventoryPlugin));

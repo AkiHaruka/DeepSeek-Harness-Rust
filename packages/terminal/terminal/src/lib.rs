@@ -40,6 +40,8 @@ pub struct CreateTerminalOptions {
 pub struct TerminalInfo {
     pub id: String,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub cwd: String,
     pub shell: String,
     pub cols: u16,
@@ -144,6 +146,7 @@ impl TerminalSessionService {
         let info = TerminalInfo {
             id: id.clone(),
             session_id: opts.session_id,
+            title: None,
             cwd: cwd.to_string_lossy().into_owned(),
             shell,
             cols,
@@ -261,6 +264,20 @@ impl TerminalSessionService {
             .cloned()?;
         let info = entry.info.lock().ok()?.clone();
         Some(info)
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> anyhow::Result<TerminalInfo> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 120 {
+            anyhow::bail!("terminal title must be non-empty and at most 120 characters");
+        }
+        let guard = self.entries.lock().expect("terminal entries lock poisoned");
+        let entry = guard
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("terminal not found: {id}"))?;
+        let mut info = entry.info.lock().expect("terminal info lock poisoned");
+        info.title = Some(trimmed.to_string());
+        Ok(info.clone())
     }
 
     pub fn write(&self, id: &str, data: &str) -> anyhow::Result<()> {

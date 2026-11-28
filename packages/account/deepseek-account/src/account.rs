@@ -345,6 +345,31 @@ impl DeepSeekAccountService {
         Ok(())
     }
 
+    pub fn cancel_sign_in(&self) -> AccountView {
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            if let Some(ref mut att) = st.attempt {
+                att.phase = SignInPhase::Cancelled;
+                st.attempt = None;
+                changed = true;
+            }
+        }
+        let view = self.view();
+        if changed {
+            self.ctx.emit("deepseek-account/updated", &view);
+        }
+        view
+    }
+
+    pub fn has_running_tasks(&self) -> bool {
+        self.state.read().attempt.is_some()
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.state.read().grant.is_some()
+    }
+
     /// Issue an endpoint-scoped credential (`x-dsh-auth-token`) when the destination origin is trusted.
     pub fn resolve_request_credential(&self, endpoint: &str) -> Option<AccountRequestCredential> {
         let url = Url::parse(endpoint).ok()?;
@@ -473,18 +498,20 @@ impl Plugin for DeepSeekAccountPlugin {
             };
             let svc = DeepSeekAccountService::new(ctx, cfg)?;
             if let Some(gw) = ctx.get::<TypertGatewayService>() {
-                let s1 = Arc::clone(&svc);
-                gw.register_rpc("account/view", move |_| {
-                    let s1 = Arc::clone(&s1);
-                    Box::pin(async move { Ok(serde_json::to_value(s1.view()).unwrap_or(Value::Null)) })
-                });
+                for endpoint in ["account/view", "account/getState"] {
+                    let s1 = Arc::clone(&svc);
+                    gw.register_rpc(endpoint, move |_| {
+                        let s1 = Arc::clone(&s1);
+                        Box::pin(async move { Ok(serde_json::to_value(s1.view()).unwrap_or(Value::Null)) })
+                    });
+                }
                 let s2 = Arc::clone(&svc);
                 gw.register_rpc("account/signOut", move |_| {
                     let s2 = Arc::clone(&s2);
                     Box::pin(async move {
                         s2.sign_out()
                             .map_err(|e| RpcFailure::new("account/sign-out-failed", e.to_string()))?;
-                        Ok(json!({ "ok": true }))
+                        Ok(serde_json::to_value(s2.view()).unwrap_or_else(|_| json!({ "ok": true })))
                     })
                 });
                 let s3 = Arc::clone(&svc);
@@ -492,6 +519,20 @@ impl Plugin for DeepSeekAccountPlugin {
                     let s3 = Arc::clone(&s3);
                     Box::pin(async move {
                         let p = s3
+                            .fetch_profile()
+                            .await
+                            .map_err(|e| RpcFailure::new("account/profile-failed", e.to_string()))?;
+                        Ok(serde_json::to_value(p).unwrap_or(Value::Null))
+                    })
+                });
+                let s3b = Arc::clone(&svc);
+                gw.register_rpc("account/getProfile", move |_| {
+                    let s3b = Arc::clone(&s3b);
+                    Box::pin(async move {
+                        if !s3b.is_signed_in() {
+                            return Ok(Value::Null);
+                        }
+                        let p = s3b
                             .fetch_profile()
                             .await
                             .map_err(|e| RpcFailure::new("account/profile-failed", e.to_string()))?;
@@ -507,6 +548,127 @@ impl Plugin for DeepSeekAccountPlugin {
                             .await
                             .map_err(|e| RpcFailure::new("account/balance-failed", e.to_string()))?;
                         Ok(serde_json::to_value(b).unwrap_or(Value::Null))
+                    })
+                });
+                let s4b = Arc::clone(&svc);
+                gw.register_rpc("account/getBalance", move |_| {
+                    let s4b = Arc::clone(&s4b);
+                    Box::pin(async move {
+                        if !s4b.is_signed_in() {
+                            return Ok(Value::Null);
+                        }
+                        let b = s4b
+                            .fetch_balance()
+                            .await
+                            .map_err(|e| RpcFailure::new("account/balance-failed", e.to_string()))?;
+                        Ok(serde_json::to_value(b).unwrap_or(Value::Null))
+                    })
+                });
+                gw.register_rpc("account/getNotifications", move |_| {
+                    Box::pin(async move { Ok(Value::Null) })
+                });
+                gw.register_rpc("account/getNotificationContent", move |_| {
+                    Box::pin(async move { Ok(Value::Null) })
+                });
+                gw.register_rpc("account/reportNotificationEvent", move |_| {
+                    Box::pin(async move { Ok(json!(true)) })
+                });
+                let s5 = Arc::clone(&svc);
+                gw.register_rpc("account/startSignIn", move |params| {
+                    let s5 = Arc::clone(&s5);
+                    Box::pin(async move {
+                        let locale = params
+                            .get("locale")
+                            .or_else(|| {
+                                params
+                                    .get("args")
+                                    .and_then(|a| a.get(0))
+                                    .and_then(|c| c.get("locale"))
+                            })
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        let attempt = s5
+                            .start_sign_in(locale.as_deref())
+                            .await
+                            .map_err(|e| RpcFailure::new("account/sign-in-failed", e.to_string()))?;
+                        Ok(serde_json::to_value(attempt).unwrap_or(Value::Null))
+                    })
+                });
+                let s6 = Arc::clone(&svc);
+                gw.register_rpc("account/cancelSignIn", move |_| {
+                    let s6 = Arc::clone(&s6);
+                    Box::pin(async move {
+                        Ok(serde_json::to_value(s6.cancel_sign_in()).unwrap_or(Value::Null))
+                    })
+                });
+                let s7 = Arc::clone(&svc);
+                gw.register_rpc("account/hasRunningAccountTasks", move |_| {
+                    let s7 = Arc::clone(&s7);
+                    Box::pin(async move { Ok(json!(s7.has_running_tasks())) })
+                });
+
+                let ctx_w = ctx.clone();
+                let s_w = Arc::clone(&svc);
+                gw.register_stream("account/watch", move |_params, out_tx, cancel| {
+                    let ctx_w = ctx_w.clone();
+                    let s_w = Arc::clone(&s_w);
+                    Box::pin(async move {
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AccountView>();
+                        let disposer = ctx_w.on_emit("deepseek-account/updated", move |view: &AccountView| {
+                            let _ = tx.send(view.clone());
+                        });
+                        let _ = out_tx.send(json!({
+                            "type": "snapshot",
+                            "state": s_w.view(),
+                        }));
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Some(view) => {
+                                            if out_tx.send(json!({
+                                                "type": "snapshot",
+                                                "state": view,
+                                            })).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        disposer.dispose();
+                        Ok(())
+                    })
+                });
+
+                let ctx_e = ctx.clone();
+                gw.register_stream("account/watchExpiry", move |_params, out_tx, cancel| {
+                    let ctx_e = ctx_e.clone();
+                    Box::pin(async move {
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+                        let disposer = ctx_e.on_emit("deepseek-account/signed-out", move |_: &()| {
+                            let _ = tx.send(());
+                        });
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Some(()) => {
+                                            if out_tx.send(json!("session-expired")).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        disposer.dispose();
+                        Ok(())
                     })
                 });
             }

@@ -193,6 +193,8 @@ pub struct WorkspaceRecord {
     pub archived_session_ids: Vec<String>,
     #[serde(default)]
     pub pinned_session_ids: Vec<String>,
+    #[serde(default)]
+    pub session_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -293,6 +295,7 @@ impl WorkspaceRegistryService {
             updated_at: now,
             archived_session_ids: Vec::new(),
             pinned_session_ids: Vec::new(),
+            session_order: Vec::new(),
         };
         st.workspaces.insert(id.clone(), rec.clone());
         st.order.push(id);
@@ -411,6 +414,39 @@ impl WorkspaceRegistryService {
             }
         } else {
             rec.pinned_session_ids.retain(|s| s != session_id);
+        }
+        rec.updated_at = now_millis();
+        let cloned = rec.clone();
+        self.persist_and_notify(&st)?;
+        Ok(cloned)
+    }
+
+    pub fn insert_session_before(
+        &self,
+        ws_id: &str,
+        session_id: &str,
+        before_session_id: Option<&str>,
+    ) -> anyhow::Result<WorkspaceRecord> {
+        let mut st = self.state.write();
+        let rec = st
+            .workspaces
+            .get_mut(ws_id)
+            .ok_or_else(|| anyhow::anyhow!("workspace not found: {ws_id}"))?;
+        if let Some(target) = before_session_id
+            && target == session_id
+        {
+            anyhow::bail!("cannot insert session before itself: {session_id}");
+        }
+        rec.session_order.retain(|s| s != session_id);
+        if let Some(target) = before_session_id {
+            if let Some(pos) = rec.session_order.iter().position(|s| s == target) {
+                rec.session_order.insert(pos, session_id.to_string());
+            } else {
+                rec.session_order.push(session_id.to_string());
+                rec.session_order.push(target.to_string());
+            }
+        } else {
+            rec.session_order.push(session_id.to_string());
         }
         rec.updated_at = now_millis();
         let cloned = rec.clone();

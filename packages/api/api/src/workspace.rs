@@ -55,7 +55,18 @@ async fn workspace_snapshot(ctx: &Context, registry: &WorkspaceRegistryService, 
         let ids: BTreeSet<_> = sessions.iter().filter(|session| {
             session.cwd.as_deref() == Some(workspace.path.as_str()) && allows_session(session.id.as_str())
         }).map(|session| session.id.as_str().to_owned()).collect();
-        workspace_view(workspace, ids.into_iter().collect())
+        let mut ordered = Vec::new();
+        for sid in &workspace.session_order {
+            if ids.contains(sid) && !ordered.contains(sid) {
+                ordered.push(sid.clone());
+            }
+        }
+        for sid in ids {
+            if !ordered.contains(&sid) {
+                ordered.push(sid);
+            }
+        }
+        workspace_view(workspace, ordered)
     }).collect();
     let archived: BTreeSet<_> = workspaces.iter().flat_map(|workspace| workspace.archived_session_ids.iter())
         .filter(|id| allows_session(id)).collect();
@@ -193,6 +204,23 @@ impl Plugin for WorkspaceControllerPlugin {
                             .insert_before(&id, before_id)
                             .map_err(|e| RpcFailure::new("workspace_move_invalid", e.to_string()))?;
                         Ok(json!({ "workspaceIds": order }))
+                    })
+                });
+            }
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("workspace/insertSessionBefore", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let ws_id = require_workspace_id(&params)?;
+                        let sid = require_str(&params, "sessionId")?;
+                        let before_sid = params.get("beforeSessionId").and_then(|v| v.as_str());
+                        let reg = get_service::<WorkspaceRegistryService>(&ctx_c, "workspaceRegistry")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "workspaceRegistry not mounted"))?;
+                        let ws = reg
+                            .insert_session_before(&ws_id, &sid, before_sid)
+                            .map_err(|e| RpcFailure::new("workspace_move_invalid", e.to_string()))?;
+                        Ok(json!({ "workspace": ws, "sessionOrder": ws.session_order }))
                     })
                 });
             }

@@ -30,6 +30,20 @@ pub const API_REMOTE_FORWARDED_EVENTS: &[&str] = &[
     "forge/review-changed",
     "hook/invoked",
     "hook/result",
+    "settings/updated",
+    "settings/document-updated",
+    "credentials/reference-updated",
+    "credentials/record-updated",
+    "agent-preset/selected",
+    "permission-presets/catalog-changed",
+    "web/providers-changed",
+    "llm/adapters-updated",
+    "llm/models-updated",
+    "goal/changed",
+    "goal/activation-changed",
+    "workspace/updated",
+    "mcp/updated",
+    "terminal/updated",
 ];
 
 fn lookup_workspace_id(ctx: &Context, session_id: &str, cwd: Option<&str>) -> Option<String> {
@@ -191,6 +205,8 @@ impl Plugin for ApiRemotesPlugin {
                 });
                 ctx.fiber().add_disposer(d);
             }
+
+            crate::peripherals::register_peripherals(ctx, &gateway);
 
             Ok(())
         })

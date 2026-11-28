@@ -133,6 +133,14 @@ impl WebService {
         *self.search_cfg.write() = Some(cfg);
     }
 
+    pub fn has_fetch_provider(&self) -> bool {
+        self.fetch_cfg.read().is_some()
+    }
+
+    pub fn has_search_provider(&self) -> bool {
+        self.search_cfg.read().is_some()
+    }
+
     pub async fn fetch(&self, raw_url: &str, max_chars_override: Option<usize>) -> anyhow::Result<String> {
         let cfg = self
             .fetch_cfg

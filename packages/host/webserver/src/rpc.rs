@@ -133,11 +133,34 @@ pub type HttpEndpointHandlerFn = Arc<
     dyn Fn(HttpEndpointContext) -> BoxFuture<'static, axum::response::Response> + Send + Sync,
 >;
 
+#[derive(Debug)]
+pub struct StreamingHttpEndpointContext {
+    pub principal: crate::remote_access::PeerPrincipal,
+    pub method: axum::http::Method,
+    pub path: String,
+    pub query: String,
+    pub headers: axum::http::HeaderMap,
+    pub body: axum::body::Body,
+}
+
+pub type StreamingHttpEndpointHandlerFn = Arc<
+    dyn Fn(StreamingHttpEndpointContext) -> BoxFuture<'static, axum::response::Response>
+        + Send
+        + Sync,
+>;
+
 struct RegisteredHttpEndpoint {
     method: axum::http::Method,
     path: String,
     prefix: bool,
     handler: HttpEndpointHandlerFn,
+}
+
+struct RegisteredStreamingHttpEndpoint {
+    method: axum::http::Method,
+    path: String,
+    prefix: bool,
+    handler: StreamingHttpEndpointHandlerFn,
 }
 
 /// Typert Remote Gateway registry (`ctx.typertGateway`).
@@ -146,6 +169,7 @@ pub struct TypertGatewayService {
     stream_openers: RwLock<HashMap<String, StreamOpenerFn>>,
     http_routes: RwLock<HashMap<String, HttpRouteHandlerFn>>,
     http_endpoints: RwLock<Vec<RegisteredHttpEndpoint>>,
+    streaming_http_endpoints: RwLock<Vec<RegisteredStreamingHttpEndpoint>>,
     remote_access: RwLock<Option<Arc<crate::remote_access::RemoteAccessService>>>,
     events_tx: broadcast::Sender<Value>,
 }
@@ -158,6 +182,7 @@ impl TypertGatewayService {
             stream_openers: RwLock::new(HashMap::new()),
             http_routes: RwLock::new(HashMap::new()),
             http_endpoints: RwLock::new(Vec::new()),
+            streaming_http_endpoints: RwLock::new(Vec::new()),
             remote_access: RwLock::new(None),
             events_tx,
         });
@@ -310,6 +335,49 @@ impl TypertGatewayService {
         path: &str,
     ) -> Option<HttpEndpointHandlerFn> {
         let endpoints = self.http_endpoints.read();
+        if let Some(exact) = endpoints
+            .iter()
+            .find(|e| e.method == *method && !e.prefix && e.path == path)
+        {
+            return Some(Arc::clone(&exact.handler));
+        }
+        endpoints
+            .iter()
+            .filter(|e| e.method == *method && e.prefix && path.starts_with(&e.path))
+            .max_by_key(|e| e.path.len())
+            .map(|e| Arc::clone(&e.handler))
+    }
+
+    /// Register a raw streaming HTTP endpoint whose request body is NOT pre-buffered in RAM.
+    pub fn register_streaming_http_endpoint<F>(
+        &self,
+        method: axum::http::Method,
+        path: impl Into<String>,
+        prefix: bool,
+        handler: F,
+    ) where
+        F: Fn(StreamingHttpEndpointContext) -> BoxFuture<'static, axum::response::Response>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let path = path.into();
+        let mut endpoints = self.streaming_http_endpoints.write();
+        endpoints.retain(|e| !(e.method == method && e.prefix == prefix && e.path == path));
+        endpoints.push(RegisteredStreamingHttpEndpoint {
+            method,
+            path,
+            prefix,
+            handler: Arc::new(handler),
+        });
+    }
+
+    pub fn match_streaming_http_endpoint(
+        &self,
+        method: &axum::http::Method,
+        path: &str,
+    ) -> Option<StreamingHttpEndpointHandlerFn> {
+        let endpoints = self.streaming_http_endpoints.read();
         if let Some(exact) = endpoints
             .iter()
             .find(|e| e.method == *method && !e.prefix && e.path == path)

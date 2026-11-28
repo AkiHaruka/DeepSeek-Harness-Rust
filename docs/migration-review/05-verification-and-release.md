@@ -65,3 +65,13 @@ cargo test --release --locked -p dsh-session-query-sqlite --test search_latency 
 WSL 系统工具链仍是 Rust 1.93.1，1.96.0 用于本轮隔离检查。若进入云端发布，先配齐已验证的工具链，再确定生产对应的发行版、架构、镜像和依赖版本。在 WSL 使用与云端相同的部署方法，预期用 Compose 则在 WSL 实跑相同 Compose。至少验证构建、启动、健康检查、登录或客户端联通、变更功能、重启后的持久化和回滚路径。数据库迁移用样本备份演练。将代码或镜像摘要、成功日志和配置差异归入发布记录。实际 WSL 部署验收和云端发布均待执行。
 
 WSL 有阻碍先处理，再用同一已验版本上云。上云后核对服务状态、公网入口、TLS 和实际客户端集成。按项目 `AGENTS.md` 每个通过验收的开发阶段整理一次干净提交，提交前核对 Git 状态，阶段材料应可复现。
+
+
+### Phase 3 验证记录
+
+- `cargo clippy --workspace --locked --all-targets -- -D warnings`：退出码 `0`，零警告。
+- `cargo test --workspace --locked --all-targets` 与 `cargo test --workspace --locked --doc`：全部通过（合计 `passed=131 failed=0 ignored=1`，其中 1 项 ignored 为 `search_latency` 基准护栏，含 `upload.rs` 65 MiB 流式上传/中断清理/超限图拒收测试与新增 `web_peripherals_parity` 集成测试）。
+- `cargo build --release --locked -p dsh-cli`：退出码 `0`。
+- **Windows 真进程 `dsh.exe` 验证**（隔离临时 `DSH_HOME`）：
+  - `--profile web --dump-config`（`exit=0`）与 `--profile web --bundle-patch .../packages/bundle/web-app/cordis.patch.yml --dump-config`（`exit=0`）均成功。
+  - `--profile web --host 127.0.0.1 --port 0` 在无 `DEEPSEEK_API_KEY`（`exit` 前监听输出就绪）与有测试 key 两种模式下均正常启动；实连完成认证、`session/create`、`/api/session/uploadFileBinary`、26 项启动/外围 HTTP RPC 与 9 条 `/api/remote.mux` WebSocket 流（`$events`、`session/control`、`sessionStatus/follow`、`account/watch`、`workspace/follow`、`pluginEvents/follow`、`terminal/watch`、`connectorAccounts/watch`、`mcpManager/watch`）均返回有效帧且零报错（上游 `apps/web/dist` 在当前离线环境未预构建，前端通过 HTTP+WS 协议夹具实测覆盖）。

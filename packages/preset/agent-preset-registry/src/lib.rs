@@ -248,6 +248,10 @@ impl AgentPresetRegistry {
         }
     }
 
+    pub fn get_definition(&self, id: &str) -> Option<PresetDefinition> {
+        self.definitions.read().get(id).cloned()
+    }
+
     /// Mount (or rebuild) an isolated `Scope` for `id`, provisioning isolated
     /// `ToolsService`, `SystemPromptService`, and `CommandsService` instances
     /// while inheriting shared host services from the parent chain.

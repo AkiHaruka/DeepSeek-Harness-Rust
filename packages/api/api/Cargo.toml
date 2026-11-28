@@ -12,22 +12,33 @@ base64.workspace = true
 chrono.workspace = true
 dsh-agent = { path = "../../core/agent" }
 dsh-attachment = { path = "../../attachment/attachment" }
+dsh-boot = { path = "../../boot/app-boot" }
+dsh-commands = { path = "../../interaction/commands" }
+dsh-connectors = { path = "../../connector/connectors" }
 dsh-context = { path = "../../context/context" }
 dsh-cordis = { path = "../../../vendor/cordis" }
 dsh-credentials = { path = "../../credentials/credentials" }
 dsh-gateway = { path = "../../host/webserver" }
+dsh-goal = { path = "../../goal/goal" }
+dsh-host = { path = "../../host/host" }
 dsh-interaction = { path = "../../interaction/interaction" }
 dsh-llm = { path = "../../llm/llm" }
 dsh-mcp = { path = "../../mcp/mcp-manager" }
+dsh-plugin-runtime = { path = "../../boot/plugin-runtime" }
+dsh-preset = { path = "../../preset/agent-preset-registry" }
 dsh-sandbox = { path = "../../sandbox/sandbox" }
 dsh-schedule = { path = "../../schedule/schedule" }
 dsh-session = { path = "../../core/session" }
+dsh-session-projection = { path = "../../session/session-projection" }
 dsh-session-query = { path = "../../session-query/session-query" }
+dsh-skill = { path = "../../skill/skill" }
 dsh-storage = { path = "../../storage/storage" }
 dsh-subprocess = { path = "../../subprocess/subprocess" }
 dsh-terminal = { path = "../../terminal/terminal" }
 dsh-util = { path = "../../util/util" }
+dsh-web = { path = "../../web/web" }
 futures.workspace = true
+ignore.workspace = true
 imagesize = { version = "0.15", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 parking_lot.workspace = true
 serde.workspace = true
@@ -39,8 +50,12 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+dsh-account = { path = "../../account/deepseek-account" }
 dsh-agent-loop = { path = "../../core/agent-loop" }
+dsh-scope = { path = "../../core/scope" }
 dsh-session-persistence-jsonl = { path = "../../session/session-persistence-jsonl" }
+dsh-telemetry = { path = "../../telemetry/otel" }
+dsh-tools = { path = "../../core/tools" }
 reqwest.workspace = true
 tempfile = "3"
 tokio-tungstenite.workspace = true
