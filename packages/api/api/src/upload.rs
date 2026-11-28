@@ -312,8 +312,9 @@ mod tests {
         assert_eq!(file["value"]["file"]["name"], "example & final.bin");
         assert_eq!(file["value"]["file"]["bytes"], 4);
         let receipt = json!({ "type": "file", "receiptId": file["value"]["receiptId"] });
-        assert!(uploads.admit_prompt_parts(&SessionId::new("other"), &[receipt.clone()]).is_err());
-        assert!(matches!(uploads.admit_prompt_parts(&sid, &[receipt]).unwrap()[0], ContentBlock::File { .. }));
+        let receipt = std::slice::from_ref(&receipt);
+        assert!(uploads.admit_prompt_parts(&SessionId::new("other"), receipt).is_err());
+        assert!(matches!(uploads.admit_prompt_parts(&sid, receipt).unwrap()[0], ContentBlock::File { .. }));
 
         let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX3sAAAAASUVORK5CYII=").unwrap();
         let image: Value = http.post(&endpoint).bearer_auth(token)

@@ -2,13 +2,15 @@
 
 ## V0 固定可复现的基线
 
+Windows 基线为 `5c0369e`，目录迁移为 `acfb59e`。在迁移边界，66 个 workspace 成员和 Windows 锁定依赖图中的 340 个包、依赖边、特性均相同。五个内嵌 Profile 的配置导出、`dsh --help` 输出逐字节相同。Windows x64 上的全目标检查验证了 Rust 1.96.0，66 个成员继承该最低版本，`Cargo.lock` 无需调整。`grep-matcher`、`grep-regex` 和 `grep-searcher` 是该锁定图的最低工具链限制来源。
+
 记录 Rust 取样版本（包含未提交文件的可复现快照）、上游提交、`Cargo.lock`、编译器、链接器、系统与目标架构。检查当前依赖及语法实际要求的工具链后，统一 `rust-version`、成员继承和 CI。Windows 和 WSL/Linux 分别验证。后续如果确认其他 OS 为交付目标，加入对应原生 runner。原版应用的 bin 为 `apps/cli/lib/bin.js`，命令需根据本地 `package.json` 和选定 Profile 核对。上游已有 `test:bench:built`、`test:bench:memory` 命令可作复用入口。
 
-建立 `migration_telemetry.json`，记录基线、待修项、每次运行的输入摘要、失败、修复与实际测量。用 skill 的 `discovery`、`blueprint`、`rewrite`、`test_heal`、`parity`、`pgo_bench` 阶段标记。首次运行前以固定环境准备，后续每轮集中处理一个根因，按 skill 设置最多 5 轮或每阶段 15 分钟的自动修复预算。未完成项保留失败样本和下一步。
+本轮测试、官方装配差分的失败和初步 Headless 测量已写入 [migration_telemetry.json](migration_telemetry.json)。后续用 skill 的 `discovery`、`blueprint`、`rewrite`、`test_heal`、`parity`、`pgo_bench` 阶段标记，按每阶段最多 5 次或 15 分钟的自动修复预算复测。未完成项保留失败样本和下一步。
 
 ## V1 代码与进程级验证
 
-以下为后续执行参考，审查中未运行这些命令。
+Windows 使用 Rust 1.96.0 运行 workspace 锁定检查和测试，124 项通过，文档测试命令通过。Rust 1.98.1 的严格 Clippy 和 CLI 发行构建通过。WSL Ubuntu 26.04 使用隔离的 Rust 1.96.0 工具链，对 `ce6eb5c` 的独立检出通过了锁定的全目标检查。内嵌 Headless、SDK、SDK Minimal、ACP 和原版 Chromium Web 的进程验证见 [协议计划](04-profile-and-protocol-parity.md)。
 
 ```sh
 cargo check --workspace --locked --all-targets
@@ -25,6 +27,30 @@ cargo build --release --locked -p dsh-cli
 
 ## V2 性能与 PGO
 
+Windows 11 x64 同机试测。上游为 `4b399c39a6` 构建产物、Node 26.13.1，Rust 为 `7d5837d`、rustc 1.98.1、MSVC 目标和默认 thin LTO。每组各预热一次，交替启动并记录每端 7 次。进程使用隔离的临时 home，端到端用例向本机 SSE 夹具发送同一 prompt，并要求两端返回指定文本后正常退出。以下为中位数。内存以 4 ms 间隔读取主进程峰值工作集，短进程可能在末次采样后继续分配。
+
+| 工作负载 | 上游耗时 | Rust 耗时 | 上游内存 | Rust 内存 |
+| --- | ---: | ---: | ---: | ---: |
+| CLI `--help` | 128.70 ms | 19.17 ms | 49.38 MiB | 2.47 MiB |
+| Headless 模拟模型单轮 | 4 232.65 ms | 79.64 ms | 207.79 MiB | 17.42 MiB |
+
+两端使用各自当前的默认 Headless 装配，测量范围包含启动、单轮请求和关闭。该结果用于定位后续测量，只有插件和行为对齐后才能作为同等功能的性能比较。
+
+复测时在 Windows 准备 Python 和 psutil，构建上述提交的上游 CLI 与 Cargo 发行版本。在 Rust 仓库根目录运行下列命令，其中上游目录包含 `apps/cli/lib/bin.js` 和已安装依赖。脚本将原始样本和中位数写入指定输出目录。
+
+```powershell
+$env:DSH_BENCH_REPO = (Get-Location).Path
+$env:DSH_BENCH_UPSTREAM = '<已构建的上游目录>'
+$env:DSH_BENCH_ARTIFACTS = '<测量结果目录>'
+python docs/migration-review/fixtures/paired-headless.py
+```
+
+同机 SQLite FTS5 试测使用 200 个历史 JSONL 会话，每个 32 条事件，搜索时从独立会话存储读取已落盘语料。SQLite 索引在内存中，首次搜索含建索引，总耗时 248.80 ms。之后 7 次搜索的中位数为 168.85 ms，单独枚举和加载同一批历史会话的中位数为 162.35 ms。结果支持优先优化全量重读，跨实现检索差分和 CPU 采样仍待执行，本轮未构建 PGO 或 SIMD 变体。
+
+```sh
+cargo test --release --locked -p dsh-session-query-sqlite --test search_latency -- --ignored --nocapture
+```
+
 | 阶段 | 负载与记录 |
 | --- | --- |
 | `legacy_baseline` | 固定上游版本，分别测 headless 启动、SDK 空闲、Web 空闲与固定回放、会话冷恢复、检索。 |
@@ -36,6 +62,6 @@ cargo build --release --locked -p dsh-cli
 
 ## V3 WSL 实际部署与云端门槛
 
-如果进入云端发布，先确定生产对应的发行版、架构、镜像和依赖版本。在 WSL 使用与云端相同的部署方法，预期用 Compose 则在 WSL 实跑相同 Compose。至少验证构建、启动、健康检查、登录或客户端联通、变更功能、重启后的持久化和回滚路径。数据库迁移用样本备份演练。将代码或镜像摘要、成功日志和配置差异归入发布记录。WSL 软件包列表显示存在 Ubuntu，尚无本次部署或服务验收证据。
+WSL 系统工具链仍是 Rust 1.93.1，1.96.0 用于本轮隔离检查。若进入云端发布，先配齐已验证的工具链，再确定生产对应的发行版、架构、镜像和依赖版本。在 WSL 使用与云端相同的部署方法，预期用 Compose 则在 WSL 实跑相同 Compose。至少验证构建、启动、健康检查、登录或客户端联通、变更功能、重启后的持久化和回滚路径。数据库迁移用样本备份演练。将代码或镜像摘要、成功日志和配置差异归入发布记录。实际 WSL 部署验收和云端发布均待执行。
 
 WSL 有阻碍先处理，再用同一已验版本上云。上云后核对服务状态、公网入口、TLS 和实际客户端集成。按项目 `AGENTS.md` 每个通过验收的开发阶段整理一次干净提交，提交前核对 Git 状态，阶段材料应可复现。

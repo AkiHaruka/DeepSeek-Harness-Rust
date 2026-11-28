@@ -1,0 +1,113 @@
+{
+  "project_name": "dsh-rs",
+  "legacy_language": "TypeScript",
+  "user": "developer",
+  "model": null,
+  "source_url": "",
+  "scope_summary": "",
+  "started_at_epoch": 1795872842.9707987,
+  "completed_at": null,
+  "_active_bucket": null,
+  "_bucket_seconds": {
+    "discovery": 0.0,
+    "blueprint": 0.0,
+    "rewrite": 0.0,
+    "test_heal": 0.0,
+    "parity": 0.0,
+    "pgo_bench": 0.0
+  },
+  "story": {
+    "headline": "",
+    "intro": "",
+    "ch1_narrative": "",
+    "ch2_narrative": "",
+    "ch3_narrative": "",
+    "ch4_narrative": "",
+    "ch5_narrative": ""
+  },
+  "census": {
+    "before": {
+      "scanned": false,
+      "files": 0,
+      "code_loc": 0,
+      "comment_loc": 0,
+      "comment_pct": null,
+      "max_file_loc": 0,
+      "avg_file_loc": 0,
+      "files_under_400_pct": null,
+      "doc_tests": 0,
+      "max_nesting_depth": null,
+      "avg_fn_loc": null,
+      "hazards_count": null,
+      "latent_bugs_found": null
+    },
+    "after": {
+      "scanned": false,
+      "files": 0,
+      "code_loc": 0,
+      "comment_loc": 0,
+      "comment_pct": null,
+      "max_file_loc": 0,
+      "avg_file_loc": 0,
+      "files_under_400_pct": null,
+      "doc_tests": 0,
+      "max_nesting_depth": null,
+      "avg_fn_loc": null,
+      "unsafe_blocks": null,
+      "forbid_unsafe": false,
+      "branch_coverage_pct": null,
+      "clippy_warnings": null
+    }
+  },
+  "opportunities": [],
+  "test_iterations": [
+    {
+      "iteration": 2,
+      "total": 124,
+      "passed": 124,
+      "failed": 0,
+      "coverage_pct": null,
+      "clippy_warnings": null,
+      "failures_summary": "First run inherited DSH_TELEMETRY_DISABLED=1, breaking the local mock feedback exporter fixture.",
+      "fix_applied": "Removed telemetry override for repository tests; kept it for standalone process validation."
+    }
+  ],
+  "parity_iterations": [
+    {
+      "iteration": 5,
+      "seeds_tested": 1,
+      "seeds_passed": 0,
+      "max_abs_error": "0",
+      "divergence_cause": "Unmodified Base plus SDK App exits at tool-schedule: schedules service not available; SDK lacks sdkSessionActivation.",
+      "fix_applied": "Separate explicit bundle layers; scope preset assets; accept telemetry mode aliases; declare tool service dependencies and annotate mount failures."
+    }
+  ],
+  "benchmarks": [
+    {
+      "stage": "legacy_baseline",
+      "label": "Headless one simulated turn, p50 of 7",
+      "wall_time_ms": 4232.65,
+      "peak_rss_mb": 207.79,
+      "speedup": 1.0,
+      "notes": "Windows x64, upstream 4b399c39a6, Node 26.13.1, native built defaults, peak working set is MiB."
+    },
+    {
+      "stage": "safe_rust",
+      "label": "Headless one simulated turn, p50 of 7",
+      "wall_time_ms": 79.64,
+      "peak_rss_mb": 17.42,
+      "speedup": 53.15,
+      "notes": "Windows x64, Rust release 7d5837d, rustc 1.98.1, thin LTO, peak working set is MiB."
+    }
+  ],
+  "time_buckets": [],
+  "scorecard": [],
+  "roi": {},
+  "spotlight": {
+    "explanation": "",
+    "legacy_file": "",
+    "legacy_code": "",
+    "rust_file": "",
+    "rust_code": ""
+  }
+}
