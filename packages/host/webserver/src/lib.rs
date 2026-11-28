@@ -8,6 +8,7 @@ pub mod mux;
 pub mod remote_access;
 pub mod rpc;
 pub mod static_files;
+mod upstream_boot;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -56,6 +57,8 @@ pub struct WebServerConfig {
     pub frontend_dist: Option<String>,
     #[serde(default)]
     pub client_packages_root: Option<String>,
+    #[serde(default)]
+    pub client_boot_graph: Option<String>,
     #[serde(default = "default_heartbeat_ms")]
     pub websocket_heartbeat_interval_ms: u64,
     #[serde(default = "default_cookie_max_age_days")]
@@ -83,6 +86,7 @@ impl Default for WebServerConfig {
             trusted_hosts: Vec::new(),
             frontend_dist: None,
             client_packages_root: None,
+            client_boot_graph: None,
             websocket_heartbeat_interval_ms: default_heartbeat_ms(),
             cookie_max_age_days: default_cookie_max_age_days(),
         }
@@ -96,6 +100,7 @@ struct GatewayState {
     gateway: Arc<TypertGatewayService>,
     frontend_dist: Option<PathBuf>,
     packages_index: ClientPackagesIndex,
+    upstream_boot: Option<Arc<upstream_boot::UpstreamBoot>>,
     heartbeat_ms: u64,
 }
 
@@ -157,6 +162,9 @@ pub async fn start_webserver(
     let frontend_dist = cfg.frontend_dist.map(PathBuf::from);
     let client_packages_root = cfg.client_packages_root.map(PathBuf::from);
     let packages_index = scan_client_packages(client_packages_root.as_deref());
+    let upstream_boot = cfg.client_boot_graph.as_deref().map(|path| {
+        upstream_boot::UpstreamBoot::load(std::path::Path::new(path), &packages_index).map(Arc::new)
+    }).transpose()?;
 
     let state = GatewayState {
         auth: Arc::clone(&auth),
@@ -164,6 +172,7 @@ pub async fn start_webserver(
         gateway,
         frontend_dist,
         packages_index,
+        upstream_boot,
         heartbeat_ms: cfg.websocket_heartbeat_interval_ms,
     };
 
@@ -175,6 +184,7 @@ pub async fn start_webserver(
         .route("/api/session.markdown", get(handle_session_markdown_route))
         .route("/api/{*endpoint}", get(handle_api_get).post(handle_api_rpc))
         .route("/plugins/{*rest}", get(handle_plugin_asset))
+        .route("/plugins/", get(handle_plugin_batch))
         .route("/", get(handle_root))
         .fallback(any(handle_fallback))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -246,12 +256,13 @@ async fn handle_root(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     if let Some(ref dist) = st.frontend_dist {
-        return static_files::serve_static_path(
+        return static_files::serve_frontend_path(
             dist,
             "",
             &headers,
             &st.packages_index.boot_graph,
             true,
+            st.upstream_boot.as_ref().map(|boot| boot.head.as_str()),
         );
     }
     axum::Json(json!({
@@ -468,9 +479,10 @@ async fn handle_api_rpc(
         ))
         .into_response();
     }
+    let payload = rpc::controller_payload(req.payload);
     if let Some(ra) = st.gateway.remote_access()
         && let RemoteAccessDecision::Deny { reason } =
-            ra.decide_rpc(&principal, &endpoint, &req.payload)
+            ra.decide_rpc(&principal, &endpoint, &payload)
     {
         return (
             StatusCode::FORBIDDEN,
@@ -491,7 +503,7 @@ async fn handle_api_rpc(
         )
             .into_response();
     };
-    let res = remote_access::with_invocation(principal, endpoint, handler(req.payload)).await;
+    let res = remote_access::with_invocation(principal, endpoint, handler(payload)).await;
     match res {
         Ok(val) => axum::Json(ServerResponse::ok(req.rpc_id, val)).into_response(),
         Err(err) => axum::Json(ServerResponse::err(req.rpc_id, err)).into_response(),
@@ -525,6 +537,23 @@ async fn handle_plugin_asset(
         return StatusCode::FORBIDDEN.into_response();
     }
     static_files::serve_plugin_asset(&st.packages_index, &rest, &query, &headers)
+}
+
+async fn handle_plugin_batch(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !st.trust.is_trusted_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !st.auth.is_authenticated(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (Some(boot), Some(query)) = (st.upstream_boot, uri.query()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    boot.serve_batch(query, &headers)
 }
 
 async fn handle_fallback(
@@ -648,6 +677,7 @@ mod tests {
                 trusted_hosts: Vec::new(),
                 frontend_dist: Some(dist_dir.to_string_lossy().into_owned()),
                 client_packages_root: Some(pkgs_dir.to_string_lossy().into_owned()),
+                client_boot_graph: None,
                 websocket_heartbeat_interval_ms: 2000,
                 cookie_max_age_days: 30,
             },

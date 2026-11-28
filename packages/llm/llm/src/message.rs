@@ -87,6 +87,8 @@ enum MessageSourceWire {
     User {
         #[serde(rename = "clientTimeZone")]
         client_time_zone: Option<String>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
     },
     Model(ModelMessageSource),
     Tool(ToolMessageSource),
@@ -98,7 +100,17 @@ enum MessageSourceWire {
 impl From<MessageSourceWire> for MessageSource {
     fn from(source: MessageSourceWire) -> Self {
         match source {
-            MessageSourceWire::User { client_time_zone } => Self::user_in_time_zone(client_time_zone),
+            MessageSourceWire::User { client_time_zone, mut extra } => {
+                if extra.is_empty() {
+                    Self::user_in_time_zone(client_time_zone)
+                } else {
+                    extra.insert("kind".into(), Value::String("user".into()));
+                    if let Some(zone) = client_time_zone {
+                        extra.insert("clientTimeZone".into(), Value::String(zone));
+                    }
+                    Self::Other(Value::Object(extra))
+                }
+            }
             MessageSourceWire::Model(model) => Self::Model(model),
             MessageSourceWire::Tool(tool) => Self::Tool(tool),
             MessageSourceWire::SystemPrompt(prompt) => Self::SystemPrompt(prompt),

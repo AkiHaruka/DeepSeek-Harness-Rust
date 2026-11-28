@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::{get_service, require_gateway, require_str};
+use crate::web_timeline::{BrowserStreams, log_end, log_page};
 
 const SESSION_TITLES_DOMAIN: &str = "session-titles";
 
@@ -47,12 +48,14 @@ enum SessionStreamPayload {
     AssistantStream {
         session_id: String,
         frame: Value,
+        browser_frame: Value,
     },
 }
 
 #[derive(Default)]
 struct SessionControllerState {
     selected_models: RwLock<HashMap<SessionId, ModelSelection>>,
+    browser_streams: BrowserStreams,
 }
 
 pub(crate) fn serialize_stream_frame(frame: &AssistantStreamFrame) -> Value {
@@ -187,12 +190,19 @@ fn session_summary_json(
     );
 
     let todos = fold_session_todos(session);
+    let updated_at = session.seq().checked_sub(1)
+        .and_then(|seq| session.event_at(SessionSeq(seq)))
+        .map_or(session.header().created_at, |event| event.time);
     json!({
         "sessionId": session.id().as_str(),
         "agentAvailable": agent.is_some(),
         "createdAt": session.header().created_at,
+        "updatedAt": updated_at,
+        "running": !matches!(status, AgentStatus::Idle),
+        "blank": session.last_turn_number() == 0,
         "cwd": session.header().cwd,
         "parentSession": session.header().parent_session.as_ref().map(|p| p.as_str()),
+        "parentSessionId": session.header().parent_session.as_ref().map(|p| p.as_str()),
         "title": resolve_session_title(session, titles, cache.as_deref()),
         "status": status,
         "seq": session.seq(),
@@ -223,8 +233,12 @@ fn cold_header_summary_json(
         "sessionId": id_str,
         "agentAvailable": false,
         "createdAt": header.created_at,
+        "updatedAt": header.created_at,
+        "running": false,
+        "blank": false,
         "cwd": header.cwd,
         "parentSession": header.parent_session.as_ref().map(|p| p.as_str()),
+        "parentSessionId": header.parent_session.as_ref().map(|p| p.as_str()),
         "title": title,
         "status": AgentStatus::Idle,
         "seq": 0,
@@ -313,6 +327,7 @@ impl Plugin for SessionControllerPlugin {
                     "session/abort",
                     "session/answer",
                     "session/follow",
+                    "session/page",
                     "session/attachment",
                 ] {
                     let ctx_ext = ctx.clone();
@@ -331,6 +346,7 @@ impl Plugin for SessionControllerPlugin {
                             }
                             let sid_opt = params
                                 .get("sessionId")
+                                .or_else(|| params.pointer("/address/sessionId"))
                                 .or_else(|| params.get("id"))
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.trim().to_string())
@@ -424,9 +440,13 @@ impl Plugin for SessionControllerPlugin {
             {
                 let gw = Arc::clone(&gateway);
                 let tx = stream_tx.clone();
+                let st = Arc::clone(&state);
                 let d = ctx.on_emit("agent/assistant-stream", move |ev: &AgentAssistantStreamEvent| {
                     let sid = ev.agent.id().as_str().to_string();
                     let frame = serialize_stream_frame(&ev.frame);
+                    let browser_frame = st.browser_streams.record(
+                        &sid, &ev.frame, log_end(ev.agent.session()),
+                    );
                     if !has_central_remotes {
                         gw.emit_remote_event(
                             "agent/assistant-stream",
@@ -439,6 +459,7 @@ impl Plugin for SessionControllerPlugin {
                     let _ = tx.send(SessionStreamPayload::AssistantStream {
                         session_id: sid,
                         frame,
+                        browser_frame,
                     });
                 });
                 ctx.fiber().add_disposer(d);
@@ -765,6 +786,10 @@ impl Plugin for SessionControllerPlugin {
                             model,
                             reasoning_effort: None,
                         };
+                        if let Some(agent) = ctx_c.get::<AgentRegistry>().and_then(|agents| agents.get(&sid)) {
+                            agent.select_model(selection.clone())
+                                .map_err(|err| RpcFailure::new("session/model-selection-unavailable", err.to_string()))?;
+                        }
                         st.selected_models
                             .write()
                             .insert(sid.clone(), selection.clone());
@@ -772,7 +797,7 @@ impl Plugin for SessionControllerPlugin {
                             "session/model-selected",
                             json!({ "sessionId": sid.as_str(), "model": selection }),
                         );
-                        Ok(json!({ "sessionId": sid.as_str(), "model": selection }))
+                        Ok(json!({ "sessionId": sid.as_str(), "model": selection, "selected": selection }))
                     })
                 });
             }
@@ -807,7 +832,7 @@ impl Plugin for SessionControllerPlugin {
                         let sid_str = require_str(&params, "sessionId")?;
                         let sid = SessionId::new(sid_str.clone());
                         let mut blocks: Vec<ContentBlock> = Vec::new();
-                        if let Some(parts_val) = params.get("parts").and_then(|v| v.as_array())
+                        if let Some(parts_val) = params.get("content").or_else(|| params.get("parts")).and_then(|v| v.as_array())
                             && let Some(uploads) =
                                 get_service::<dsh_attachment::FileUploadService>(
                                     &ctx_c,
@@ -858,15 +883,23 @@ impl Plugin for SessionControllerPlugin {
                             }
                         };
 
-                        let msg = create_user_message(
-                            blocks,
-                            MessageSource::User,
-                        );
+                        let time_zone = params.get("clientTimeZone").and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let source = if let Some(id) = params.get("requestId").and_then(Value::as_str) {
+                            let mut source = json!({ "kind": "user", "rpcId": id });
+                            if let Some(zone) = time_zone {
+                                source["clientTimeZone"] = json!(zone);
+                            }
+                            MessageSource::Other(source)
+                        } else {
+                            MessageSource::user_in_time_zone(time_zone)
+                        };
+                        let msg = create_user_message(blocks, source);
                         let target = params
                             .get("target")
                             .and_then(|v| v.as_str())
                             .unwrap_or("next-turn");
-                        if target == "next-step" {
+                        if target == "next-step" || params["mode"] == "steer" {
                             agent.steer(msg);
                         } else {
                             agent.followup(msg);
@@ -875,15 +908,16 @@ impl Plugin for SessionControllerPlugin {
                         Ok(json!({
                             "sessionId": sid_str,
                             "status": "accepted",
+                            "accepted": true,
                         }))
                     })
                 });
             }
 
-            // session/cancel
-            {
+            // Current browser verb plus the previous Rust route.
+            for endpoint in ["session/abort", "session/cancel"] {
                 let ctx_c = ctx.clone();
-                gateway.register_rpc("session/cancel", move |params| {
+                gateway.register_rpc(endpoint, move |params| {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let sid = SessionId::new(require_str(&params, "sessionId")?);
@@ -981,11 +1015,13 @@ impl Plugin for SessionControllerPlugin {
             {
                 let ctx_c = ctx.clone();
                 let tx = stream_tx.clone();
+                let st = Arc::clone(&state);
                 gateway.register_stream("session/follow", move |params, out_tx, cancel| {
                     let ctx_c = ctx_c.clone();
                     let mut rx = tx.subscribe();
+                    let st = Arc::clone(&st);
                     Box::pin(async move {
-                        let sid_str = require_str(&params, "sessionId")?;
+                        let sid_str = crate::web_timeline::session_id(&params)?;
                         let sid = SessionId::new(sid_str.clone());
                         let after_seq = params.get("afterSeq").and_then(|v| v.as_u64());
                         let store = get_service::<SessionStore>(&ctx_c, "sessions")
@@ -993,14 +1029,38 @@ impl Plugin for SessionControllerPlugin {
                         let session = resolve_session(&store, &sid).await?;
 
                         let mut high_water: Option<SessionSeq> = None;
-                        for ev in session.snapshot_events() {
-                            if after_seq.map(|a| ev.seq.as_u64() > a).unwrap_or(true) {
-                                high_water = Some(ev.seq);
-                                let _ = out_tx.send(json!({
-                                    "kind": "event",
-                                    "sessionId": sid_str,
-                                    "event": ev,
-                                }));
+                        let browser = params.get("address").is_some();
+                        let opted_in = params["assistantStream"] == true;
+                        let snapshot = session.snapshot_events();
+                        let mut last_revision = 0;
+                        if browser {
+                            let cursor = snapshot.last().map_or(-1, |event| event.seq.as_u64() as i64);
+                            let (records, has_more) = log_page(&snapshot, &params);
+                            let mut opening = json!({
+                                "type": "snapshot",
+                                "header": session.header(),
+                                "cursor": cursor,
+                                "records": records,
+                                "hasMore": has_more,
+                                "projections": { "asOfSeq": cursor, "values": {} },
+                            });
+                            if opted_in {
+                                let (revision, stream) = st.browser_streams.snapshot(&sid_str);
+                                last_revision = revision;
+                                opening["assistantStream"] = stream;
+                            }
+                            high_water = snapshot.last().map(|event| event.seq);
+                            let _ = out_tx.send(opening);
+                        } else {
+                            for ev in snapshot {
+                                if after_seq.map(|a| ev.seq.as_u64() > a).unwrap_or(true) {
+                                    high_water = Some(ev.seq);
+                                    let _ = out_tx.send(json!({
+                                        "kind": "event",
+                                        "sessionId": sid_str,
+                                        "event": ev,
+                                    }));
+                                }
                             }
                         }
 
@@ -1013,6 +1073,7 @@ impl Plugin for SessionControllerPlugin {
                                             if high_water.map(|hw| event.seq > hw).unwrap_or(true) {
                                                 high_water = Some(event.seq);
                                                 if out_tx.send(json!({
+                                                    "type": "event",
                                                     "kind": "event",
                                                     "sessionId": session_id,
                                                     "event": event,
@@ -1021,7 +1082,7 @@ impl Plugin for SessionControllerPlugin {
                                                 }
                                             }
                                         }
-                                        Ok(SessionStreamPayload::Status { session_id, status }) if session_id == sid_str => {
+                                        Ok(SessionStreamPayload::Status { session_id, status }) if session_id == sid_str && !browser => {
                                             if out_tx.send(json!({
                                                 "kind": "status",
                                                 "sessionId": session_id,
@@ -1030,8 +1091,18 @@ impl Plugin for SessionControllerPlugin {
                                                 break;
                                             }
                                         }
-                                        Ok(SessionStreamPayload::AssistantStream { session_id, frame }) if session_id == sid_str => {
+                                        Ok(SessionStreamPayload::AssistantStream { session_id, frame, browser_frame }) if session_id == sid_str => {
+                                            let mut frame = frame;
+                                            if browser {
+                                                let revision = browser_frame["revision"].as_u64().unwrap_or(0);
+                                                if !opted_in || revision <= last_revision {
+                                                    continue;
+                                                }
+                                                last_revision = revision;
+                                                frame = browser_frame;
+                                            }
                                             if out_tx.send(json!({
+                                                "type": "assistant-stream",
                                                 "kind": "assistant-stream",
                                                 "sessionId": session_id,
                                                 "frame": frame,
@@ -1046,6 +1117,7 @@ impl Plugin for SessionControllerPlugin {
                                                 if high_water.map(|hw| ev.seq > hw).unwrap_or(true) {
                                                     high_water = Some(ev.seq);
                                                     if out_tx.send(json!({
+                                                        "type": "event",
                                                         "kind": "event",
                                                         "sessionId": sid_str,
                                                         "event": ev,
@@ -1061,6 +1133,21 @@ impl Plugin for SessionControllerPlugin {
                             }
                         }
                         Ok(())
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/page", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let id = SessionId::new(crate::web_timeline::session_id(&params)?);
+                        let store = ctx_c.get::<SessionStore>()
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &id).await?;
+                        let (records, has_more) = log_page(&session.snapshot_events(), &params);
+                        Ok(json!({ "records": records, "hasMore": has_more }))
                     })
                 });
             }

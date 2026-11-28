@@ -151,6 +151,7 @@ pub async fn handle_mux_socket_for_principal(
                         endpoint,
                         payload,
                     } => {
+                        let payload = crate::rpc::controller_payload(payload);
                         if active_streams.lock().contains_key(&stream_id) {
                             send_server_frame(
                                 &out_tx,

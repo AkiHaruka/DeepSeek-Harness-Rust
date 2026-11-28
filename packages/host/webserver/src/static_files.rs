@@ -57,6 +57,12 @@ fn resolve_client_entry(val: &serde_json::Value) -> String {
         return s.to_string();
     }
     if let Some(s) = val
+        .pointer("/exports/.~1client/browser")
+        .and_then(|v| v.as_str())
+    {
+        return s.to_string();
+    }
+    if let Some(s) = val
         .pointer("/exports/.~1client/default")
         .and_then(|v| v.as_str())
     {
@@ -75,8 +81,20 @@ pub fn scan_client_packages(packages_root: Option<&Path>) -> ClientPackagesIndex
     let mut entries = Vec::new();
     let mut packages = HashMap::new();
     if let Ok(read_dir) = std::fs::read_dir(root) {
-        for dir_ent in read_dir.flatten() {
-            let pkg_dir = dir_ent.path();
+        let mut dirs = Vec::new();
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if path.join("package.json").is_file() {
+                dirs.push(path);
+            } else if let Ok(children) = std::fs::read_dir(&path) {
+                dirs.extend(children.flatten().map(|child| child.path()).filter(|path| path.is_dir()));
+            }
+        }
+        dirs.sort();
+        for pkg_dir in dirs {
             let pkg_json = pkg_dir.join("package.json");
             if !pkg_json.is_file() {
                 continue;
@@ -230,6 +248,17 @@ pub fn serve_static_path(
     boot_graph: &WebBootGraph,
     is_index: bool,
 ) -> Response {
+    serve_frontend_path(dist_root, rel_path, headers, boot_graph, is_index, None)
+}
+
+pub(crate) fn serve_frontend_path(
+    dist_root: &Path,
+    rel_path: &str,
+    headers: &HeaderMap,
+    boot_graph: &WebBootGraph,
+    is_index: bool,
+    upstream_head: Option<&str>,
+) -> Response {
     let clean_rel = rel_path.trim_start_matches('/');
     if has_traversal_markers(clean_rel) {
         return forbidden_response();
@@ -254,7 +283,7 @@ pub fn serve_static_path(
         let inject = format!(
             "<base href=\"./\"><script>window.__DSH_BOOT__={boot_json};</script>"
         );
-        let rendered = inject_into_head(&html, &inject);
+        let rendered = inject_into_head(&html, upstream_head.unwrap_or(&inject));
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -279,7 +308,7 @@ fn inject_into_head(html: &str, inject: &str) -> String {
     format!("{inject}{html}")
 }
 
-fn serve_bytes_with_etag(
+pub(crate) fn serve_bytes_with_etag(
     target: &Path,
     bytes: Vec<u8>,
     headers: &HeaderMap,

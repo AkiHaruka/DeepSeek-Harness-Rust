@@ -13,6 +13,7 @@ pub mod terminal;
 pub mod upload;
 pub mod workspace;
 pub mod workspace_files;
+mod web_timeline;
 
 use std::sync::Arc;
 

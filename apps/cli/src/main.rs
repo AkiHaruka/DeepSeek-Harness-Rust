@@ -768,6 +768,7 @@ struct CliArgs {
     trusted_hosts: Vec<String>,
     frontend_dist: Option<PathBuf>,
     client_packages_root: Option<PathBuf>,
+    client_boot_graph: Option<PathBuf>,
     open_browser: bool,
     task: Option<String>,
     help: bool,
@@ -788,6 +789,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
     let mut trusted_hosts = Vec::new();
     let mut frontend_dist = None;
     let mut client_packages_root = None;
+    let mut client_boot_graph = None;
     let mut open_browser = false;
     let mut positional = Vec::new();
     let mut help = false;
@@ -868,6 +870,11 @@ fn parse_args() -> anyhow::Result<CliArgs> {
                     .ok_or_else(|| anyhow::anyhow!("--client-packages-root requires a path"))?;
                 client_packages_root = Some(PathBuf::from(p));
             }
+            "--client-boot-graph" => {
+                let path = args.next()
+                    .ok_or_else(|| anyhow::anyhow!("--client-boot-graph requires a path"))?;
+                client_boot_graph = Some(PathBuf::from(path));
+            }
             "--open-browser" => open_browser = true,
             "--no-open-browser" => open_browser = false,
             "--" => {
@@ -918,6 +925,7 @@ fn parse_args() -> anyhow::Result<CliArgs> {
         trusted_hosts,
         frontend_dist,
         client_packages_root,
+        client_boot_graph,
         open_browser,
         task,
         help,
@@ -957,6 +965,7 @@ fn main() -> anyhow::Result<()> {
                --trusted-host <host>         Add trusted Host/Origin for web mode (repeatable)\n\
                --frontend-dist <dir>         Path to built web frontend dist directory\n\
                --client-packages-root <dir>  Path to packages root for client modules\n\
+               --client-boot-graph <file>    Use a matching upstream Web boot manifest\n\
                --open-browser                Open authenticated URL in default browser (web mode)\n\
                --no-open-browser             Do not open browser automatically\n\
                --patch <file>                Apply an extra cordis.patch.yml overlay\n\
@@ -1054,6 +1063,9 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
                         "clientPackagesRoot".into(),
                         json!(pkg_root.to_string_lossy()),
                     );
+                }
+                if let Some(ref graph) = cli.client_boot_graph {
+                    obj.insert("clientBootGraph".into(), json!(graph.to_string_lossy()));
                 }
             }
         }

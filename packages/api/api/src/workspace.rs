@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_gateway::RpcFailure;
-use dsh_storage::WorkspaceRegistryService;
+use dsh_gateway::{RemoteAccessResource, RemoteAccessService, RpcFailure};
+use dsh_session::SessionStore;
+use dsh_storage::{WorkspaceRecord, WorkspaceRegistryService};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
@@ -16,6 +17,55 @@ fn require_workspace_id(params: &Value) -> Result<String, RpcFailure> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcFailure::new("invalid_params", "missing non-empty workspaceId"))
+}
+
+fn workspace_view(workspace: &WorkspaceRecord, session_ids: Vec<String>) -> Value {
+    let iso = |ms: u64| {
+        i64::try_from(ms).ok().and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    };
+    json!({
+        "workspaceId": workspace.id,
+        "id": workspace.id,
+        "path": workspace.path,
+        "title": workspace.title,
+        "sessionIds": session_ids,
+        "createdAt": iso(workspace.created_at),
+        "updatedAt": iso(workspace.updated_at),
+    })
+}
+
+async fn workspace_snapshot(ctx: &Context, registry: &WorkspaceRegistryService, kind: &str) -> Value {
+    let access = ctx.get::<RemoteAccessService>();
+    let workspaces: Vec<_> = registry.list().into_iter().filter(|workspace| {
+        access.as_ref().is_none_or(|access| access.allows(&RemoteAccessResource::Workspace { id: workspace.id.clone() }))
+    }).collect();
+    let mut sessions = Vec::new();
+    if let Some(store) = ctx.get::<SessionStore>() {
+        sessions.extend(store.list().iter().map(|session| session.header().clone()));
+        match store.list_persisted_headers().await {
+            Ok(headers) => sessions.extend(headers),
+            Err(error) => tracing::warn!("workspace snapshot could not read persisted sessions: {error}"),
+        }
+    }
+    let allows_session = |id: &str| {
+        access.as_ref().is_none_or(|access| access.allows(&RemoteAccessResource::Session { id: id.to_owned() }))
+    };
+    let items: Vec<_> = workspaces.iter().map(|workspace| {
+        let ids: BTreeSet<_> = sessions.iter().filter(|session| {
+            session.cwd.as_deref() == Some(workspace.path.as_str()) && allows_session(session.id.as_str())
+        }).map(|session| session.id.as_str().to_owned()).collect();
+        workspace_view(workspace, ids.into_iter().collect())
+    }).collect();
+    let archived: BTreeSet<_> = workspaces.iter().flat_map(|workspace| workspace.archived_session_ids.iter())
+        .filter(|id| allows_session(id)).collect();
+    let pinned: BTreeSet<_> = workspaces.iter().flat_map(|workspace| workspace.pinned_session_ids.iter())
+        .filter(|id| allows_session(id)).collect();
+    json!({
+        "type": kind,
+        "workspaces": workspaces,
+        "value": { "items": items, "archivedSessionIds": archived, "pinnedSessionIds": pinned },
+    })
 }
 
 pub struct WorkspaceControllerPlugin;
@@ -81,7 +131,7 @@ impl Plugin for WorkspaceControllerPlugin {
                         let (ws, created) = reg
                             .create(&path, title.as_deref())
                             .map_err(|e| RpcFailure::new("workspace_create_failed", e.to_string()))?;
-                        Ok(json!({ "workspace": ws, "created": created }))
+                        Ok(json!({ "workspace": workspace_view(&ws, Vec::new()), "created": created }))
                     })
                 });
             }
@@ -95,7 +145,7 @@ impl Plugin for WorkspaceControllerPlugin {
                         let ws = reg
                             .initialize_default()
                             .map_err(|e| RpcFailure::new("workspace_init_failed", e.to_string()))?;
-                        Ok(json!({ "workspace": ws }))
+                        Ok(json!({ "workspace": workspace_view(&ws, Vec::new()) }))
                     })
                 });
             }
@@ -194,19 +244,14 @@ impl Plugin for WorkspaceControllerPlugin {
                     Box::pin(async move {
                         let reg = get_service::<WorkspaceRegistryService>(&ctx_c, "workspaceRegistry")
                             .ok_or_else(|| RpcFailure::new("unavailable", "workspaceRegistry not mounted"))?;
-                        let _ = out_tx.send(json!({ "type": "baseline", "workspaces": reg.list() }));
+                        let _ = out_tx.send(workspace_snapshot(&ctx_c, &reg, "baseline").await);
                         loop {
                             tokio::select! {
                                 _ = cancel.cancelled() => break,
                                 msg = rx.recv() => {
                                     match msg {
-                                        Ok(()) => {
-                                            if out_tx.send(json!({ "type": "replace", "workspaces": reg.list() })).is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                                            if out_tx.send(json!({ "type": "replace", "workspaces": reg.list() })).is_err() {
+                                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            if out_tx.send(workspace_snapshot(&ctx_c, &reg, "replace").await).is_err() {
                                                 break;
                                             }
                                         }

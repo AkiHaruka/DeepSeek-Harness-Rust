@@ -523,6 +523,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "dsh-agent",
  "dsh-agent-loop",
  "dsh-attachment",
@@ -543,6 +544,7 @@ dependencies = [
  "dsh-terminal",
  "dsh-util",
  "futures",
+ "imagesize",
  "parking_lot",
  "reqwest",
  "serde",
@@ -552,6 +554,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -2470,6 +2473,12 @@ dependencies = [
  "walkdir",
  "winapi-util",
 ]
+
+[[package]]
+name = "imagesize"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 
 [[package]]
 name = "indexmap"

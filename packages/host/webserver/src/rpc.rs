@@ -19,6 +19,25 @@ pub struct ClientRequest {
     pub payload: Value,
 }
 
+/// Translate generated Typert arguments into the input used by Rust controllers.
+pub(crate) fn controller_payload(payload: Value) -> Value {
+    let Value::Object(mut envelope) = payload else { return payload };
+    if envelope.len() != 1 {
+        return Value::Object(envelope);
+    }
+    match envelope.remove("args") {
+        Some(Value::Object(mut args)) if args.len() == 1 && args.contains_key("request") => {
+            args.remove("request").unwrap_or(Value::Null)
+        }
+        Some(args @ Value::Object(_)) => args,
+        Some(other) => {
+            envelope.insert("args".into(), other);
+            Value::Object(envelope)
+        }
+        None => Value::Object(envelope),
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcFailure {

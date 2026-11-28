@@ -32,6 +32,10 @@ Windows 上已用上游相同版本的 ACP SDK（1.4.0）连接 Rust 进程，�
 
 ## C4 Web 产品切片
 
+Windows 上使用上游同一提交的正式构建产物和真实 Chromium。Host 在 `--client-boot-graph` 指定清单时安装模块加载队列并提供同版本的脚本批次。浏览器验证创建工作区及会话、发起二进制上传、提交带收据的 prompt、显示模拟模型的流式回复、刷新恢复、导出 ZIP 和停止。上传和 prompt 由浏览器内的请求夹具发起。原版设置、插件、连接器等外围接口仍有缺项。
+
+复现时先在临时上游工作区执行 `pnpm run build:artifacts`。从同一构建的上游 Web Host 导出 `window.__DSH_BOOT__` JSON。Rust Web 启动时，同时指定 `--frontend-dist <上游/apps/web/dist>`、`--client-packages-root <上游/packages>` 和 `--client-boot-graph <清单文件>`。清单应来自隔离 Profile，发布前核对其中的同步配置。当前上传入口使用现有受限 HTTP body 缓冲，图片检测尺寸与格式，仍需对齐上游图像规范化和文件分块落盘。
+
 - 复用 `dsh-attachment` 的附件与收据服务，对照 `packages/client/file-upload/src/protocol.ts` 和对应 Host 测试实现受支持的二进制接收入口。验证路径、查询和 header、状态码、响应契约、上传到 prompt 消费的整条链，明确旧路径的兼容需求。
 - 将大 body 的读取方式与缓冲上限按路由处理。保留检查大小、取消清理和请求归属，使用固定样本测试多路上传 RSS 与失败后的临时文件回收。
 - 启动原版 Web 前端资源，连到 Rust 后端完成创建会话、发送文本和附件、流式回答、停止、刷新恢复、列举与导出。再覆盖 WS 帧对照和通知顺序。
