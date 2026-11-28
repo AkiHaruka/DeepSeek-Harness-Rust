@@ -10,7 +10,7 @@ Windows 基线为 `5c0369e`，目录迁移为 `acfb59e`。在迁移边界，66 �
 
 ## V1 代码与进程级验证
 
-Windows 使用 Rust 1.96.0 运行 workspace 锁定检查和测试，124 项通过，文档测试命令通过。Rust 1.98.1 的严格 Clippy 和 CLI 发行构建通过。WSL Ubuntu 26.04 使用隔离的 Rust 1.96.0 工具链，对 `ce6eb5c` 的独立检出通过了锁定的全目标检查。内嵌 Headless、SDK、SDK Minimal、ACP 和原版 Chromium Web 的进程验证见 [协议计划](04-profile-and-protocol-parity.md)。
+Windows 使用 Rust 1.98.1 运行 workspace 锁定检查、严格 Clippy（`-D warnings`）、全目标测试与文档测试（最新一轮 129 项通过、0 失败，1 项调试期忽略的释放模式检索基准已于上阶段单独运行通过）以及 `dsh-cli` 发行构建；原版 5 套官方补丁的 `--dump-config` 与 `sdk` / `sdk-app` / `sdk-minimal` 真实 stdio 进程及原版 Chromium Web 的进程验证见 [协议计划](04-profile-and-protocol-parity.md)。WSL Ubuntu 26.04 使用隔离的 Rust 1.96.0 工具链，此前对 `ce6eb5c` 的独立检出通过了锁定的全目标检查（当前主干最新提交待在 WSL 更新 Rust 1.96+ 后复跑整套门禁与实际部署验收）。
 
 ```sh
 cargo check --workspace --locked --all-targets

@@ -1,0 +1,11 @@
+- id: system-prompt
+  config:
+    personaPrefix: 'You are a coding agent powered by the {{model}} model.'
+- insert:
+    - id: acp-app-startup
+      name: '@deepseek-ai/dsh-acp-app'
+    - id: acp
+      name: '@deepseek-ai/dsh-acp'
+      config:
+        provider: deepseek-official
+        model: deepseek-flash

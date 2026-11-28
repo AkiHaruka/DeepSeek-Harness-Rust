@@ -29,6 +29,17 @@ struct EncodedImage {
     name: Option<String>,
 }
 
+pub(crate) fn resolve_time_zone(zone: Option<&Value>, sample_process: bool) -> Result<Option<String>, RpcError> {
+    match zone {
+        Some(Value::String(z)) => known_time_zone(z)
+            .map(Some)
+            .ok_or_else(|| invalid(format!("timeZone must be UTC or a valid IANA Area/Location name: {:?}", z))),
+        Some(_) => Err(invalid("timeZone must be a string")),
+        None if sample_process => Ok(iana_time_zone::get_timezone().ok().and_then(|z| known_time_zone(&z))),
+        None => Ok(None),
+    }
+}
+
 impl PromptInput {
     pub fn parse(params: &Value) -> Result<Self, RpcError> {
         let session_id = params
@@ -37,14 +48,7 @@ impl PromptInput {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| invalid("non-empty sessionId required"))?
             .to_owned();
-        let time_zone = match params.get("timeZone") {
-            Some(Value::String(zone)) => Some(
-                known_time_zone(zone)
-                    .ok_or_else(|| invalid("timeZone must be UTC or a valid IANA Area/Location name"))?,
-            ),
-            Some(_) => return Err(invalid("timeZone must be a string")),
-            None => iana_time_zone::get_timezone().ok().and_then(|zone| known_time_zone(&zone)),
-        };
+        let time_zone = resolve_time_zone(params.get("timeZone"), true)?;
         let blocks = params
             .get("contentBlocks")
             .or_else(|| params.get("content"))
@@ -137,17 +141,133 @@ fn parse_block(value: &Value) -> Result<PromptBlock, RpcError> {
     Ok(PromptBlock::Durable(block))
 }
 
-fn known_time_zone(zone: &str) -> Option<String> {
-    if zone == "UTC" {
-        return Some(zone.to_owned());
+fn is_iana_area_location(zone: &str) -> bool {
+    let mut segments = zone.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let valid_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-');
+    if first.is_empty()
+        || !first.as_bytes()[0].is_ascii_alphabetic()
+        || !first.bytes().all(valid_char)
+    {
+        return false;
     }
-    if !zone.contains('/') {
+    let mut rest_count = 0usize;
+    for seg in segments {
+        if seg.is_empty() || !seg.bytes().all(valid_char) {
+            return false;
+        }
+        rest_count += 1;
+    }
+    rest_count >= 1
+}
+
+/// Canonical IANA alias table matching V8/ICU `Intl.DateTimeFormat().resolvedOptions().timeZone`
+/// (`canonicalClientTimeZone` in `@deepseek-ai/dsh-util-time`).
+fn canonical_time_zone_alias(name: &str) -> &str {
+    match name {
+        "Africa/Asmara" => "Africa/Asmera",
+        "Africa/Timbuktu" => "Africa/Bamako",
+        "America/Argentina/Buenos_Aires" => "America/Buenos_Aires",
+        "America/Argentina/Catamarca" | "America/Argentina/ComodRivadavia" => "America/Catamarca",
+        "America/Argentina/Cordoba" | "America/Rosario" => "America/Cordoba",
+        "America/Argentina/Jujuy" => "America/Jujuy",
+        "America/Argentina/Mendoza" => "America/Mendoza",
+        "America/Atikokan" => "America/Coral_Harbour",
+        "America/Atka" | "US/Aleutian" => "America/Adak",
+        "America/Ensenada" | "America/Santa_Isabel" | "Mexico/BajaNorte" => "America/Tijuana",
+        "America/Fort_Wayne" | "America/Indiana/Indianapolis" | "US/East-Indiana" => {
+            "America/Indianapolis"
+        }
+        "America/Kentucky/Louisville" => "America/Louisville",
+        "America/Knox_IN" | "US/Indiana-Starke" => "America/Indiana/Knox",
+        "America/Montreal" | "America/Nipigon" | "America/Thunder_Bay" | "Canada/Eastern" => {
+            "America/Toronto"
+        }
+        "America/Nuuk" => "America/Godthab",
+        "America/Pangnirtung" => "America/Iqaluit",
+        "America/Porto_Acre" | "Brazil/Acre" => "America/Rio_Branco",
+        "America/Rainy_River" | "Canada/Central" => "America/Winnipeg",
+        "America/Shiprock" | "US/Mountain" => "America/Denver",
+        "America/Virgin" => "America/St_Thomas",
+        "America/Yellowknife" | "Canada/Mountain" => "America/Edmonton",
+        "Antarctica/South_Pole" => "Antarctica/McMurdo",
+        "Asia/Ashkhabad" => "Asia/Ashgabat",
+        "Asia/Chongqing" | "Asia/Chungking" | "Asia/Harbin" => "Asia/Shanghai",
+        "Asia/Choibalsan" | "Asia/Ulan_Bator" => "Asia/Ulaanbaatar",
+        "Asia/Dacca" => "Asia/Dhaka",
+        "Asia/Ho_Chi_Minh" => "Asia/Saigon",
+        "Asia/Istanbul" => "Europe/Istanbul",
+        "Asia/Kashgar" => "Asia/Urumqi",
+        "Asia/Kathmandu" => "Asia/Katmandu",
+        "Asia/Kolkata" => "Asia/Calcutta",
+        "Asia/Macao" => "Asia/Macau",
+        "Asia/Tel_Aviv" => "Asia/Jerusalem",
+        "Asia/Thimbu" => "Asia/Thimphu",
+        "Asia/Ujung_Pandang" => "Asia/Makassar",
+        "Asia/Yangon" => "Asia/Rangoon",
+        "Atlantic/Faroe" => "Atlantic/Faeroe",
+        "Atlantic/Jan_Mayen" => "Arctic/Longyearbyen",
+        "Australia/ACT" | "Australia/Canberra" | "Australia/NSW" => "Australia/Sydney",
+        "Australia/Currie" | "Australia/Tasmania" => "Australia/Hobart",
+        "Australia/LHI" => "Australia/Lord_Howe",
+        "Australia/North" => "Australia/Darwin",
+        "Australia/Queensland" => "Australia/Brisbane",
+        "Australia/South" => "Australia/Adelaide",
+        "Australia/Victoria" => "Australia/Melbourne",
+        "Australia/West" => "Australia/Perth",
+        "Australia/Yancowinna" => "Australia/Broken_Hill",
+        "Brazil/DeNoronha" => "America/Noronha",
+        "Brazil/East" => "America/Sao_Paulo",
+        "Brazil/West" => "America/Manaus",
+        "Canada/Atlantic" => "America/Halifax",
+        "Canada/Newfoundland" => "America/St_Johns",
+        "Canada/Pacific" => "America/Vancouver",
+        "Canada/Saskatchewan" => "America/Regina",
+        "Canada/Yukon" => "America/Whitehorse",
+        "Chile/Continental" => "America/Santiago",
+        "Chile/EasterIsland" => "Pacific/Easter",
+        "Etc/GMT" | "Etc/GMT+0" | "Etc/GMT-0" | "Etc/GMT0" | "Etc/Greenwich" | "Etc/UCT"
+        | "Etc/UTC" | "Etc/Universal" | "Etc/Zulu" => "UTC",
+        "Europe/Belfast" => "Europe/London",
+        "Europe/Kyiv" | "Europe/Uzhgorod" | "Europe/Zaporozhye" => "Europe/Kiev",
+        "Europe/Nicosia" => "Asia/Nicosia",
+        "Europe/Tiraspol" => "Europe/Chisinau",
+        "Mexico/BajaSur" => "America/Mazatlan",
+        "Mexico/General" => "America/Mexico_City",
+        "Pacific/Chuuk" | "Pacific/Yap" => "Pacific/Truk",
+        "Pacific/Johnston" | "US/Hawaii" => "Pacific/Honolulu",
+        "Pacific/Kanton" => "Pacific/Enderbury",
+        "Pacific/Pohnpei" => "Pacific/Ponape",
+        "Pacific/Samoa" | "US/Samoa" => "Pacific/Pago_Pago",
+        "US/Alaska" => "America/Anchorage",
+        "US/Arizona" => "America/Phoenix",
+        "US/Central" => "America/Chicago",
+        "US/Eastern" => "America/New_York",
+        "US/Michigan" => "America/Detroit",
+        "US/Pacific" => "America/Los_Angeles",
+        other => other,
+    }
+}
+
+pub(crate) fn known_time_zone(zone: &str) -> Option<String> {
+    if zone.is_empty() || zone.trim() != zone || zone == "Etc/Unknown" {
+        return None;
+    }
+    if zone == "UTC" {
+        return Some("UTC".to_owned());
+    }
+    if !is_iana_area_location(zone) {
         return None;
     }
     let tz = zone.parse::<chrono_tz::Tz>().ok().or_else(|| {
-        chrono_tz::TZ_VARIANTS.iter().copied().find(|tz| tz.name().eq_ignore_ascii_case(zone))
+        chrono_tz::TZ_VARIANTS
+            .iter()
+            .copied()
+            .find(|tz| tz.name().eq_ignore_ascii_case(zone))
     })?;
-    Some(tz.name().to_owned())
+    Some(canonical_time_zone_alias(tz.name()).to_owned())
 }
 
 fn invalid(message: impl Into<String>) -> RpcError {

@@ -405,6 +405,85 @@ impl SubagentService {
         rows
     }
 
+    /// Check whether a root session currently has unsettled or running managed
+    /// descendants, waiting for one settlement change when active.
+    pub async fn wait_for_tree_work(&self, root_agent: &Arc<dyn dsh_agent::Agent>) -> bool {
+        let root_id = self.root_of(root_agent.id());
+        let active_children: Vec<Arc<dyn dsh_agent::Agent>> = {
+            let tree = self.tree();
+            let meta = tree.meta.read();
+            let children = self.children.read();
+            meta.iter()
+                .filter(|(id, m)| {
+                    m.root_id == root_id
+                        && *id != root_agent.id()
+                        && (!m.settled
+                            || children
+                                .get(*id)
+                                .is_some_and(|a| !matches!(a.status(), AgentStatus::Idle)))
+                })
+                .filter_map(|(id, _)| children.get(id).cloned())
+                .collect()
+        };
+        if active_children.is_empty() {
+            return false;
+        }
+        let tree = self.tree();
+        let wait_fut = async {
+            tokio::select! {
+                _ = tree.settle_notify.notified() => {}
+                _ = active_children[0].when_idle() => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        };
+        wait_fut.await;
+        true
+    }
+
+    /// Dispose all managed descendants owned by any root in `roots` deepest-first
+    /// without disturbing unrelated subagent trees.
+    pub async fn drain_descendants(&self, roots: &[Arc<dyn dsh_agent::Agent>]) {
+        if roots.is_empty() {
+            return;
+        }
+        let root_ids: HashSet<SessionId> = roots.iter().map(|a| a.session().id().clone()).collect();
+        let mut descendants: Vec<(SessionId, u32)> = {
+            let tree = self.tree();
+            let meta = tree.meta.read();
+            meta.iter()
+                .filter(|(id, m)| !root_ids.contains(*id) && root_ids.contains(&m.root_id))
+                .map(|(id, _)| (id.clone(), self.depth_of(id)))
+                .collect()
+        };
+        // Dispose deeper descendants before their parent subagents.
+        descendants.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let agents = self.ctx.get::<AgentRegistry>();
+        for (child_id, _) in &descendants {
+            let child = self.children.write().remove(child_id);
+            let removed_from_reg = agents
+                .as_ref()
+                .and_then(|reg| reg.dispose_agent(child_id));
+            if let Some(target) = removed_from_reg.or(child) {
+                target.cancel(dsh_session::AgentCancelCause::Disposed);
+                let _ = target.when_idle().await;
+            }
+        }
+        if !descendants.is_empty() {
+            let tree = self.tree();
+            let mut meta = tree.meta.write();
+            let mut sibs = tree.sibling_names.write();
+            let mut paths = tree.paths.write();
+            for (child_id, _) in &descendants {
+                if let Some(m) = meta.remove(child_id) {
+                    sibs.remove(&(m.parent_id, m.name));
+                    paths.remove(&(m.root_id, m.path));
+                }
+            }
+            tree.settle_notify.notify_waiters();
+        }
+    }
+
     pub async fn start_activation(
         &self,
         spec: SubagentActivationSpec,

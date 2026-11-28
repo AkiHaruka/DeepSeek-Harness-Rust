@@ -21,6 +21,103 @@ pub use js_eval::eval_js_value;
 pub use patch::{apply_patches, normalize_js_tags, parse_patch_yaml, EntryOptions, PatchOptions};
 
 /// Registry of statically compiled built-in Cordis plugins.
+/// Shared readiness gate published on `Context` as `"loader"` so runtime
+/// plugins (e.g. `sdk-jsonrpc-server`) can declare `inject: ["loader"]` and
+/// await tree settlement before reporting readiness.
+pub struct LoaderService {
+    ready_tx: tokio::sync::watch::Sender<bool>,
+    ready_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl LoaderService {
+    pub fn new() -> Arc<Self> {
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self { ready_tx, ready_rx })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        *self.ready_rx.borrow()
+    }
+
+    pub fn mark_ready(&self) {
+        let _ = self.ready_tx.send(true);
+    }
+
+    pub async fn wait(&self) {
+        let mut rx = self.ready_rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+struct LoaderReadyGuard(Arc<LoaderService>);
+
+impl Drop for LoaderReadyGuard {
+    fn drop(&mut self) {
+        self.0.mark_ready();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnregisteredPluginKind {
+    ClientOnly,
+    HostInfra,
+    OptionalExtension,
+    Unknown,
+}
+
+/// Classify upstream bundle plugin names that are not registered in a minimal
+/// or server-only Rust composition so browser/loader entries do not emit
+/// spurious warnings while genuinely unexpected rows remain visible.
+pub fn classify_unregistered_plugin(pkg_name: &str) -> UnregisteredPluginKind {
+    if pkg_name.starts_with("@deepseek-ai/dsh-client-") || pkg_name.starts_with("client-") {
+        return UnregisteredPluginKind::ClientOnly;
+    }
+    match pkg_name {
+        "@deepseek-ai/cordis-plugin-timer"
+        | "cordis-plugin-timer"
+        | "@deepseek-ai/dsh-typert-loader"
+        | "typert-loader"
+        | "@deepseek-ai/dsh-typert-registry"
+        | "typert-registry"
+        | "@deepseek-ai/dsh-hmr"
+        | "hmr"
+        | "@deepseek-ai/dsh-cordis-client-runner"
+        | "cordis-client-runner"
+        | "@deepseek-ai/dsh-cordis-host-runner"
+        | "cordis-host-runner"
+        | "@deepseek-ai/dsh-harness-dev-context"
+        | "harness-dev-context"
+        | "@deepseek-ai/dsh-tool-cordis/host"
+        | "tool-cordis/host" => UnregisteredPluginKind::HostInfra,
+        "@deepseek-ai/dsh-action-cards"
+        | "@deepseek-ai/dsh-authorization"
+        | "@deepseek-ai/dsh-creation-recommendations"
+        | "@deepseek-ai/dsh-host-authentication-token"
+        | "@deepseek-ai/dsh-mcp-account"
+        | "@deepseek-ai/dsh-mcp-resources"
+        | "@deepseek-ai/dsh-message-quotes"
+        | "@deepseek-ai/dsh-office-kit"
+        | "@deepseek-ai/dsh-plugin-manager"
+        | "@deepseek-ai/dsh-plugin-manager/tools"
+        | "@deepseek-ai/dsh-plugin-recommendations"
+        | "@deepseek-ai/dsh-settings"
+        | "@deepseek-ai/dsh-skill-office"
+        | "@deepseek-ai/dsh-terminal-bash"
+        | "@deepseek-ai/dsh-tool-office"
+        | "@deepseek-ai/dsh-tool-subagent/model-selection-settings"
+        | "@deepseek-ai/dsh-tool-workspace-dependencies"
+        | "@deepseek-ai/dsh-upstream-skills"
+        | "@deepseek-ai/dsh-web-app"
+        | "@deepseek-ai/dsh-web-app/startup"
+        | "@deepseek-ai/dsh-web-deepseek-api" => UnregisteredPluginKind::OptionalExtension,
+        _ => UnregisteredPluginKind::Unknown,
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct PluginRegistry {
     plugins: HashMap<String, Arc<dyn Plugin>>,
@@ -99,6 +196,13 @@ impl PluginRegistry {
         ctx: &Context,
         entries: &[EntryOptions],
     ) -> anyhow::Result<Vec<String>> {
+        let loader = ctx.get::<LoaderService>().unwrap_or_else(|| {
+            let svc = LoaderService::new();
+            ctx.provide_named("loader", Arc::clone(&svc));
+            svc
+        });
+        let _ready_guard = LoaderReadyGuard(loader);
+
         let mut mounted = Vec::new();
         let mut pending: Vec<(EntryOptions, Arc<dyn Plugin>)> = Vec::new();
         collect_pending(entries, ctx, self, &mut pending)?;
@@ -186,7 +290,17 @@ fn collect_pending(
         if let Some(plugin) = registry.get(pkg_name) {
             out.push((entry.clone(), Arc::clone(plugin)));
         } else {
-            tracing::warn!("skipping unported/unregistered plugin {pkg_name}");
+            match classify_unregistered_plugin(pkg_name) {
+                UnregisteredPluginKind::ClientOnly | UnregisteredPluginKind::HostInfra => {
+                    tracing::debug!("skipping browser/loader plugin {pkg_name}");
+                }
+                UnregisteredPluginKind::OptionalExtension => {
+                    tracing::info!("skipping optional unmounted extension {pkg_name}");
+                }
+                UnregisteredPluginKind::Unknown => {
+                    tracing::warn!("skipping unported/unregistered plugin {pkg_name}");
+                }
+            }
         }
     }
     Ok(())

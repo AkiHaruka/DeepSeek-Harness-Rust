@@ -132,3 +132,29 @@ impl Plugin for FsLocalPlugin {
         })
     }
 }
+
+/// Sandbox-enforcing filesystem backend (`@deepseek-ai/dsh-fs-sandbox`),
+/// providing `ctx.fs` once `sandboxPolicy` is mounted.
+pub struct SandboxedFsPlugin;
+
+impl Plugin for SandboxedFsPlugin {
+    fn name(&self) -> &'static str {
+        "fs-sandbox"
+    }
+
+    fn inject(&self) -> &'static [&'static str] {
+        &["sandboxPolicy"]
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            FsLocalService::new(ctx);
+            ctx.provide_named("fsSandbox", Arc::new(()));
+            Ok(())
+        })
+    }
+}

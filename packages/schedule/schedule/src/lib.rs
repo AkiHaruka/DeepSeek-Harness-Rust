@@ -615,23 +615,33 @@ fn make_ctx_delivery(ctx: &Context) -> DeliveryFn {
         let ctx = ctx.clone();
         Box::pin(async move {
             let sid = SessionId::from(session_id);
-            let agents = ctx
-                .get::<AgentRegistry>()
-                .ok_or_else(|| anyhow::anyhow!("agents registry not available"))?;
-            let agent = if let Some(existing) = agents.get(&sid) {
-                existing
-            } else {
-                let store = ctx
-                    .get::<SessionStore>()
-                    .ok_or_else(|| anyhow::anyhow!("session store not available"))?;
-                let session = store.resume(&sid, None).await?;
-                let selection = ctx
-                    .get_named("agentDefaultModel")
-                    .and_then(|v| v.downcast::<AgentDefaultModelService>().ok())
-                    .map(|d| d.selection.clone())
-                    .ok_or_else(|| anyhow::anyhow!("default model not configured"))?;
-                agents.create(session, selection).await?
-            };
+            let ctx_fallback = ctx.clone();
+            let agent = ctx
+                .waterfall::<SessionId, anyhow::Result<Arc<dyn dsh_agent::Agent>>, _>(
+                    "schedule/resolve-agent",
+                    sid,
+                    move |target_sid| {
+                        Box::pin(async move {
+                            let agents = ctx_fallback
+                                .get::<AgentRegistry>()
+                                .ok_or_else(|| anyhow::anyhow!("agents registry not available"))?;
+                            if let Some(existing) = agents.get(&target_sid) {
+                                return Ok(existing);
+                            }
+                            let store = ctx_fallback
+                                .get::<SessionStore>()
+                                .ok_or_else(|| anyhow::anyhow!("session store not available"))?;
+                            let session = store.resume(&target_sid, None).await?;
+                            let selection = ctx_fallback
+                                .get_named("agentDefaultModel")
+                                .and_then(|v| v.downcast::<AgentDefaultModelService>().ok())
+                                .map(|d| d.selection.clone())
+                                .ok_or_else(|| anyhow::anyhow!("default model not configured"))?;
+                            agents.create(session, selection).await
+                        })
+                    },
+                )
+                .await?;
             let msg = create_user_message(
                 vec![ContentBlock::Text { text }],
                 MessageSource::Other("schedule".into()),

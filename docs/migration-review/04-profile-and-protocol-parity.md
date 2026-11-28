@@ -4,7 +4,7 @@
 
 首批 Windows 进程验证使用上游 `4b399c39a6` 的未修改 `HarnessClient` 和本地模拟模型。内嵌的 `sdk`、`sdk-minimal` 均通过初始化、图文输入及其会话事件、显式时区、取消和重启续跑。Headless 通过独立进程检查。上游五个模式的补丁可导出配置，包括 SDK 配置中的原版 skill 资源目录表达式。完整官方插件图、所有时区别名、命令完成通知和原版模型请求差分仍待验证。
 
-复现官方装配时按顺序使用 `--bundle-patch <上游 Base>` 和 `--bundle-patch <上游模式补丁>`，并用 `--patch` 追加本地覆盖。这样会用指定文件组成 bundle，避免叠加两套 Base 时重复注册。在原样 Base 与 SDK App 的进程验证中，已修复 OTel 模式反序列化和工具挂载顺序。当前进程停在 `tool-schedule` 需要 `schedules` 的位置，上游 schedule 注入的 `sdkSessionActivation` 尚未由 Rust SDK 提供。SDK JSON-RPC 声明的 `loader` 与其余未注册插件也须核对实际职责后继续移植。
+复现官方装配时按顺序使用 `--bundle-patch <上游 Base>` 和 `--bundle-patch <上游模式补丁>`，并用 `--patch` 追加本地覆盖。这样会用指定文件组成 bundle，避免叠加两套 Base 时重复注册。当前已补齐 `LoaderService`（`loader`）、`SdkJsonRpcPlugin` 的 `sdkSessionActivation` 与 `agents`/`workingDirectory` 注入、`dsh-fs::SandboxedFsPlugin`（`fs-sandbox` 提供 `ctx.fs`）、`schedule/resolve-agent` waterfall（含 `initialize` 就绪屏障与 `scheduledSessions` 共享恢复）、`session.query.completed` 观测、`US/Eastern` / `Asia/Chongqing` / `Etc/UTC` 等 109 个 V8/ICU 时区别名规范化、子代先于根 Agent 的 `shutdown` 清理，以及 `apps/cli` 模块拆分与上游包名别名映射。已使用发布版 `dsh.exe` 对原版 5 套 `--bundle-patch` 配置完成 `--dump-config` 验证（`headless` 103、`sdk` 120、`sdk-minimal` 37、`acp` 103、`web` 211 项），并对内嵌 `sdk`、原版 `base + sdk-app` 与原版 `sdk-minimal` 实跑 stdio JSON-RPC 进程级初始化、创建、复用拒绝与退出（均为 exit 0）。剩余未移植的可选桌面/连接器/前端 UI 插件已在 `dsh-boot` 显式分类并按调试/信息级别记录。
 
 ## C1 启动配置
 

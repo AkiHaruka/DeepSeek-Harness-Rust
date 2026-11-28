@@ -584,6 +584,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tokio",
  "tracing",
 ]
 
@@ -1294,6 +1295,7 @@ dependencies = [
  "dsh-agent",
  "dsh-agent-loop",
  "dsh-attachment",
+ "dsh-boot",
  "dsh-commands",
  "dsh-cordis",
  "dsh-interaction",

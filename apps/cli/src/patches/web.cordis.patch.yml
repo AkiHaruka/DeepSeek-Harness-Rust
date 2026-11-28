@@ -1,0 +1,105 @@
+- id: system-prompt
+  config:
+    personaPrefix: 'You are a coding agent powered by the {{model}} model.'
+- id: approval
+  config:
+    policy: ask
+- insert:
+    - id: storage
+      name: '@deepseek-ai/dsh-storage'
+    - id: storage-json
+      name: '@deepseek-ai/dsh-storage-json'
+      inject: [storageHub]
+      config:
+        root: !!js dshHomePath('storages')
+    - id: storage-sqlite
+      name: '@deepseek-ai/dsh-storage-sqlite'
+      inject: [storageHub]
+      config:
+        path: !!js dshHomePath('storages', 'kv.sqlite')
+    - id: storage-domain
+      name: '@deepseek-ai/dsh-storage-domain'
+      inject: [storageHub]
+      config:
+        backend: sqlite
+    - id: workspace
+      name: '@deepseek-ai/dsh-workspace'
+      inject: [storage]
+    - id: tool-session-list
+      name: '@deepseek-ai/dsh-tool-session-list'
+    - id: session-projection-cache
+      name: '@deepseek-ai/dsh-session-projection-cache'
+      inject: [storage]
+    - id: api-gateway
+      name: '@deepseek-ai/dsh-api-gateway'
+    - id: remote-access
+      name: '@deepseek-ai/dsh-api-remote-access'
+      inject: [typertGateway]
+    - id: api-remotes
+      name: '@deepseek-ai/dsh-api-remotes'
+      inject: [typertGateway]
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      inject: [typertGateway, storage, webStartup]
+      config:
+        host: !!js ctx.webStartup.host ?? '127.0.0.1'
+        port: !!js ctx.webStartup.port ?? 3080
+        trustedHosts: !!js ctx.webStartup.trustedHosts ?? []
+    - id: session-controller
+      name: '@deepseek-ai/dsh-api-session-controller'
+      inject: [typertGateway, sessions, agents]
+    - id: workspace-controller
+      name: '@deepseek-ai/dsh-api-workspace-controller'
+      inject: [typertGateway, workspaceRegistry]
+    - id: settings-controller
+      name: '@deepseek-ai/dsh-api-settings-controller'
+      inject: [typertGateway, storage]
+    - id: job-controller
+      name: '@deepseek-ai/dsh-api-job-controller'
+      inject: [typertGateway, jobs]
+    - id: workspace-files
+      name: '@deepseek-ai/dsh-api-workspace-files'
+      inject: [typertGateway, workingDirectory]
+    - id: terminal-controller
+      name: '@deepseek-ai/dsh-api-terminal-controller'
+      inject: [typertGateway, terminals]
+    - id: mcp-controller
+      name: '@deepseek-ai/dsh-api-mcp-controller'
+      inject: [typertGateway, mcpManager]
+    - id: schedule
+      name: '@deepseek-ai/dsh-schedule'
+      inject: [storage, sessions, agents]
+    - id: tool-schedule
+      name: '@deepseek-ai/dsh-tool-schedule'
+      inject: [tools, schedules]
+    - id: schedule-controller
+      name: '@deepseek-ai/dsh-api-schedule-controller'
+      inject: [typertGateway, schedules]
+    - id: file-upload-controller
+      name: '@deepseek-ai/dsh-api-file-upload-controller'
+      inject: [typertGateway, fileUploads]
+    - id: credentials-controller
+      name: '@deepseek-ai/dsh-api-credentials-controller'
+      inject: [typertGateway, credentials]
+    - id: deepseek-account
+      name: '@deepseek-ai/dsh-deepseek-account'
+      inject: [typertGateway, credentials]
+    - id: session-export-controller
+      name: '@deepseek-ai/dsh-api-session-export-controller'
+      inject: [typertGateway, sessionQuery]
+    - id: config-editor
+      name: '@deepseek-ai/dsh-config-editor'
+      config:
+        profile: web
+    - id: plugin-runtime
+      name: '@deepseek-ai/dsh-plugin-runtime'
+      inject: [typertGateway, tools, commands, systemPrompt]
+    - id: open-in-app
+      name: '@deepseek-ai/dsh-host-open-in-app'
+      inject: [typertGateway]
+    - id: directory-picker-native
+      name: '@deepseek-ai/dsh-host-directory-picker-native'
+      inject: [typertGateway]
+    - id: plugin-inventory
+      name: '@deepseek-ai/dsh-host-plugin-inventory'
+      inject: [typertGateway, configEditor, pluginRuntime]

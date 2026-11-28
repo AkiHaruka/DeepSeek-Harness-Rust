@@ -1,0 +1,345 @@
+- insert:
+    - id: llm
+      name: '@deepseek-ai/dsh-llm'
+    - id: session
+      name: '@deepseek-ai/dsh-session'
+    - id: scope
+      name: '@deepseek-ai/dsh-scope'
+    - id: session-projection
+      name: '@deepseek-ai/dsh-session-projection'
+    - id: commands
+      name: '@deepseek-ai/dsh-commands'
+    - id: agent
+      name: '@deepseek-ai/dsh-agent'
+    - id: agent-default-model
+      name: '@deepseek-ai/dsh-agent-default-model'
+      config:
+        provider: deepseek-official
+        model: deepseek-flash
+    - id: llm-retry
+      name: '@deepseek-ai/dsh-llm-retry'
+    - id: session-persistence-jsonl
+      name: '@deepseek-ai/dsh-session-persistence-jsonl'
+      config:
+        root: !!js dshHomePath('sessions')
+    - id: working-directory
+      name: '@deepseek-ai/dsh-working-directory'
+    - id: subprocess
+      name: '@deepseek-ai/dsh-subprocess-local'
+    - id: sandbox
+      name: '@deepseek-ai/dsh-sandbox-local'
+    - id: sandbox-policy
+      name: '@deepseek-ai/dsh-sandbox-policy'
+      config:
+        mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+        workspaceRoot: !!js process.cwd()
+    - id: approval
+      name: '@deepseek-ai/dsh-user-approval'
+      config:
+        policy: !!js "(process.env.DSH_PERMISSION_MODE ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"
+    - id: permission
+      name: '@deepseek-ai/dsh-permission-presets'
+      config:
+        presets:
+          read-only:
+            sandbox: read-only
+            approval: ask
+          workspace-write:
+            sandbox: workspace-write
+            approval: ask
+          danger-full-access:
+            sandbox: danger-full-access
+            approval: never
+    - id: shell-env
+      name: '@deepseek-ai/dsh-shell-env'
+    - id: jobs
+      name: '@deepseek-ai/dsh-jobs-local'
+    - id: tools
+      name: '@deepseek-ai/dsh-tools'
+    - id: system-prompt
+      name: '@deepseek-ai/dsh-system-prompt'
+      config:
+        personaPrefix: ''
+    - id: fs-sandbox
+      name: '@deepseek-ai/dsh-fs-sandbox'
+    - id: fs-local
+      name: '@deepseek-ai/dsh-fs-local'
+    - id: tool-fs
+      name: '@deepseek-ai/dsh-tool-fs'
+      config:
+        applyPatch: false
+    - id: tool-fs-search
+      name: '@deepseek-ai/dsh-tool-fs-search'
+      config:
+        sampleOverCapGlobResults: false
+    - id: bash-local
+      name: '@deepseek-ai/dsh-bash-local'
+      disabled: !!js process.platform === 'win32'
+    - id: pwsh-local
+      name: '@deepseek-ai/dsh-pwsh-local'
+      disabled: !!js process.platform !== 'win32'
+    - id: tool-bash
+      name: '@deepseek-ai/dsh-tool-bash'
+      disabled: !!js process.platform === 'win32'
+    - id: tool-pwsh
+      name: '@deepseek-ai/dsh-tool-pwsh'
+      disabled: !!js process.platform !== 'win32'
+    - id: tool-jobs
+      name: '@deepseek-ai/dsh-tool-jobs'
+    - id: timeout-policy
+      name: '@deepseek-ai/dsh-tool-call-timeout-policy'
+    - id: token-meter
+      name: '@deepseek-ai/dsh-token-meter'
+    - id: spill-local
+      name: '@deepseek-ai/dsh-spill-local'
+    - id: spill-policy
+      name: '@deepseek-ai/dsh-spill-policy'
+      config:
+        maxInlineTokens: 12500
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 8192
+        headChars: 4096
+        tailChars: 1024
+    - id: compaction-basic
+      name: '@deepseek-ai/dsh-compaction-basic'
+    - id: repeat-tool-reminder
+      name: '@deepseek-ai/dsh-repeat-tool-reminder'
+      config:
+        thresholds: [3, 5, 8]
+        argumentsPreviewChars: 500
+    - id: agent-instructions
+      name: '@deepseek-ai/dsh-agent-instructions'
+      config:
+        maxBytes: 65536
+    - id: tool-todo
+      name: '@deepseek-ai/dsh-tool-todo'
+      config:
+        allowParallelInProgress: true
+    - id: plan-mode
+      name: '@deepseek-ai/dsh-plan-mode'
+    - id: session-checkpoint-policy
+      name: '@deepseek-ai/dsh-session-checkpoint-policy'
+    - id: session-query-sqlite
+      name: '@deepseek-ai/dsh-session-query-sqlite'
+      config:
+        path: !!js dshHomePath('indexes', 'session-query.sqlite')
+        openAt: first-search
+    - id: tool-session-search
+      name: '@deepseek-ai/dsh-tool-session-search'
+    - id: session-log-export
+      name: '@deepseek-ai/dsh-session-log-export'
+    - id: subagent
+      name: '@deepseek-ai/dsh-subagent'
+    - id: subagent-spawn-in-process
+      name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+      config:
+        providerName: spawn
+    - id: subagent-fork-in-process
+      name: '@deepseek-ai/dsh-subagent-fork-in-process'
+      config:
+        providerName: fork
+    - id: tool-subagent-control
+      name: '@deepseek-ai/dsh-tool-subagent-control'
+    - id: tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: subagent
+    - id: tool-subagent-fork
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: fork
+        toolName: subagent_fork
+    - id: web
+      name: '@deepseek-ai/dsh-web'
+    - id: web-fetch-http
+      name: '@deepseek-ai/dsh-web-fetch-http'
+    - id: web-search-deepseek
+      name: '@deepseek-ai/dsh-web-search-deepseek'
+      config:
+        apiKeyEnv: DEEPSEEK_API_KEY
+    - id: tool-web
+      name: '@deepseek-ai/dsh-tool-web'
+      config:
+        fetch: true
+        searchTimeoutMs: 60000
+    - id: agent-loop
+      name: '@deepseek-ai/dsh-agent-loop'
+    - id: credentials
+      name: '@deepseek-ai/dsh-credentials'
+    - id: credentials-local
+      name: '@deepseek-ai/dsh-credentials-local'
+    - id: attachment-local
+      name: '@deepseek-ai/dsh-attachment-local'
+    - id: file-upload
+      name: '@deepseek-ai/dsh-file-upload'
+    - id: user-questions
+      name: '@deepseek-ai/dsh-user-questions'
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+    - id: mcp-manager
+      name: '@deepseek-ai/dsh-mcp-manager'
+      config:
+        servers: {}
+    - id: lsp
+      name: '@deepseek-ai/dsh-lsp'
+    - id: lsp-stdio
+      name: '@deepseek-ai/dsh-lsp-stdio'
+      config:
+        servers: {}
+    - id: tool-lsp
+      name: '@deepseek-ai/dsh-tool-lsp'
+    - id: skill-filesystem
+      name: '@deepseek-ai/dsh-skill-filesystem'
+    - id: tool-skill
+      name: '@deepseek-ai/dsh-tool-skill'
+    - id: fs-observation-policy
+      name: '@deepseek-ai/dsh-fs-observation-policy'
+    - id: tool-str-replace-editor
+      name: '@deepseek-ai/dsh-tool-str-replace-editor'
+    - id: tool-bash-persistent
+      name: '@deepseek-ai/dsh-tool-bash-persistent'
+      disabled: !!js process.platform === 'win32'
+    - id: tool-pwsh-persistent
+      name: '@deepseek-ai/dsh-tool-pwsh-persistent'
+      disabled: !!js process.platform !== 'win32'
+    - id: command-compact
+      name: '@deepseek-ai/dsh-command-compact'
+    - id: compaction-image-offload
+      name: '@deepseek-ai/dsh-compaction-image-offload'
+    - id: terminal
+      name: '@deepseek-ai/dsh-terminal'
+    - id: tool-terminal
+      name: '@deepseek-ai/dsh-tool-terminal'
+    - id: terminal-panel
+      name: '@deepseek-ai/dsh-terminal-panel'
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
+    - id: persona
+      name: '@deepseek-ai/dsh-persona'
+    - id: command-preset
+      name: '@deepseek-ai/dsh-command-preset'
+    - id: goal
+      name: '@deepseek-ai/dsh-goal'
+    - id: command-goal
+      name: '@deepseek-ai/dsh-command-goal'
+    - id: tool-goal
+      name: '@deepseek-ai/dsh-tool-goal'
+    - id: goal-round-driver
+      name: '@deepseek-ai/dsh-goal-round-driver'
+    - id: agent-team
+      name: '@deepseek-ai/dsh-agent-team'
+    - id: tool-agent-team
+      name: '@deepseek-ai/dsh-tool-agent-team'
+    - id: deliverable-file-references
+      name: '@deepseek-ai/dsh-deliverable-file-references'
+    - id: tool-present
+      name: '@deepseek-ai/dsh-tool-present'
+    - id: workspace-changes
+      name: '@deepseek-ai/dsh-workspace-changes'
+    - id: session-title
+      name: '@deepseek-ai/dsh-session-title'
+    - id: session-stats
+      name: '@deepseek-ai/dsh-session-stats'
+    - id: session-turn-outline
+      name: '@deepseek-ai/dsh-session-turn-outline'
+    - id: time-context
+      name: '@deepseek-ai/dsh-time-context'
+    - id: file-reference-local
+      name: '@deepseek-ai/dsh-file-reference-local'
+    - id: session-reference
+      name: '@deepseek-ai/dsh-session-reference'
+    - id: tmux-context
+      name: '@deepseek-ai/dsh-tmux-context'
+    - id: tool-session-control
+      name: '@deepseek-ai/dsh-tool-session-control'
+    - id: otel
+      name: '@deepseek-ai/dsh-otel'
+    - id: command-feedback
+      name: '@deepseek-ai/dsh-command-feedback'
+    - id: message-feedback
+      name: '@deepseek-ai/dsh-message-feedback'
+    - id: session-telemetry-otel
+      name: '@deepseek-ai/dsh-session-telemetry-otel'
+    - id: ssh
+      name: '@deepseek-ai/dsh-ssh'
+    - id: deepseek-auth
+      name: '@deepseek-ai/dsh-deepseek-auth'
+    - id: deepseek-llm-api-extensions
+      name: '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+    - id: session-log-deepseek
+      name: '@deepseek-ai/dsh-session-log-deepseek'
+    - id: plugin-package-inventory-deepseek
+      name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
+    - id: llm-deepseek
+      name: '@deepseek-ai/dsh-llm-deepseek-api-key'
+    - id: llm-deepseek-account
+      name: '@deepseek-ai/dsh-llm-deepseek-account'
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers: {}
+    - id: tool-executor-native
+      name: '@deepseek-ai/dsh-tool-executor-native'
+    - id: ptc-runtime
+      name: '@deepseek-ai/dsh-ptc-runtime'
+    - id: workflow-ptc
+      name: '@deepseek-ai/dsh-workflow-ptc'
+    - id: tool-workflow
+      name: '@deepseek-ai/dsh-tool-workflow'
+    - id: ralph
+      name: '@deepseek-ai/dsh-ralph'
+    - id: browser-policy
+      name: '@deepseek-ai/dsh-browser-policy'
+      inject: [tools]
+    - id: generative-ui
+      name: '@deepseek-ai/dsh-generative-ui'
+      inject: [tools, systemPrompt]
+    - id: office-preview
+      name: '@deepseek-ai/dsh-office-preview'
+      inject: [tools]
+    - id: speech
+      name: '@deepseek-ai/dsh-speech'
+      inject: [tools]
+      disabled: true
+    - id: worktree
+      name: '@deepseek-ai/dsh-experimental-worktree'
+    - id: tool-worktree
+      name: '@deepseek-ai/dsh-experimental-tool-worktree'
+    - id: forge
+      name: '@deepseek-ai/dsh-experimental-forge'
+    - id: forge-session
+      name: '@deepseek-ai/dsh-experimental-forge-session'
+    - id: webhook
+      name: '@deepseek-ai/dsh-webhook'
+    - id: cli-accounts
+      name: '@deepseek-ai/dsh-cli-accounts'
+    - id: hooks-claude-code
+      name: '@deepseek-ai/dsh-hooks-claude-code'
+      disabled: true
+    - id: hooks-codex
+      name: '@deepseek-ai/dsh-hooks-codex'
+      disabled: true
+    - id: feishu
+      name: '@deepseek-ai/dsh-feishu'
+      disabled: true
+    - id: dingtalk
+      name: '@deepseek-ai/dsh-dingtalk'
+      disabled: true
+    - id: wecom
+      name: '@deepseek-ai/dsh-wecom'
+      disabled: true
+    - id: tencent-meeting
+      name: '@deepseek-ai/dsh-tencent-meeting'
+      disabled: true
+    - id: linear
+      name: '@deepseek-ai/dsh-linear'
+      disabled: true
+    - id: notion
+      name: '@deepseek-ai/dsh-notion'
+      disabled: true
+    - id: tencent-docs
+      name: '@deepseek-ai/dsh-tencent-docs'
+      disabled: true

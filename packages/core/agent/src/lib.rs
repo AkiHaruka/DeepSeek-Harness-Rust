@@ -249,6 +249,24 @@ impl AgentRegistry {
     pub fn get(&self, id: &SessionId) -> Option<Arc<dyn Agent>> {
         self.agents.read().get(id).cloned()
     }
+
+    /// Remove and dispose one resident `Agent` from the registry, cancelling any
+    /// active/parked work and emitting `"agent/disposed"`.
+    pub fn dispose_agent(&self, id: &SessionId) -> Option<Arc<dyn Agent>> {
+        let agent = self.agents.write().remove(id)?;
+        agent.cancel(AgentCancelCause::Disposed);
+        self.ctx.emit("agent/disposed", &Arc::clone(&agent));
+        Some(agent)
+    }
+
+    /// Dispose an `Agent` and wait until its loop reaches idle.
+    pub async fn dispose_and_wait(&self, id: &SessionId) -> bool {
+        let Some(agent) = self.dispose_agent(id) else {
+            return false;
+        };
+        let _ = agent.when_idle().await;
+        true
+    }
 }
 
 pub struct AgentPlugin;
