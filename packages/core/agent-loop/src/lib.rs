@@ -358,7 +358,15 @@ impl ReactLoopAgent {
                 let tools_svc = scoped_ctx.get::<ToolsService>();
                 let executor = dsh_tools::get_tool_executor(&scoped_ctx);
                 let visible_tools = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
-                let tool_schemas = executor.describe(&visible_tools);
+                let described_tools = executor.describe(&visible_tools);
+                let tool_schemas = scoped_ctx
+                    .get::<SystemPromptService>()
+                    .map(|sp| sp.order_tools(described_tools.clone()))
+                    .unwrap_or_else(|| {
+                        let mut sorted = described_tools;
+                        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                        sorted
+                    });
 
                 let header = EpochHeader {
                     config: proposed_config.clone(),
@@ -500,21 +508,18 @@ impl ReactLoopAgent {
                     );
                 }
 
-                let mut history: Vec<RequestMessage> = self
+                if first_attempt_in_step
+                    && let Some(sp) = scoped_ctx.get::<SystemPromptService>()
+                {
+                    admit_runtime_context_snapshot(&self.session, &sp);
+                }
+
+                let history: Vec<RequestMessage> = self
                     .session
                     .derive_messages()
                     .into_iter()
                     .map(RequestMessage::Durable)
                     .collect();
-                if let Some(sp) = scoped_ctx.get::<SystemPromptService>() {
-                    let dyn_ctx = sp.assemble_context(self.session.id());
-                    if !dyn_ctx.is_empty() {
-                        history.push(RequestMessage::Input(dsh_llm::RequestUserInput {
-                            role: "user".into(),
-                            content: vec![ContentBlock::Text { text: dyn_ctx }],
-                        }));
-                    }
-                }
 
                 let gen_opts = GenerateOptions {
                     provider: proposed_config.provider.clone(),
@@ -1118,6 +1123,90 @@ fn has_active_system_head(session: &Session) -> bool {
         .derive_messages()
         .iter()
         .any(|m| matches!(m, dsh_llm::Message::System(_)))
+}
+
+fn admit_runtime_context_snapshot(session: &Arc<Session>, sp: &SystemPromptService) {
+    let sections = sp.render_context_sections(session.id());
+    let derived = session.derive_messages();
+
+    // Find the latest runtime-context message on the active surface.
+    let last_rc = derived.iter().rev().find_map(|m| {
+        let dsh_llm::Message::User(u) = m else {
+            return None;
+        };
+        let dsh_llm::MessageSource::Other(ref val) = u.source else {
+            return None;
+        };
+        if val.get("kind").and_then(|v| v.as_str()) == Some("runtime-context") {
+            Some(val)
+        } else {
+            None
+        }
+    });
+
+    if sections.is_empty() {
+        let had_active_snapshot = last_rc
+            .and_then(|v| v.get("form").and_then(|f| f.as_str()))
+            .is_some_and(|form| form == "snapshot");
+        if had_active_snapshot {
+            let msg = dsh_llm::create_user_message(
+                vec![ContentBlock::Text {
+                    text: "<system-reminder>\nEarlier runtime-context snapshots no longer apply.\n</system-reminder>".to_string(),
+                }],
+                dsh_llm::MessageSource::Other(serde_json::json!({
+                    "kind": "runtime-context",
+                    "form": "cleared",
+                })),
+            );
+            let _ = session.append(
+                SessionEventData::UserMessage(msg),
+                Some(SurfaceOp::append()),
+                None,
+            );
+        }
+        return;
+    }
+
+    let sections_json: Vec<serde_json::Value> = sections
+        .iter()
+        .map(|s| serde_json::json!({ "name": s.name, "text": s.text }))
+        .collect();
+
+    let unchanged = last_rc.is_some_and(|prev| {
+        prev.get("form").and_then(|f| f.as_str()) == Some("snapshot")
+            && prev
+                .get("sections")
+                .and_then(|s| s.as_array())
+                .is_some_and(|arr| *arr == sections_json)
+    });
+    if unchanged {
+        return;
+    }
+
+    let intro = if last_rc.is_some() {
+        "The following information supersedes earlier runtime-context snapshots."
+    } else {
+        "The following information describes your current session:"
+    };
+    let body = sections
+        .iter()
+        .map(|s| s.text.replace("</system-reminder>", "<\\/system-reminder>"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let text = format!("<system-reminder>\n{intro}\n\n{body}\n</system-reminder>");
+    let msg = dsh_llm::create_user_message(
+        vec![ContentBlock::Text { text }],
+        dsh_llm::MessageSource::Other(serde_json::json!({
+            "kind": "runtime-context",
+            "form": "snapshot",
+            "sections": sections_json,
+        })),
+    );
+    let _ = session.append(
+        SessionEventData::UserMessage(msg),
+        Some(SurfaceOp::append()),
+        None,
+    );
 }
 
 struct ReactLoopFactory {

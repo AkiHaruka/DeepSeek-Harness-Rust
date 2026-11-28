@@ -136,6 +136,7 @@ async fn setup_runtime(
         ctx.clone(),
         SystemPromptConfig {
             persona_prefix: "Test {{model}}".into(),
+            ..Default::default()
         },
     );
     let tools = ToolsService::new(ctx.clone());

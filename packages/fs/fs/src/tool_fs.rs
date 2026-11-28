@@ -129,14 +129,51 @@ impl Plugin for ToolFsPlugin {
             }
 
             if let Some(sp) = ctx.get::<SystemPromptService>() {
-                sp.add_section(
-                    ctx,
-                    PromptSection {
-                        name: "tool-fs".into(),
-                        order: 20,
-                        text: "Use `read`, `write`, and `edit` for inspecting and modifying files instead of shell commands. Prefer `edit` for surgical changes to existing files.".into(),
-                    },
-                );
+                if cfg.read {
+                    sp.add_section(
+                        ctx,
+                        PromptSection {
+                            name: "tool:read".into(),
+                            order: dsh_system_prompt::section_orders::TOOL_READ,
+                            text: "Use the read tool — not shell commands like cat, sed, head, or tail — to inspect text files. Use offset and limit to read a line range or continue a large file.".into(),
+                        },
+                    );
+                }
+                if cfg.write {
+                    let write_text = if cfg.edit {
+                        "Read an existing file before overwriting it with write and prefer edit for targeted changes."
+                    } else {
+                        "Read an existing file before overwriting it with write."
+                    };
+                    sp.add_section(
+                        ctx,
+                        PromptSection {
+                            name: "tool:write".into(),
+                            order: dsh_system_prompt::section_orders::TOOL_WRITE,
+                            text: write_text.into(),
+                        },
+                    );
+                }
+                if cfg.edit {
+                    sp.add_section(
+                        ctx,
+                        PromptSection {
+                            name: "tool:edit".into(),
+                            order: dsh_system_prompt::section_orders::TOOL_EDIT,
+                            text: "Read a file before editing it unless you just created or edited it in this session.".into(),
+                        },
+                    );
+                }
+                if cfg.apply_patch {
+                    sp.add_section(
+                        ctx,
+                        PromptSection {
+                            name: "tool:apply_patch".into(),
+                            order: dsh_system_prompt::section_orders::TOOL_APPLY_PATCH,
+                            text: "Prefer apply_patch over separate edit calls for changes across files or separated regions. Give every hunk enough surrounding context lines to match one place in the current file. The whole patch is checked first (syntax, hunk matching, missing files) and a rejected patch changes nothing; once applying starts, operations run in order, stop at the first failure, and are not rolled back, so re-read affected files before retrying when needed.".into(),
+                        },
+                    );
+                }
             }
             Ok(())
         })
@@ -153,13 +190,13 @@ impl ToolDefinition for ReadTool {
         ToolSchema {
             defer_loading: None,
             name: "read".into(),
-            description: "Read a UTF-8 text file with 1-based line numbers and bounded windowing.".into(),
+            description: "Read a UTF-8 text file and return line-numbered content.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "file_path": { "type": "string", "description": "Path to the file to read." },
-                    "offset": { "type": "integer", "minimum": 1, "description": "1-based starting line number." },
-                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to return." }
+                    "file_path": { "type": "string", "description": "Path to read, resolved by the filesystem backend." },
+                    "offset": { "type": "number", "description": "1-based first line to return. Defaults to 1." },
+                    "limit": { "type": "number", "description": format!("Maximum number of lines to return. Defaults to {}.", self.cfg.read_limit) }
                 },
                 "required": ["file_path"]
             }),
@@ -273,12 +310,12 @@ impl ToolDefinition for WriteTool {
         ToolSchema {
             defer_loading: None,
             name: "write".into(),
-            description: "Write UTF-8 text to a file, creating parent directories if needed.".into(),
+            description: "Create or fully replace a UTF-8 text file.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "file_path": { "type": "string", "description": "Destination file path." },
-                    "content": { "type": "string", "description": "Full text content to write." }
+                    "file_path": { "type": "string", "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments." },
+                    "content": { "type": "string", "description": "Full UTF-8 text content to write." }
                 },
                 "required": ["file_path", "content"]
             }),
@@ -360,10 +397,10 @@ impl ToolDefinition for EditTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "file_path": { "type": "string", "description": "Path to the file to edit." },
-                    "old_string": { "type": "string", "description": "Exact text to replace." },
-                    "new_string": { "type": "string", "description": "Replacement text." },
-                    "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match." }
+                    "file_path": { "type": "string", "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments." },
+                    "old_string": { "type": "string", "description": "Literal text to replace." },
+                    "new_string": { "type": "string", "description": "Literal replacement text. Use an empty string to delete the match." },
+                    "replace_all": { "type": "boolean", "description": "Replace all matches. Defaults to false; when false, old_string must appear exactly once." }
                 },
                 "required": ["file_path", "old_string", "new_string"]
             }),
@@ -493,23 +530,28 @@ impl ToolDefinition for ApplyPatchTool {
         ToolSchema {
             defer_loading: None,
             name: "apply_patch".into(),
-            description: "Apply a multi-file patch in `*** Begin Patch` format.".into(),
+            description: "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "patch": { "type": "string", "description": "Patch text." }
+                    "input": { "type": "string", "description": "Patch text: start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines; *** Update File: path, optionally followed by *** Move to: path, with @@ or @@ context and space-prefixed context, + added, or - removed lines; *** End of File anchors the last hunk to the file end. Use *** Delete File: path to delete. Paths are relative to the Session working directory." }
                 },
-                "required": ["patch"]
+                "required": ["input"]
             }),
         }
     }
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(patch_text) = exec.arguments.get("patch").and_then(|v| v.as_str()) else {
+            let Some(patch_text) = exec
+                .arguments
+                .get("input")
+                .or_else(|| exec.arguments.get("patch"))
+                .and_then(|v| v.as_str())
+            else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
-                    "apply_patch requires string parameter `patch`",
+                    "apply_patch requires string parameter `input`",
                 );
             };
             match apply_codex_patch(&self.fs, &exec.session_id, patch_text).await {

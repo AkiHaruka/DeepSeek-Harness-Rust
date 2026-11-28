@@ -609,8 +609,8 @@ impl Plugin for ToolGoalPlugin {
                     ctx,
                     PromptSection {
                         name: "tool:goal".into(),
-                        order: 28,
-                        text: "Use `get_goal`, `create_goal`, and `update_goal` to persist long-running objectives across automatic continuation rounds."
+                        order: dsh_system_prompt::section_orders::TOOL_GOAL,
+                        text: "create_goal may infer goal intent from a direct human request in any language. After session resume or fork, an active goal is disarmed: when a human asks to continue or resume in any wording or language, use update_goal action resume to rearm it. Mark complete only when the objective is actually achieved. Mark blocked only after the same blocking condition persists for at least 3 consecutive goal rounds, and report that concrete condition in blocked_reason; difficulty, uncertainty, or useful remaining work is not blocked."
                             .into(),
                     },
                 );
@@ -709,7 +709,7 @@ impl ToolDefinition for CreateGoalTool {
         ToolSchema {
             defer_loading: None,
             name: "create_goal".into(),
-            description: "Create a persisted goal that keeps this session working across automatic continuation rounds.".into(),
+            description: "Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

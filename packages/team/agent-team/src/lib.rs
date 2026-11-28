@@ -1063,9 +1063,9 @@ impl Plugin for ToolAgentTeamPlugin {
                 let d2 = prompt.add_section(
                     ctx,
                     PromptSection {
-                        name: "team-tools".into(),
-                        order: 59,
-                        text: "Team tools operate on the Lead session's shared task DAG when enabled.".into(),
+                        name: "team:policy".into(),
+                        order: dsh_system_prompt::section_orders::TEAM_POLICY,
+                        text: "Agent Teams is available in this session.\n\nThe Team Lead and all teammates share the same working directory and filesystem. Edits are immediately visible to every member. Split write work into disjoint scopes, record expected write scopes on shared tasks, and use task dependencies when work must be ordered. Write-scope overlap is advisory, not a lock.\n\nUse the names returned by subagent, subagent_fork, or list_agents as owner when assigning or filtering shared tasks. The root can reassign tasks to itself or any continuable descendant; other agents claim ready tasks themselves. Shared-task workflow is list, get, claim with the current revision, perform the work, then complete. Task readiness never starts an owner. The root agent must wait for required teammates before giving the final answer.\n\nTask changes do not end wait_agent calls, add inbox messages, or start idle agents. Use send_message when another agent needs to act on a task.".into(),
                     },
                 );
                 ctx.fiber().add_disposer(d2);

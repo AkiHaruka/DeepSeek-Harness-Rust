@@ -114,8 +114,8 @@ impl Plugin for ToolTerminalPlugin {
                     ctx,
                     PromptSection {
                         name: "tool:pty".into(),
-                        order: 26,
-                        text: "Use a terminal session (`terminal_open`, `terminal_send`, `terminal_read`, `terminal_signal`, `terminal_close`, `terminal_list`) only when work needs persistent terminal state or interactive stdin; prefer shell/read/write/edit for bounded one-shot operations."
+                        order: dsh_system_prompt::section_orders::TOOL_PTY,
+                        text: "Use a terminal session only when work needs persistent terminal state or interactive stdin; prefer shell/read/write/edit for bounded one-shot operations. Track every terminal session id and close sessions that no longer matter. An inferred_idle or timeout result does not prove the foreground command exited."
                             .into(),
                     },
                 );

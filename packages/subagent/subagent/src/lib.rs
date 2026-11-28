@@ -356,17 +356,18 @@ impl Plugin for ToolSubagentPlugin {
                 .get_provider(&cfg.provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown subagent provider {:?}", cfg.provider))?;
             let inherits = provider.mode == SubagentMode::Fork;
-            let d = control::register_delegation_tool(ctx, sub, &cfg, inherits)?;
+            let d = control::register_delegation_tool(ctx, Arc::clone(&sub), &cfg, inherits)?;
             ctx.fiber().add_disposer(d);
 
             if let Some(sp) = ctx.get::<SystemPromptService>() {
+                let max_active = sub.max_active_subagents();
                 sp.add_section(
                     ctx,
                     PromptSection {
-                        name: format!("tool-{}", cfg.tool_name),
-                        order: 40,
+                        name: format!("tool:{}", cfg.tool_name),
+                        order: dsh_system_prompt::section_orders::TOOL_SUBAGENT,
                         text: format!(
-                            "Use `{}` to delegate scoped subtasks to a child agent.",
+                            "Start independent delegations with `{}` together in one assistant message and continue useful work while they run. The concurrency limit of all the subagents is {max_active}. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.\n\nBash, formatters, code generators, and scripts can overwrite concurrent edits without conflict detection; coordinate their changes explicitly. The agent integrating the work must review the final diff and run relevant tests.",
                             cfg.tool_name
                         ),
                     },
@@ -387,9 +388,9 @@ struct SubagentDelegationTool {
 impl ToolDefinition for SubagentDelegationTool {
     fn schema(&self) -> ToolSchema {
         let desc = if self.inherits_parent_context {
-            "Delegate a task to a subagent seeded with this conversation's completed turns."
+            "Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps."
         } else {
-            "Delegate a self-contained task to a fresh subagent with its own context."
+            "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps."
         };
         ToolSchema {
             defer_loading: None,

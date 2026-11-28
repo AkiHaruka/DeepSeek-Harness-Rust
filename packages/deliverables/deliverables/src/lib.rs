@@ -16,7 +16,7 @@ use dsh_util::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const FILE_REFERENCE_PROMPT: &str = "Prefer showing the primary results within your final response alongside a brief explanation. Use ![Description](</absolute/path/to/image.png>) when an image supports an explanation or comparison. Use [Description](</absolute/path/to/image.png>) when referring to an image or listing files. Enclose Markdown file destinations in angle brackets, especially paths containing spaces. Do not call present just to list edited source files, or run commands to check whether a diff view will appear. Use present to publish complete deliverables, including images, Office documents, spreadsheets, and slide decks, when separate access helps the user. Outside commands, configuration expressions, and code blocks, link every mention of an existing file, including repeats and tables, to its absolute path; append #L24 or #L24-L30 to the target for known lines.";
+const FILE_REFERENCE_PROMPT: &str = "Prefer showing the primary results within your final response alongside a brief explanation. Use ![Description](</absolute/path/to/image.png>) when an image supports an explanation or comparison. Use [Description](</absolute/path/to/image.png>) when referring to an image or listing files. Enclose Markdown file destinations in angle brackets, especially paths containing spaces. Do not call present just to list edited source files, or run commands to check whether a diff view will appear. Use present to publish complete deliverables, including images, Office documents, spreadsheets, and slide decks, when separate access helps the user. Hosts that support file cards can show the presented file with preview and open actions. Avoid repeating results already shown inline unless the separate card adds useful access. Outside commands, configuration expressions, and code blocks, link every mention of an existing file, including repeats and tables, to its absolute path; append #L24 or #L24-L30 to the target for known lines. Use the filename or a clear alias as the label, adding only enough parent directories to distinguish files; keep full paths out of labels. Default to the name alone; when precise locations matter, append :24 or :24–30, with no # or L in the line suffix.";
 
 // ── 1. DeliverableFileReferencesPlugin ──────────────────────────────────────
 
@@ -36,7 +36,7 @@ impl Plugin for DeliverableFileReferencesPlugin {
                 ctx,
                 PromptSection {
                     name: "ui:deliverable-file-references".into(),
-                    order: 42,
+                    order: dsh_system_prompt::section_orders::DELIVERABLE_FILE_REFERENCES,
                     text: FILE_REFERENCE_PROMPT.into(),
                 },
             );
@@ -76,17 +76,19 @@ impl ToolDefinition for PresentTool {
         ToolSchema {
             defer_loading: None,
             name: "present".into(),
-            description: "Publish complete workspace deliverable files (reports, images, archives, spreadsheets, slide decks) for the user.".into(),
+            description: "Declare existing files as final deliverables for the user. Hosts may show presented files only after your turn ends, so call it once the files are final. If the user needs to review files earlier, such as before a tool call that waits for their answer, link them in your message instead. Use it when the user needs a separate file, especially Office documents, spreadsheets, and slide decks; prefer your final response when that suffices. The user opens the current files; their contents are not copied.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "files": {
                         "type": "array",
+                        "description": "Usually the 1-2 most important deliverables; at most 4 per call.",
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
-                                "path": { "type": "string" },
-                                "description": { "type": "string" }
+                                "path": { "type": "string", "description": "Path of an existing regular file. Relative paths use the Session working directory." },
+                                "description": { "type": "string", "description": "Brief description for the user." }
                             },
                             "required": ["path"]
                         }

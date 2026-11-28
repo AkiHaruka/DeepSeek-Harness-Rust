@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 pub const DEFAULT_MAX_RESULTS: usize = 20;
 pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[".git", "node_modules", "target", ".dsh", ".venv"];
-pub const FILE_REFERENCE_PROMPT: &str = "Users may reference repository files inline with `@path` or `@[label](path)`. Treat referenced paths as hints to inspect relevant files directly.";
+pub const FILE_REFERENCE_PROMPT: &str = "Tokens prefixed with @ are paths the user explicitly referenced. Relative paths resolve from the workspace root; absolute paths identify files or directories on the host. A trailing slash marks a directory: list it when its contents matter. Anything else is a file: use the read tool when its contents are needed, and do not claim to have inspected it before reading. @\"...\" quotes a path containing spaces.";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,8 +235,8 @@ impl Plugin for FileReferenceLocalPlugin {
                 sp.add_section(
                     ctx,
                     PromptSection {
-                        name: "file-reference".into(),
-                        order: 25,
+                        name: "context:file-reference".into(),
+                        order: dsh_system_prompt::section_orders::FILE_REFERENCE,
                         text: FILE_REFERENCE_PROMPT.into(),
                     },
                 );

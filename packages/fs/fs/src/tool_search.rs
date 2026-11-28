@@ -119,15 +119,23 @@ struct GlobTool {
 
 impl ToolDefinition for GlobTool {
     fn schema(&self) -> ToolSchema {
+        let over_cap = if self.cfg.sample_over_cap_glob_results {
+            "is sampled across top-level entries"
+        } else {
+            "keeps the first paths"
+        };
         ToolSchema {
             defer_loading: None,
             name: "glob".into(),
-            description: "Find files matching a glob pattern while respecting .gitignore.".into(),
+            description: format!(
+                "Find files, not directories, whose paths match a glob pattern, including hidden and ignored files. Returns up to {} paths in modification-time order; a larger result {over_cap} and reports where the complete list was saved.",
+                self.cfg.glob_max_results
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Glob pattern (e.g. **/*.rs)." },
-                    "path": { "type": "string", "description": "Optional directory to search." }
+                    "pattern": { "type": "string", "description": "Glob pattern to match file paths against (e.g. \"**/*.ts\", \"src/**/*.test.js\"). A pattern with no \"/\" matches the basename at any depth, so \"*\" and \"*.ts\" both search the whole tree; include a separator to anchor the depth." },
+                    "path": { "type": "string", "description": "Directory to search in. Defaults to the session workspace; a relative path resolves against it." }
                 },
                 "required": ["pattern"]
             }),
@@ -251,22 +259,16 @@ impl ToolDefinition for GrepTool {
         ToolSchema {
             defer_loading: None,
             name: "grep".into(),
-            description: "Search file contents using regex while respecting .gitignore.".into(),
+            description: format!(
+                "Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to {} matches; a larger result reports where the complete match list was saved.",
+                self.cfg.grep_max_matches
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Regular expression to search for." },
-                    "path": { "type": "string", "description": "Optional file or directory to search." },
-                    "include": { "type": "string", "description": "One positive glob filter for which files to search (e.g. \"*.rs\", \"*.{ts,tsx}\")." },
-                    "glob": { "type": "string", "description": "Alias for include." },
-                    "output_mode": {
-                        "type": "string",
-                        "enum": ["content", "files_with_matches", "count"],
-                        "description": "Output mode (defaults to upstream grouped content)."
-                    },
-                    "-i": { "type": "boolean", "description": "Case insensitive search." },
-                    "-C": { "type": "integer", "description": "Context lines before and after each match." },
-                    "head_limit": { "type": "integer", "description": "Maximum number of output items." }
+                    "pattern": { "type": "string", "description": "Regular expression to search for (ripgrep syntax)." },
+                    "path": { "type": "string", "description": "File or directory to search. Defaults to the session workspace; a relative path resolves against it." },
+                    "include": { "type": "string", "description": "One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported." }
                 },
                 "required": ["pattern"]
             }),

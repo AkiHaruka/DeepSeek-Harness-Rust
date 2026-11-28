@@ -252,18 +252,24 @@ fn apply_shell_tool<'a>(
                 cfg,
             })));
         if let Some(sp) = ctx.get::<SystemPromptService>() {
-            let name = match dialect {
-                ShellDialect::Pwsh => "pwsh",
-                ShellDialect::Bash => "bash",
+            let (name, order, text) = match dialect {
+                ShellDialect::Pwsh => (
+                    "tool:pwsh",
+                    dsh_system_prompt::section_orders::TOOL_PWSH,
+                    "Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure.",
+                ),
+                ShellDialect::Bash => (
+                    "tool:bash",
+                    dsh_system_prompt::section_orders::TOOL_BASH,
+                    "Check the [exit code: N] marker on every bash result; investigate failures before moving on.",
+                ),
             };
             sp.add_section(
                 ctx,
                 PromptSection {
-                    name: format!("tool-{name}"),
-                    order: 25,
-                    text: format!(
-                        "Use `{name}` for running tests, builds, and shell commands. Prefer dedicated file tools (`read`, `write`, `edit`, `glob`, `grep`) for file inspection and edits."
-                    ),
+                    name: name.into(),
+                    order,
+                    text: text.into(),
                 },
             );
         }
@@ -279,13 +285,19 @@ struct ShellCommandTool {
 
 impl ToolDefinition for ShellCommandTool {
     fn schema(&self) -> ToolSchema {
-        let name = match self.dialect {
-            ShellDialect::Pwsh => "pwsh",
-            ShellDialect::Bash => "bash",
-        };
-        let desc = match self.dialect {
-            ShellDialect::Pwsh => "Execute a PowerShell command on Windows.",
-            ShellDialect::Bash => "Execute a Bash shell command.",
+        let (name, desc, cmd_desc, example3) = match self.dialect {
+            ShellDialect::Pwsh => (
+                "pwsh",
+                "Execute a PowerShell command in a persistent shell policy environment.",
+                "The PowerShell command to execute.",
+                "\"Get-Process\" → \"List running processes\"",
+            ),
+            ShellDialect::Bash => (
+                "bash",
+                "Execute a bash command in a persistent shell policy environment.",
+                "The bash command to execute.",
+                "\"npm install\" → \"Install package dependencies\"",
+            ),
         };
         ToolSchema {
             defer_loading: None,
@@ -294,15 +306,18 @@ impl ToolDefinition for ShellCommandTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to run." },
-                    "description": { "type": "string", "description": "Short description of what the command does." },
-                    "timeoutMs": { "type": "integer", "minimum": 1, "description": "Foreground timeout in milliseconds." },
-                    "workdir": { "type": "string", "description": "Optional working directory." },
-                    "run_in_background": { "type": "boolean", "description": "Start as background job and return job_id immediately." },
+                    "description": {
+                        "type": "string",
+                        "description": format!("Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; {example3}.")
+                    },
+                    "command": { "type": "string", "description": cmd_desc },
+                    "timeoutMs": { "type": "number", "description": "Timeout in milliseconds. The executor applies its configured default and cap, and kills the command on expiry." },
+                    "workdir": { "type": "string", "description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it." },
+                    "run_in_background": { "type": "boolean", "description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies." },
                     "sandbox_permissions": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"] },
-                    "justification": { "type": "string", "description": "Reason when requesting wider sandbox_permissions." }
+                    "justification": { "type": "string", "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request." }
                 },
-                "required": ["command"]
+                "required": ["description", "command"]
             }),
         }
     }

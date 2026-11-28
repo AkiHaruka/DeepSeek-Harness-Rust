@@ -979,7 +979,28 @@ impl Plugin for WorkingDirectoryPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            WorkingDirectoryService::new(ctx, None);
+            let wd = WorkingDirectoryService::new(ctx, None);
+            if let Some(sp) = ctx.get::<SystemPromptService>() {
+                let ctx_c = ctx.clone();
+                let wd_c = Arc::clone(&wd);
+                sp.add_context_with_options(
+                    ctx,
+                    "working-directory:current",
+                    dsh_system_prompt::context_orders::WORKING_DIRECTORY,
+                    true,
+                    false,
+                    move |session_id| {
+                        let session = ctx_c
+                            .get::<SessionStore>()
+                            .and_then(|store| store.get(session_id));
+                        let cwd = wd_c.resolve_for_session(session.as_deref());
+                        Some(format!(
+                            "Current working directory: {}.",
+                            serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default()
+                        ))
+                    },
+                );
+            }
             Ok(())
         })
     }
@@ -1014,7 +1035,11 @@ impl Plugin for SandboxPolicyPlugin {
             if let Some(sp) = ctx.get::<SystemPromptService>() {
                 let ctx_c = ctx.clone();
                 let svc_c = Arc::clone(&svc);
-                sp.add_context(ctx, "sandbox:policy", 10, move |session_id| {
+                sp.add_context(
+                    ctx,
+                    "sandbox:policy",
+                    dsh_system_prompt::context_orders::SANDBOX_POLICY,
+                    move |session_id| {
                     let session = ctx_c
                         .get::<SessionStore>()
                         .and_then(|store| store.get(session_id));

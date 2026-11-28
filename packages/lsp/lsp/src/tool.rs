@@ -23,20 +23,20 @@ impl ToolDefinition for LspTool {
         ToolSchema {
             defer_loading: None,
             name: "lsp".to_string(),
-            description: "Query a Language Server Protocol (LSP) backend for definitions, references, hover info, symbols, or diagnostics.".to_string(),
+            description: "Query a language server for precise code navigation. operation is one of goToDefinition, findReferences, goToImplementation, hover. line and character are one-based UTF-16 cursor coordinates. findReferences includes the declaration.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "operation": {
                         "type": "string",
-                        "enum": ["goToDefinition", "findReferences", "hover", "documentSymbol", "workspaceSymbol", "diagnostics"]
+                        "enum": ["goToDefinition", "findReferences", "goToImplementation", "hover"],
+                        "description": "goToDefinition, findReferences, goToImplementation, or hover."
                     },
-                    "filePath": { "type": "string" },
-                    "line": { "type": "integer", "minimum": 0 },
-                    "character": { "type": "integer", "minimum": 0 },
-                    "query": { "type": "string" }
+                    "file_path": { "type": "string", "description": "The source file to query, relative to the workspace or absolute." },
+                    "line": { "type": "number", "description": "One-based line of the cursor." },
+                    "character": { "type": "number", "description": "One-based UTF-16 column of the cursor." }
                 },
-                "required": ["operation"]
+                "required": ["operation", "file_path", "line", "character"]
             }),
         }
     }
@@ -51,7 +51,8 @@ impl ToolDefinition for LspTool {
             };
             let file_path = exec
                 .arguments
-                .get("filePath")
+                .get("file_path")
+                .or_else(|| exec.arguments.get("filePath"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let line = exec
@@ -132,8 +133,8 @@ impl Plugin for ToolLspPlugin {
                     ctx,
                     PromptSection {
                         name: "tool:lsp".to_string(),
-                        order: 45,
-                        text: "Use `lsp` for code intelligence (goToDefinition, findReferences, hover, documentSymbol, workspaceSymbol, diagnostics) when an LSP server is configured.".to_string(),
+                        order: dsh_system_prompt::section_orders::TOOL_LSP,
+                        text: "Use search/read for ordinary navigation. Use lsp when textual matches are ambiguous or before a change requires precise definitions, implementations, or references. Positions are one-based line and character (UTF-16) at the cursor; an off-symbol position may return no results. findReferences always includes the declaration.".to_string(),
                     },
                 )
             });

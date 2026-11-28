@@ -109,7 +109,7 @@ impl Plugin for PersonaPlugin {
                     ctx,
                     PromptSection {
                         name: PERSONA_SUFFIX_SECTION.into(),
-                        order: 1000,
+                        order: dsh_system_prompt::section_orders::DEPLOYMENT_PERSONA_SUFFIX,
                         text: cfg.suffix.unwrap_or_default(),
                     },
                 );

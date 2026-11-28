@@ -179,6 +179,10 @@ impl SubagentService {
         *self.tree().max_active_subagents.write() = limit.max(1);
     }
 
+    pub fn max_active_subagents(&self) -> usize {
+        *self.tree().max_active_subagents.read()
+    }
+
     /// Walk up the in-memory + SessionHeader parent chain to find the tree root.
     pub fn root_of(&self, session_id: &SessionId) -> SessionId {
         if let Some(meta) = self.tree().meta.read().get(session_id) {
@@ -1150,7 +1154,7 @@ pub fn register_control_tools(
         let d_prompt = prompt.add_context(
             ctx,
             "subagent:identity",
-            60,
+            dsh_system_prompt::context_orders::SUBAGENT_DELEGATION,
             move |session_id| {
                 let names = sub_p.member_names(session_id);
                 let mut text = match &names.parent_name {
