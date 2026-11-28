@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 dsh-cordis.workspace = true
+dsh-storage = { path = "../dsh-storage" }
 dsh-util.workspace = true
 anyhow.workspace = true
 axum.workspace = true

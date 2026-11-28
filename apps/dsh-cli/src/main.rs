@@ -233,11 +233,11 @@ const WEB_PATCH_YAML: &str = r#"
 - insert:
     - id: storage
       name: '@deepseek-ai/dsh-storage'
-      config:
-        root: !!js dshHomePath('storage')
     - id: storage-json
       name: '@deepseek-ai/dsh-storage-json'
-      inject: [storage]
+      inject: [storageHub]
+      config:
+        root: !!js dshHomePath('storages')
     - id: workspace
       name: '@deepseek-ai/dsh-workspace'
       inject: [storage]
@@ -247,26 +247,26 @@ const WEB_PATCH_YAML: &str = r#"
     - id: api-gateway
       name: '@deepseek-ai/dsh-api-gateway'
     - id: webserver
-      name: '@deepseek-ai/dsh-webserver'
-      inject: [typertGateway]
+      name: '@deepseek-ai/dsh-host-webserver'
+      inject: [typertGateway, storage, webStartup]
       config:
-        host: 127.0.0.1
-        port: 3080
-        trustedHosts: []
+        host: !!js ctx.webStartup.host ?? '127.0.0.1'
+        port: !!js ctx.webStartup.port ?? 3080
+        trustedHosts: !!js ctx.webStartup.trustedHosts ?? []
     - id: session-controller
-      name: '@deepseek-ai/dsh-session-controller'
+      name: '@deepseek-ai/dsh-api-session-controller'
       inject: [typertGateway, sessions, agents]
     - id: workspace-controller
-      name: '@deepseek-ai/dsh-workspace-controller'
+      name: '@deepseek-ai/dsh-api-workspace-controller'
       inject: [typertGateway, workspaceRegistry]
     - id: settings-controller
-      name: '@deepseek-ai/dsh-settings-controller'
+      name: '@deepseek-ai/dsh-api-settings-controller'
       inject: [typertGateway, storage]
     - id: job-controller
-      name: '@deepseek-ai/dsh-job-controller'
+      name: '@deepseek-ai/dsh-api-job-controller'
       inject: [typertGateway, jobs]
     - id: workspace-files
-      name: '@deepseek-ai/dsh-workspace-files'
+      name: '@deepseek-ai/dsh-api-workspace-files'
       inject: [typertGateway, workingDirectory]
 "#;
 
@@ -660,6 +660,10 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
         );
     }
 
+    async_main_continue(ctx, entries, cli, is_web).await
+}
+
+fn build_plugin_registry() -> PluginRegistry {
     let mut registry = PluginRegistry::new();
     registry.register(Arc::new(LlmRuntimePlugin));
     registry.register(Arc::new(SessionPlugin));
@@ -720,28 +724,112 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     registry.register(Arc::new(SettingsControllerPlugin));
     registry.register(Arc::new(JobControllerPlugin));
     registry.register(Arc::new(WorkspaceFilesPlugin));
+    registry
+}
 
+async fn async_main_continue(
+    ctx: Context,
+    entries: Vec<dsh_boot::EntryOptions>,
+    cli: CliArgs,
+    is_web: bool,
+) -> anyhow::Result<()> {
+    let registry = build_plugin_registry();
     registry.mount_entries(&ctx, &entries).await?;
     if is_web {
-        if let Some(handle) = ctx
+        let handle = ctx
             .get_named("webServer")
             .and_then(|any| any.downcast::<WebServerHandle>().ok())
-        {
-            let url = handle.authenticated_url();
-            println!("dsh web listening at {url}");
-            if cli.open_browser {
-                #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
-                #[cfg(target_os = "macos")]
-                let _ = std::process::Command::new("open").arg(&url).spawn();
-                #[cfg(all(unix, not(target_os = "macos")))]
-                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-            }
+            .ok_or_else(|| anyhow::anyhow!("webServer failed to mount in web profile"))?;
+        let url = handle.authenticated_url();
+        println!("dsh web listening at {url}");
+        if cli.open_browser {
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .spawn();
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         }
         tokio::signal::ctrl_c().await?;
+        handle.shutdown().await;
     }
     ctx.dispose();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn web_profile_mounts_webserver_and_serves_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+
+        let mut startup = Map::new();
+        startup.insert("task".into(), Value::Null);
+        startup.insert("sessionId".into(), Value::Null);
+        startup.insert("json".into(), Value::Bool(false));
+        startup.insert("additionalWritableRoots".into(), Value::Array(Vec::new()));
+        ctx.provide_named("headlessStartup", Arc::new(startup));
+
+        let mut web_startup = Map::new();
+        web_startup.insert("host".into(), Value::String("127.0.0.1".into()));
+        web_startup.insert("port".into(), Value::Number(0.into()));
+        web_startup.insert("trustedHosts".into(), Value::Array(Vec::new()));
+        web_startup.insert("openBrowser".into(), Value::Bool(false));
+        ctx.provide_named("webStartup", Arc::new(web_startup));
+
+        let mut entries =
+            compose_profile_entries(&[BASE_PATCH_YAML, WEB_PATCH_YAML], "web", &[]).unwrap();
+        for e in &mut entries {
+            if e.id.as_deref() == Some("storage-json") {
+                e.config = json!({ "root": dir.path().join("storages").to_string_lossy() });
+            } else if e.id.as_deref() == Some("session-persistence-jsonl") {
+                e.config = json!({ "root": dir.path().join("sessions").to_string_lossy() });
+            }
+        }
+
+        let registry = build_plugin_registry();
+        registry.mount_entries(&ctx, &entries).await.unwrap();
+
+        let handle = ctx
+            .get_named("webServer")
+            .and_then(|any| any.downcast::<WebServerHandle>().ok())
+            .expect("webServer must be mounted by WEB_PATCH_YAML");
+
+        let client = reqwest::Client::new();
+        let conn: Value = client
+            .post(format!("{}/connect", handle.base_url()))
+            .json(&json!({ "token": handle.launch_token() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = conn["token"].as_str().unwrap();
+
+        let list_res: Value = client
+            .post(format!("{}/api/session/list", handle.base_url()))
+            .bearer_auth(bearer)
+            .json(&json!({
+                "type": "client-request",
+                "rpcId": "cli-smoke-1",
+                "method": "session/list",
+                "payload": {}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_res["result"]["ok"], true);
+
+        ctx.dispose();
+        handle.shutdown().await;
+    }
 }

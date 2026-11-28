@@ -37,6 +37,10 @@ pub trait SessionPersistence: Send + Sync + 'static {
     ) -> BoxFuture<'a, anyhow::Result<OpenedSession>>;
 
     fn flush<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, anyhow::Result<()>>;
+
+    fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 pub struct SessionStore {
@@ -146,6 +150,14 @@ impl SessionStore {
             b.flush(id).await?;
         }
         Ok(())
+    }
+
+    pub async fn list_persisted_headers(&self) -> anyhow::Result<Vec<SessionHeader>> {
+        let backend = self.persistence.read().clone();
+        match backend {
+            Some(b) => b.list_headers().await,
+            None => Ok(Vec::new()),
+        }
     }
 }
 

@@ -409,3 +409,31 @@ fn split_top_level_nullish(s: &str) -> Option<(&str, &str)> {
     }
     None
 }
+
+#[cfg(test)]
+mod js_eval_unit_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn evaluates_nullish_coalescing_and_empty_array() {
+        let ctx = Context::root();
+        let mut startup = serde_json::Map::new();
+        startup.insert("host".into(), Value::Null);
+        startup.insert("port".into(), Value::Number(8080.into()));
+        ctx.provide_named("webStartup", Arc::new(startup));
+
+        assert_eq!(
+            eval_js_expr("ctx.webStartup.host ?? '127.0.0.1'", &ctx).unwrap(),
+            Value::String("127.0.0.1".into())
+        );
+        assert_eq!(
+            eval_js_expr("ctx.webStartup.port ?? 3080", &ctx).unwrap(),
+            Value::Number(8080.into())
+        );
+        assert_eq!(
+            eval_js_expr("ctx.webStartup.trustedHosts ?? []", &ctx).unwrap(),
+            Value::Array(Vec::new())
+        );
+    }
+}

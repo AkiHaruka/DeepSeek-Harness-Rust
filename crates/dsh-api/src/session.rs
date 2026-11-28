@@ -1,0 +1,970 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use dsh_agent::{
+    AgentAssistantStreamEvent, AgentDefaultModelService, AgentErrorEvent, AgentRegistry,
+    AgentStatus, AgentStatusEvent, AssistantStreamFrame, ModelSelection,
+};
+use dsh_context::{fold_session_todos, PlanModeController};
+use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_gateway::RpcFailure;
+use dsh_llm::{create_user_message, ContentBlock, LlmRuntime, MessageSource};
+use dsh_sandbox::WorkingDirectoryService;
+use dsh_session::{
+    Session, SessionCreatedEvent, SessionEventData, SessionEventNotification, SessionHeader,
+    SessionHeaderMeta, SessionStore,
+};
+use dsh_storage::{SessionProjectionCacheService, StorageJsonService, WorkspaceRegistryService};
+use dsh_util::{random_uuid, SessionId, SessionSeq};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::{get_service, require_gateway, require_str};
+
+const SESSION_TITLES_DOMAIN: &str = "session-titles";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SessionTitlesStore {
+    #[serde(default)]
+    titles: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SessionStreamPayload {
+    Event {
+        session_id: String,
+        event: Box<dsh_session::SessionEvent>,
+    },
+    Status {
+        session_id: String,
+        status: AgentStatus,
+    },
+    AssistantStream {
+        session_id: String,
+        frame: Value,
+    },
+}
+
+#[derive(Default)]
+struct SessionControllerState {
+    selected_models: RwLock<HashMap<SessionId, ModelSelection>>,
+}
+
+fn serialize_stream_frame(frame: &AssistantStreamFrame) -> Value {
+    match frame {
+        AssistantStreamFrame::Start {
+            attempt_id,
+            revision,
+            turn,
+            step,
+        } => json!({
+            "kind": "start",
+            "attemptId": attempt_id.as_str(),
+            "revision": revision,
+            "turn": turn,
+            "step": step,
+        }),
+        AssistantStreamFrame::Chunk {
+            attempt_id,
+            revision,
+            index,
+            time,
+            chunk,
+        } => json!({
+            "kind": "chunk",
+            "attemptId": attempt_id.as_str(),
+            "revision": revision,
+            "index": index,
+            "time": time,
+            "chunk": serde_json::to_value(chunk).unwrap_or(Value::Null),
+        }),
+        AssistantStreamFrame::End {
+            attempt_id,
+            revision,
+            index,
+            outcome,
+        } => json!({
+            "kind": "end",
+            "attemptId": attempt_id.as_str(),
+            "revision": revision,
+            "index": index,
+            "outcome": format!("{outcome:?}"),
+        }),
+    }
+}
+
+fn resolve_session_title(
+    session: &Session,
+    titles: &HashMap<String, String>,
+    cache: Option<&SessionProjectionCacheService>,
+) -> String {
+    if let Some(t) = titles.get(session.id().as_str()) {
+        return t.clone();
+    }
+    if let Some(c) = cache
+        && let Some(p) = c.get(session.id().as_str())
+        && let Some(t) = p.title
+    {
+        return t;
+    }
+    for ev in session.snapshot_events() {
+        if let SessionEventData::UserMessage(msg) = ev.payload {
+            for block in msg.content {
+                if let ContentBlock::Text { text } = block {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.chars().take(60).collect();
+                    }
+                }
+            }
+        }
+    }
+    let id_str = session.id().as_str();
+    format!("Session {}", &id_str[..id_str.len().min(8)])
+}
+
+fn workspace_flags(
+    ctx: &Context,
+    session_id: &str,
+    cwd: Option<&str>,
+) -> (Option<String>, bool, bool) {
+    let mut archived = false;
+    let mut pinned = false;
+    let mut workspace_id: Option<String> = None;
+    if let Some(ws_reg) = get_service::<WorkspaceRegistryService>(ctx, "workspaceRegistry") {
+        for ws in ws_reg.list() {
+            if let Some(c) = cwd
+                && ws.path == c
+            {
+                workspace_id = Some(ws.id.clone());
+            }
+            if ws.archived_session_ids.iter().any(|s| s == session_id) {
+                archived = true;
+                workspace_id = Some(ws.id.clone());
+            }
+            if ws.pinned_session_ids.iter().any(|s| s == session_id) {
+                pinned = true;
+                workspace_id = Some(ws.id.clone());
+            }
+        }
+    }
+    (workspace_id, archived, pinned)
+}
+
+fn session_summary_json(
+    session: &Session,
+    state: &SessionControllerState,
+    ctx: &Context,
+    titles: &HashMap<String, String>,
+) -> Value {
+    let agents = get_service::<AgentRegistry>(ctx, "agents");
+    let default_model = get_service::<AgentDefaultModelService>(ctx, "agentDefaultModel");
+    let cache = get_service::<SessionProjectionCacheService>(ctx, "sessionProjectionCache");
+    let plan_mode = get_service::<PlanModeController>(ctx, "planMode");
+
+    let agent = agents.as_ref().and_then(|a| a.get(session.id()));
+    let status = agent
+        .as_ref()
+        .map(|a| a.status())
+        .unwrap_or(AgentStatus::Idle);
+
+    let model = state
+        .selected_models
+        .read()
+        .get(session.id())
+        .cloned()
+        .or_else(|| default_model.map(|d| d.selection.clone()));
+
+    let (workspace_id, archived, pinned) = workspace_flags(
+        ctx,
+        session.id().as_str(),
+        session.header().cwd.as_deref(),
+    );
+
+    let todos = fold_session_todos(session);
+    json!({
+        "sessionId": session.id().as_str(),
+        "agentAvailable": agent.is_some(),
+        "createdAt": session.header().created_at,
+        "cwd": session.header().cwd,
+        "parentSession": session.header().parent_session.as_ref().map(|p| p.as_str()),
+        "title": resolve_session_title(session, titles, cache.as_deref()),
+        "status": status,
+        "seq": session.seq(),
+        "model": model,
+        "planMode": plan_mode.map(|p| p.is_active(session.id())).unwrap_or(false),
+        "todos": todos,
+        "workspaceId": workspace_id,
+        "archived": archived,
+        "pinned": pinned,
+    })
+}
+
+fn cold_header_summary_json(
+    header: &SessionHeader,
+    ctx: &Context,
+    titles: &HashMap<String, String>,
+) -> Value {
+    let cache = get_service::<SessionProjectionCacheService>(ctx, "sessionProjectionCache");
+    let default_model = get_service::<AgentDefaultModelService>(ctx, "agentDefaultModel");
+    let id_str = header.id.as_str();
+    let title = titles
+        .get(id_str)
+        .cloned()
+        .or_else(|| cache.and_then(|c| c.get(id_str)).and_then(|p| p.title))
+        .unwrap_or_else(|| format!("Session {}", &id_str[..id_str.len().min(8)]));
+    let (workspace_id, archived, pinned) = workspace_flags(ctx, id_str, header.cwd.as_deref());
+    json!({
+        "sessionId": id_str,
+        "agentAvailable": false,
+        "createdAt": header.created_at,
+        "cwd": header.cwd,
+        "parentSession": header.parent_session.as_ref().map(|p| p.as_str()),
+        "title": title,
+        "status": AgentStatus::Idle,
+        "seq": 0,
+        "model": default_model.map(|d| d.selection.clone()),
+        "planMode": false,
+        "todos": Value::Null,
+        "workspaceId": workspace_id,
+        "archived": archived,
+        "pinned": pinned,
+    })
+}
+
+fn load_titles(ctx: &Context) -> HashMap<String, String> {
+    get_service::<StorageJsonService>(ctx, "storage")
+        .and_then(|s| s.read_domain::<SessionTitlesStore>(SESSION_TITLES_DOMAIN).ok().flatten())
+        .map(|t| t.titles)
+        .unwrap_or_default()
+}
+
+async fn resolve_session(
+    store: &SessionStore,
+    sid: &SessionId,
+) -> Result<Arc<Session>, RpcFailure> {
+    if let Some(s) = store.get(sid) {
+        return Ok(s);
+    }
+    store
+        .resume(sid, None)
+        .await
+        .map_err(|e| RpcFailure::new("not_found", e.to_string()))
+}
+
+fn extract_prompt_text(params: &Value) -> Result<String, RpcFailure> {
+    if let Some(s) = params
+        .get("prompt")
+        .or_else(|| params.get("text"))
+        .and_then(|v| v.as_str())
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Ok(s.to_string());
+        }
+    }
+    if let Some(parts) = params.get("content").and_then(|v| v.as_array()) {
+        let mut buf = String::new();
+        for part in parts {
+            if part.get("type").and_then(|v| v.as_str()) == Some("text")
+                && let Some(t) = part.get("text").and_then(|v| v.as_str())
+            {
+                buf.push_str(t);
+            }
+        }
+        if !buf.trim().is_empty() {
+            return Ok(buf);
+        }
+    }
+    Err(RpcFailure::new(
+        "gateway/bad-request",
+        "missing prompt text or non-empty content parts",
+    ))
+}
+
+pub struct SessionControllerPlugin;
+
+impl Plugin for SessionControllerPlugin {
+    fn name(&self) -> &'static str {
+        "session-controller"
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let gateway = require_gateway(ctx)?;
+            let state = Arc::new(SessionControllerState::default());
+            let (stream_tx, _) = broadcast::channel::<SessionStreamPayload>(512);
+
+            // Bridge internal Cordis events to Typert `$events` and `session/follow` with disposer cleanup.
+            {
+                let gw = Arc::clone(&gateway);
+                let d = ctx.on_emit("session/created", move |ev: &SessionCreatedEvent| {
+                    gw.emit_remote_event(
+                        "session/created",
+                        json!({
+                            "sessionId": ev.session.id().as_str(),
+                            "createdAt": ev.session.header().created_at,
+                            "cwd": ev.session.header().cwd,
+                        }),
+                    );
+                });
+                ctx.fiber().add_disposer(d);
+            }
+            {
+                let gw = Arc::clone(&gateway);
+                let tx = stream_tx.clone();
+                let d = ctx.on_emit("session/event", move |ev: &SessionEventNotification| {
+                    let sid = ev.session.id().as_str().to_string();
+                    gw.emit_remote_event(
+                        "session/event",
+                        json!({
+                            "sessionId": sid,
+                            "event": ev.event,
+                        }),
+                    );
+                    let _ = tx.send(SessionStreamPayload::Event {
+                        session_id: sid,
+                        event: Box::new(ev.event.clone()),
+                    });
+                });
+                ctx.fiber().add_disposer(d);
+            }
+            {
+                let gw = Arc::clone(&gateway);
+                let tx = stream_tx.clone();
+                let d = ctx.on_emit("agent/status", move |ev: &AgentStatusEvent| {
+                    let sid = ev.agent.id().as_str().to_string();
+                    gw.emit_remote_event(
+                        "agent/status",
+                        json!({
+                            "sessionId": sid,
+                            "status": ev.status,
+                        }),
+                    );
+                    let _ = tx.send(SessionStreamPayload::Status {
+                        session_id: sid,
+                        status: ev.status,
+                    });
+                });
+                ctx.fiber().add_disposer(d);
+            }
+            {
+                let gw = Arc::clone(&gateway);
+                let tx = stream_tx.clone();
+                let d = ctx.on_emit("agent/assistant-stream", move |ev: &AgentAssistantStreamEvent| {
+                    let sid = ev.agent.id().as_str().to_string();
+                    let frame = serialize_stream_frame(&ev.frame);
+                    gw.emit_remote_event(
+                        "agent/assistant-stream",
+                        json!({
+                            "sessionId": sid,
+                            "frame": frame,
+                        }),
+                    );
+                    let _ = tx.send(SessionStreamPayload::AssistantStream {
+                        session_id: sid,
+                        frame,
+                    });
+                });
+                ctx.fiber().add_disposer(d);
+            }
+            {
+                let gw = Arc::clone(&gateway);
+                let d = ctx.on_emit("agent/error", move |ev: &AgentErrorEvent| {
+                    gw.emit_remote_event(
+                        "agent/error",
+                        json!({
+                            "sessionId": ev.agent.id().as_str(),
+                            "turn": ev.turn,
+                            "step": ev.step,
+                            "error": ev.error,
+                        }),
+                    );
+                });
+                ctx.fiber().add_disposer(d);
+            }
+
+            // session/list (live + persisted cold sessions)
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/list", move |_params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let titles = load_titles(&ctx_c);
+                        let mut seen = HashSet::new();
+                        let mut list = Vec::new();
+                        for s in store.list() {
+                            seen.insert(s.id().as_str().to_string());
+                            list.push(session_summary_json(&s, &st, &ctx_c, &titles));
+                        }
+                        if let Ok(headers) = store.list_persisted_headers().await {
+                            for hdr in headers {
+                                if seen.insert(hdr.id.as_str().to_string()) {
+                                    list.push(cold_header_summary_json(&hdr, &ctx_c, &titles));
+                                }
+                            }
+                        }
+                        Ok(json!({ "sessions": list, "items": list }))
+                    })
+                });
+            }
+
+            // session/search
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/search", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let query = params
+                            .get("query")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let titles = load_titles(&ctx_c);
+                        let mut seen = HashSet::new();
+                        let mut all = Vec::new();
+                        for s in store.list() {
+                            seen.insert(s.id().as_str().to_string());
+                            all.push(session_summary_json(&s, &st, &ctx_c, &titles));
+                        }
+                        if let Ok(headers) = store.list_persisted_headers().await {
+                            for hdr in headers {
+                                if seen.insert(hdr.id.as_str().to_string()) {
+                                    all.push(cold_header_summary_json(&hdr, &ctx_c, &titles));
+                                }
+                            }
+                        }
+                        let matches: Vec<Value> = all
+                            .into_iter()
+                            .filter(|v| {
+                                if query.is_empty() {
+                                    return true;
+                                }
+                                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+                                let id = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+                                let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+                                title.contains(&query) || id.contains(&query) || cwd.contains(&query)
+                            })
+                            .collect();
+                        Ok(json!({ "sessions": matches, "items": matches, "hasMore": false }))
+                    })
+                });
+            }
+
+            // session/create
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/create", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let agents = get_service::<AgentRegistry>(&ctx_c, "agents");
+                        let default_model =
+                            get_service::<AgentDefaultModelService>(&ctx_c, "agentDefaultModel");
+                        let ws_reg =
+                            get_service::<WorkspaceRegistryService>(&ctx_c, "workspaceRegistry");
+                        let wd = get_service::<WorkingDirectoryService>(&ctx_c, "workingDirectory");
+
+                        let cwd = if let Some(c) = params.get("cwd").and_then(|v| v.as_str()) {
+                            let p = Path::new(c);
+                            if !p.is_dir() {
+                                return Err(RpcFailure::new(
+                                    "gateway/bad-request",
+                                    format!("session cwd does not exist: {c:?}"),
+                                ));
+                            }
+                            Some(c.to_string())
+                        } else if let Some(ws_id) = params.get("workspaceId").and_then(|v| v.as_str()) {
+                            ws_reg.as_ref().and_then(|r| r.get(ws_id)).map(|w| w.path)
+                        } else {
+                            wd.map(|w| w.fallback_root().to_string_lossy().into_owned())
+                        };
+
+                        let sid = params
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| SessionId::new(s.to_string()))
+                            .unwrap_or_else(|| SessionId::new(random_uuid()));
+
+                        let session = store
+                            .create(
+                                sid.clone(),
+                                SessionHeaderMeta {
+                                    cwd,
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(|e| RpcFailure::new("session_create_failed", e.to_string()))?;
+
+                        let selection = if let (Some(p), Some(m)) = (
+                            params.get("provider").and_then(|v| v.as_str()),
+                            params.get("model").and_then(|v| v.as_str()),
+                        ) {
+                            ModelSelection {
+                                provider: p.to_string(),
+                                model: m.to_string(),
+                                reasoning_effort: None,
+                            }
+                        } else if let Some(m) = params.get("model").and_then(|v| v.as_str()) {
+                            let mut sel = default_model
+                                .as_ref()
+                                .map(|d| d.selection.clone())
+                                .unwrap_or(ModelSelection {
+                                    provider: "deepseek-official".to_string(),
+                                    model: m.to_string(),
+                                    reasoning_effort: None,
+                                });
+                            sel.model = m.to_string();
+                            sel
+                        } else {
+                            default_model
+                                .as_ref()
+                                .map(|d| d.selection.clone())
+                                .unwrap_or(ModelSelection {
+                                    provider: "deepseek-official".to_string(),
+                                    model: "deepseek-flash".to_string(),
+                                    reasoning_effort: None,
+                                })
+                        };
+
+                        st.selected_models.write().insert(sid.clone(), selection.clone());
+                        if let Some(ref reg) = agents {
+                            reg.create(Arc::clone(&session), selection)
+                                .await
+                                .map_err(|e| {
+                                    RpcFailure::new("agent_create_failed", e.to_string())
+                                })?;
+                        }
+
+                        if let Some(title) = params.get("title").and_then(|v| v.as_str())
+                            && let Some(storage) = get_service::<StorageJsonService>(&ctx_c, "storage")
+                        {
+                            let _ = storage.modify_domain::<SessionTitlesStore, _, _>(
+                                SESSION_TITLES_DOMAIN,
+                                |store_titles| {
+                                    store_titles
+                                        .titles
+                                        .insert(sid.as_str().to_string(), title.to_string());
+                                    Ok(())
+                                },
+                            );
+                            if let Some(cache) = get_service::<SessionProjectionCacheService>(
+                                &ctx_c,
+                                "sessionProjectionCache",
+                            ) {
+                                cache.set_title(sid.as_str(), title.to_string());
+                            }
+                        }
+
+                        let titles = load_titles(&ctx_c);
+                        Ok(session_summary_json(&session, &st, &ctx_c, &titles))
+                    })
+                });
+            }
+
+            // session/rename
+            {
+                let ctx_c = ctx.clone();
+                let gw = Arc::clone(&gateway);
+                gateway.register_rpc("session/rename", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let gw = Arc::clone(&gw);
+                    Box::pin(async move {
+                        let sid = require_str(&params, "sessionId")?;
+                        let title = require_str(&params, "title")?;
+                        let storage = get_service::<StorageJsonService>(&ctx_c, "storage")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "storage not mounted"))?;
+                        storage
+                            .modify_domain::<SessionTitlesStore, _, _>(
+                                SESSION_TITLES_DOMAIN,
+                                |store_titles| {
+                                    store_titles.titles.insert(sid.clone(), title.clone());
+                                    Ok(())
+                                },
+                            )
+                            .map_err(|e| RpcFailure::new("storage_error", e.to_string()))?;
+                        if let Some(cache) = get_service::<SessionProjectionCacheService>(
+                            &ctx_c,
+                            "sessionProjectionCache",
+                        ) {
+                            cache.set_title(&sid, title.clone());
+                        }
+                        gw.emit_remote_event(
+                            "session/renamed",
+                            json!({ "sessionId": sid, "title": title }),
+                        );
+                        Ok(json!({ "sessionId": sid, "title": title }))
+                    })
+                });
+            }
+
+            // session/fork (supports cold sessions)
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/fork", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let source = resolve_session(&store, &sid).await?;
+                        let mut seed = source.snapshot_events();
+                        if let Some(upto) = params.get("seq").and_then(|v| v.as_u64()) {
+                            seed.retain(|e| e.seq.as_u64() <= upto);
+                        }
+                        let new_id = SessionId::new(random_uuid());
+                        let forked = store
+                            .create_with_seed(
+                                new_id,
+                                SessionHeaderMeta {
+                                    cwd: source.header().cwd.clone(),
+                                    parent_session: Some(sid),
+                                    is_seeded: true,
+                                    ..Default::default()
+                                },
+                                seed,
+                            )
+                            .map_err(|e| RpcFailure::new("fork_failed", e.to_string()))?;
+                        let titles = load_titles(&ctx_c);
+                        Ok(session_summary_json(&forked, &st, &ctx_c, &titles))
+                    })
+                });
+            }
+
+            // session/selectModel
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                let gw = Arc::clone(&gateway);
+                gateway.register_rpc("session/selectModel", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    let gw = Arc::clone(&gw);
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let model = require_str(&params, "model")?;
+                        let default_provider =
+                            get_service::<AgentDefaultModelService>(&ctx_c, "agentDefaultModel")
+                                .map(|d| d.selection.provider.clone())
+                                .unwrap_or_else(|| "deepseek-official".to_string());
+                        let provider = params
+                            .get("provider")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or(default_provider);
+                        let selection = ModelSelection {
+                            provider,
+                            model,
+                            reasoning_effort: None,
+                        };
+                        st.selected_models
+                            .write()
+                            .insert(sid.clone(), selection.clone());
+                        gw.emit_remote_event(
+                            "session/model-selected",
+                            json!({ "sessionId": sid.as_str(), "model": selection }),
+                        );
+                        Ok(json!({ "sessionId": sid.as_str(), "model": selection }))
+                    })
+                });
+            }
+
+            // session/modelCatalog
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/modelCatalog", move |_params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let llm = get_service::<LlmRuntime>(&ctx_c, "llm");
+                        let default_model =
+                            get_service::<AgentDefaultModelService>(&ctx_c, "agentDefaultModel")
+                                .map(|d| d.selection.clone());
+                        let providers = llm.map(|l| l.list_providers()).unwrap_or_default();
+                        Ok(json!({
+                            "defaultModel": default_model,
+                            "providers": providers,
+                        }))
+                    })
+                });
+            }
+
+            // session/prompt
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/prompt", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let sid_str = require_str(&params, "sessionId")?;
+                        let sid = SessionId::new(sid_str.clone());
+                        let prompt = extract_prompt_text(&params)?;
+
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let agents = get_service::<AgentRegistry>(&ctx_c, "agents")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "agents not mounted"))?;
+
+                        let session = resolve_session(&store, &sid).await?;
+                        let agent = match agents.get(&sid) {
+                            Some(a) => a,
+                            None => {
+                                let selection = st
+                                    .selected_models
+                                    .read()
+                                    .get(&sid)
+                                    .cloned()
+                                    .or_else(|| {
+                                        get_service::<AgentDefaultModelService>(
+                                            &ctx_c,
+                                            "agentDefaultModel",
+                                        )
+                                        .map(|d| d.selection.clone())
+                                    })
+                                    .unwrap_or(ModelSelection {
+                                        provider: "deepseek-official".to_string(),
+                                        model: "deepseek-flash".to_string(),
+                                        reasoning_effort: None,
+                                    });
+                                agents
+                                    .create(session, selection)
+                                    .await
+                                    .map_err(|e| {
+                                        RpcFailure::new("agent_create_failed", e.to_string())
+                                    })?
+                            }
+                        };
+
+                        let msg = create_user_message(
+                            vec![ContentBlock::Text { text: prompt }],
+                            MessageSource::User,
+                        );
+                        let target = params
+                            .get("target")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("next-turn");
+                        if target == "next-step" {
+                            agent.steer(msg);
+                        } else {
+                            agent.followup(msg);
+                        }
+
+                        Ok(json!({
+                            "sessionId": sid_str,
+                            "status": "accepted",
+                        }))
+                    })
+                });
+            }
+
+            // session/cancel
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/cancel", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let keep_inbox = params
+                            .get("keepInbox")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let agents = get_service::<AgentRegistry>(&ctx_c, "agents")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "agents not mounted"))?;
+                        if let Some(agent) = agents.get(&sid) {
+                            agent.cancel_with_options(
+                                dsh_session::AgentCancelCause::User,
+                                keep_inbox,
+                            );
+                            Ok(json!({ "sessionId": sid.as_str(), "cancelled": true }))
+                        } else {
+                            Ok(json!({ "sessionId": sid.as_str(), "cancelled": false }))
+                        }
+                    })
+                });
+            }
+
+            // session/state (supports cold sessions)
+            {
+                let ctx_c = ctx.clone();
+                let st = Arc::clone(&state);
+                gateway.register_rpc("session/state", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    let st = Arc::clone(&st);
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        let titles = load_titles(&ctx_c);
+                        Ok(session_summary_json(&session, &st, &ctx_c, &titles))
+                    })
+                });
+            }
+
+            // session/events (supports cold sessions)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/events", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let after_seq = params.get("afterSeq").and_then(|v| v.as_u64());
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        let events: Vec<_> = session
+                            .snapshot_events()
+                            .into_iter()
+                            .filter(|e| after_seq.map(|a| e.seq.as_u64() > a).unwrap_or(true))
+                            .collect();
+                        Ok(json!({
+                            "sessionId": sid.as_str(),
+                            "events": events,
+                            "nextSeq": session.seq(),
+                        }))
+                    })
+                });
+            }
+
+            // session/projections (supports cold sessions)
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("session/projections", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let sid = SessionId::new(require_str(&params, "sessionId")?);
+                        let cache = get_service::<SessionProjectionCacheService>(
+                            &ctx_c,
+                            "sessionProjectionCache",
+                        );
+                        if let Some(p) = cache.and_then(|c| c.get(sid.as_str())) {
+                            return Ok(serde_json::to_value(p).unwrap_or(Value::Null));
+                        }
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+                        let titles = load_titles(&ctx_c);
+                        Ok(json!({
+                            "sessionId": sid.as_str(),
+                            "title": resolve_session_title(&session, &titles, None),
+                            "eventCount": session.seq(),
+                            "todos": fold_session_todos(&session),
+                        }))
+                    })
+                });
+            }
+
+            // stream: session/follow (supports cold sessions + Lagged gap-free resync)
+            {
+                let ctx_c = ctx.clone();
+                let tx = stream_tx.clone();
+                gateway.register_stream("session/follow", move |params, out_tx, cancel| {
+                    let ctx_c = ctx_c.clone();
+                    let mut rx = tx.subscribe();
+                    Box::pin(async move {
+                        let sid_str = require_str(&params, "sessionId")?;
+                        let sid = SessionId::new(sid_str.clone());
+                        let after_seq = params.get("afterSeq").and_then(|v| v.as_u64());
+                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
+                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let session = resolve_session(&store, &sid).await?;
+
+                        let mut high_water: Option<SessionSeq> = None;
+                        for ev in session.snapshot_events() {
+                            if after_seq.map(|a| ev.seq.as_u64() > a).unwrap_or(true) {
+                                high_water = Some(ev.seq);
+                                let _ = out_tx.send(json!({
+                                    "kind": "event",
+                                    "sessionId": sid_str,
+                                    "event": ev,
+                                }));
+                            }
+                        }
+
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                msg = rx.recv() => {
+                                    match msg {
+                                        Ok(SessionStreamPayload::Event { session_id, event }) if session_id == sid_str => {
+                                            if high_water.map(|hw| event.seq > hw).unwrap_or(true) {
+                                                high_water = Some(event.seq);
+                                                if out_tx.send(json!({
+                                                    "kind": "event",
+                                                    "sessionId": session_id,
+                                                    "event": event,
+                                                })).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok(SessionStreamPayload::Status { session_id, status }) if session_id == sid_str => {
+                                            if out_tx.send(json!({
+                                                "kind": "status",
+                                                "sessionId": session_id,
+                                                "status": status,
+                                            })).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(SessionStreamPayload::AssistantStream { session_id, frame }) if session_id == sid_str => {
+                                            if out_tx.send(json!({
+                                                "kind": "assistant-stream",
+                                                "sessionId": session_id,
+                                                "frame": frame,
+                                            })).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                            tracing::warn!("session/follow lagged by {skipped} frames for {sid_str}; resyncing from session log");
+                                            for ev in session.snapshot_events() {
+                                                if high_water.map(|hw| ev.seq > hw).unwrap_or(true) {
+                                                    high_water = Some(ev.seq);
+                                                    if out_tx.send(json!({
+                                                        "kind": "event",
+                                                        "sessionId": sid_str,
+                                                        "event": ev,
+                                                    })).is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+            }
+
+            Ok(())
+        })
+    }
+}

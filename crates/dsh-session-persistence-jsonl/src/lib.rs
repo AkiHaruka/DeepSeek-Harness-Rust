@@ -420,6 +420,28 @@ impl SessionPersistence for JsonlSessionPersistence {
                 (zstd_path, true)
             } else if plain_path.exists() {
                 (plain_path, false)
+            } else if cwd.is_none() {
+                let encoded_id = encode_segment(id.as_str());
+                let mut found: Option<(PathBuf, bool)> = None;
+                if let Ok(proj_dirs) = fs::read_dir(&root) {
+                    for proj_ent in proj_dirs.flatten() {
+                        let sess_dir = proj_ent.path().join(&encoded_id);
+                        let z = sess_dir.join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl.zstd"));
+                        let p = sess_dir.join(format!("session.v{SESSION_FORMAT_VERSION}.jsonl"));
+                        if z.exists() {
+                            found = Some((z, true));
+                            break;
+                        }
+                        if p.exists() {
+                            found = Some((p, false));
+                            break;
+                        }
+                    }
+                }
+                match found {
+                    Some(pair) => pair,
+                    None => return Ok(None),
+                }
             } else {
                 return Ok(None);
             };
@@ -463,6 +485,75 @@ impl SessionPersistence for JsonlSessionPersistence {
                 .await
                 .map_err(|_| anyhow::anyhow!("jsonl flush cancelled"))??;
             Ok(())
+        })
+    }
+
+    fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
+        let root = self.root.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let Ok(proj_dirs) = fs::read_dir(&root) else {
+                    return Ok(out);
+                };
+                let z_name = format!("session.v{SESSION_FORMAT_VERSION}.jsonl.zstd");
+                let p_name = format!("session.v{SESSION_FORMAT_VERSION}.jsonl");
+                for proj_ent in proj_dirs.flatten() {
+                    let Ok(sess_dirs) = fs::read_dir(proj_ent.path()) else {
+                        continue;
+                    };
+                    for sess_ent in sess_dirs.flatten() {
+                        let dir = sess_ent.path();
+                        let (path, is_zstd) = if dir.join(&z_name).is_file() {
+                            (dir.join(&z_name), true)
+                        } else if dir.join(&p_name).is_file() {
+                            (dir.join(&p_name), false)
+                        } else {
+                            continue;
+                        };
+                        let raw_bytes = if is_zstd {
+                            let bytes = match fs::read(&path) {
+                                Ok(b) => b,
+                                Err(_) => continue,
+                            };
+                            let Ok(scan) = scan_zstd_frames(&bytes) else {
+                                continue;
+                            };
+                            let Some(first) = scan.frames.first() else {
+                                continue;
+                            };
+                            match decode_zstd_frame(&bytes[first.start..first.end]) {
+                                Ok(b) => b,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            match fs::read(&path) {
+                                Ok(b) => b,
+                                Err(_) => continue,
+                            }
+                        };
+                        let text = String::from_utf8_lossy(&raw_bytes);
+                        if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty())
+                            && let Ok(hl) = serde_json::from_str::<HeaderLine>(first_line)
+                        {
+                            out.push(SessionHeader {
+                                version: hl.version,
+                                id: hl.id,
+                                created_at: hl.created_at,
+                                cwd: hl.cwd,
+                                parent_session: hl.parent_session,
+                                is_seeded: hl.is_seeded,
+                                origin: hl.origin,
+                                delegation_depth: Some(hl.delegation_depth),
+                                agent_preset: hl.agent_preset,
+                            });
+                        }
+                    }
+                }
+                out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+                Ok(out)
+            })
+            .await?
         })
     }
 }

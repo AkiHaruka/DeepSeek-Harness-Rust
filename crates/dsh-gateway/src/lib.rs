@@ -18,9 +18,10 @@ use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_storage::StorageJsonService;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,9 +29,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
-pub use auth::{BrowserAuthService, HostOriginTrustPolicy};
+pub use auth::{BrowserAuthService, HostOriginTrustPolicy, validate_bind_host, validate_trusted_host};
 pub use rpc::{ClientRequest, RpcFailure, ServerResponse, TypertGatewayService};
-pub use static_files::{WebBootGraph, scan_client_packages};
+pub use static_files::{ClientPackagesIndex, WebBootGraph, scan_client_packages};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +48,8 @@ pub struct WebServerConfig {
     pub client_packages_root: Option<String>,
     #[serde(default = "default_heartbeat_ms")]
     pub websocket_heartbeat_interval_ms: u64,
+    #[serde(default = "default_cookie_max_age_days")]
+    pub cookie_max_age_days: u64,
 }
 
 fn default_host() -> String {
@@ -58,6 +61,9 @@ fn default_port() -> u16 {
 fn default_heartbeat_ms() -> u64 {
     2000
 }
+fn default_cookie_max_age_days() -> u64 {
+    30
+}
 
 impl Default for WebServerConfig {
     fn default() -> Self {
@@ -68,6 +74,7 @@ impl Default for WebServerConfig {
             frontend_dist: None,
             client_packages_root: None,
             websocket_heartbeat_interval_ms: default_heartbeat_ms(),
+            cookie_max_age_days: default_cookie_max_age_days(),
         }
     }
 }
@@ -78,8 +85,7 @@ struct GatewayState {
     trust: Arc<HostOriginTrustPolicy>,
     gateway: Arc<TypertGatewayService>,
     frontend_dist: Option<PathBuf>,
-    client_packages_root: Option<PathBuf>,
-    boot_graph: WebBootGraph,
+    packages_index: ClientPackagesIndex,
     heartbeat_ms: u64,
 }
 
@@ -121,30 +127,38 @@ pub async fn start_webserver(
     ctx: &Context,
     cfg: WebServerConfig,
 ) -> anyhow::Result<Arc<WebServerHandle>> {
+    validate_bind_host(&cfg.host)?;
+    for entry in &cfg.trusted_hosts {
+        validate_trusted_host(entry)?;
+    }
+
     let gateway = ctx
         .get::<TypertGatewayService>()
         .unwrap_or_else(|| TypertGatewayService::new(ctx));
-    let auth = Arc::new(BrowserAuthService::new());
+    let storage = ctx.get::<StorageJsonService>();
+    let auth = Arc::new(BrowserAuthService::with_storage(
+        storage.as_deref(),
+        cfg.cookie_max_age_days,
+    ));
     let trust = Arc::new(HostOriginTrustPolicy::new(
         cfg.host.clone(),
         cfg.trusted_hosts.clone(),
     ));
     let frontend_dist = cfg.frontend_dist.map(PathBuf::from);
     let client_packages_root = cfg.client_packages_root.map(PathBuf::from);
-    let boot_graph = scan_client_packages(client_packages_root.as_deref());
+    let packages_index = scan_client_packages(client_packages_root.as_deref());
 
     let state = GatewayState {
         auth: Arc::clone(&auth),
         trust,
         gateway,
         frontend_dist,
-        client_packages_root,
-        boot_graph,
+        packages_index,
         heartbeat_ms: cfg.websocket_heartbeat_interval_ms,
     };
 
     let app = Router::new()
-        .route("/connect", post(handle_connect))
+        .route("/connect", get(handle_connect_get).post(handle_connect_post))
         .route("/api/remote.mux", get(handle_ws_mux))
         .route("/api/{*endpoint}", post(handle_api_rpc))
         .route("/plugins/{*rest}", get(handle_plugin_asset))
@@ -158,6 +172,7 @@ pub async fn start_webserver(
     let addr = listener.local_addr()?;
     let shutdown = CancellationToken::new();
     let sd_clone = shutdown.clone();
+    let sd_effect = shutdown.clone();
 
     let join = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -165,6 +180,10 @@ pub async fn start_webserver(
                 sd_clone.cancelled().await;
             })
             .await;
+    });
+
+    ctx.effect(move || {
+        sd_effect.cancel();
     });
 
     let handle = Arc::new(WebServerHandle {
@@ -195,15 +214,17 @@ async fn handle_root(
             .unwrap_or("127.0.0.1");
         let val = st.auth.sign_cookie_value(host);
         let cookie = format!(
-            "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+            "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
             st.auth.cookie_name(),
             val,
-            30 * 24 * 60 * 60
+            st.auth.max_age_seconds()
         );
         return Response::builder()
-            .status(StatusCode::FOUND)
+            .status(StatusCode::SEE_OTHER)
             .header(header::SET_COOKIE, cookie)
-            .header(header::LOCATION, "/")
+            .header(header::LOCATION, "./")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("referrer-policy", "no-referrer")
             .body(Body::empty())
             .unwrap();
     }
@@ -211,29 +232,76 @@ async fn handle_root(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     if let Some(ref dist) = st.frontend_dist {
-        return static_files::serve_static_path(dist, "", &headers, &st.boot_graph, true);
+        return static_files::serve_static_path(
+            dist,
+            "",
+            &headers,
+            &st.packages_index.boot_graph,
+            true,
+        );
     }
     axum::Json(json!({
         "status": "ok",
         "backend": "dsh-rs",
-        "boot": st.boot_graph,
+        "boot": st.packages_index.boot_graph,
     }))
     .into_response()
 }
 
-async fn handle_connect(
+async fn handle_connect_get(
     State(st): State<GatewayState>,
     headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(tok) = body.get("token").and_then(|v| v.as_str()) else {
-        return (StatusCode::BAD_REQUEST, "missing token").into_response();
+    let Some(tok) = q.get("token") else {
+        return (StatusCode::UNAUTHORIZED, "missing launch token").into_response();
     };
     if !st.auth.verify_launch_token(tok) {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        return (StatusCode::UNAUTHORIZED, "invalid launch token").into_response();
+    }
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let val = st.auth.sign_cookie_value(host);
+    let cookie = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        st.auth.cookie_name(),
+        val,
+        st.auth.max_age_seconds()
+    );
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::SET_COOKIE, cookie)
+        .header(header::LOCATION, "./api/remote.mux")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("referrer-policy", "no-referrer")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn handle_connect_post(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    body: Option<axum::Json<Value>>,
+) -> Response {
+    if !st.trust.is_trusted_request(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let body_tok = body
+        .as_ref()
+        .and_then(|b| b.get("token"))
+        .and_then(|v| v.as_str());
+    let authorized = if let Some(tok) = body_tok {
+        st.auth.verify_launch_token(tok)
+    } else {
+        st.auth.is_authenticated(&headers)
+    };
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let api_token = st.auth.issue_api_token();
     axum::Json(json!({ "token": api_token })).into_response()
@@ -297,14 +365,12 @@ async fn handle_plugin_asset(
     State(st): State<GatewayState>,
     headers: HeaderMap,
     AxumPath(rest): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(ref root) = st.client_packages_root else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    static_files::serve_static_path(root, &rest, &headers, &st.boot_graph, false)
+    static_files::serve_plugin_asset(&st.packages_index, &rest, &query, &headers)
 }
 
 async fn handle_fallback(
@@ -316,9 +382,15 @@ async fn handle_fallback(
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(ref dist) = st.frontend_dist else {
-        return Redirect::to("/").into_response();
+        return StatusCode::NOT_FOUND.into_response();
     };
-    static_files::serve_static_path(dist, uri.path(), &headers, &st.boot_graph, false)
+    static_files::serve_static_path(
+        dist,
+        uri.path(),
+        &headers,
+        &st.packages_index.boot_graph,
+        false,
+    )
 }
 
 // ── Plugins ─────────────────────────────────────────────────────────────────
@@ -364,14 +436,55 @@ mod tests {
     #[tokio::test]
     async fn gateway_enforces_auth_origin_rpc_ws_mux_and_static_bounds() {
         let dir = std::env::temp_dir().join(format!("dsh_gw_test_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("index.html"), "<html><head></head><body>hi</body></html>").unwrap();
-        std::fs::write(dir.join("app.js"), "console.log(1);").unwrap();
+        let dist_dir = dir.join("dist");
+        let pkgs_dir = dir.join("packages");
+        let demo_pkg = pkgs_dir.join("client-demo");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::create_dir_all(demo_pkg.join("lib").join("assets")).unwrap();
+        std::fs::write(
+            dist_dir.join("index.html"),
+            "<html><head lang=\"en\"></head><body>hi</body></html>",
+        )
+        .unwrap();
+        std::fs::write(dist_dir.join("app.js"), "console.log(1);").unwrap();
+        std::fs::write(
+            demo_pkg.join("package.json"),
+            r#"{"name":"@deepseek-ai/dsh-client-demo","dsh":{"client":{"immediately":true,"inject":["connection"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(demo_pkg.join("lib").join("client.js"), "export default {};").unwrap();
+        std::fs::write(
+            demo_pkg.join("lib").join("assets").join("logo.svg"),
+            "<svg></svg>",
+        )
+        .unwrap();
 
         let ctx = Context::root();
+        // Wildcard bind rejected
+        assert!(
+            start_webserver(
+                &ctx,
+                WebServerConfig {
+                    host: "0.0.0.0".into(),
+                    port: 0,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+        );
+
         let gw = TypertGatewayService::new(&ctx);
         gw.register_rpc("ping/echo", |payload| {
             Box::pin(async move { Ok(json!({ "echo": payload })) })
+        });
+        gw.register_stream("burst/items", |_payload, out, _cancel| {
+            Box::pin(async move {
+                for i in 0..20 {
+                    let _ = out.send(json!({ "seq": i }));
+                }
+                Ok(())
+            })
         });
         let handle = start_webserver(
             &ctx,
@@ -379,9 +492,10 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 0,
                 trusted_hosts: Vec::new(),
-                frontend_dist: Some(dir.to_string_lossy().into_owned()),
-                client_packages_root: None,
+                frontend_dist: Some(dist_dir.to_string_lossy().into_owned()),
+                client_packages_root: Some(pkgs_dir.to_string_lossy().into_owned()),
                 websocket_heartbeat_interval_ms: 2000,
+                cookie_max_age_days: 30,
             },
         )
         .await
@@ -393,15 +507,22 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Untrusted Origin rejected with 403.
-        let evil = client
-            .post(format!("{base}/api/ping/echo"))
-            .header("Origin", "http://evil.example.com")
-            .json(&json!({ "type": "client-request", "rpcId": "r0", "method": "ping/echo", "payload": {} }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+        // 1. Untrusted Origin, cross-port Origin, opaque "null", and Sec-Fetch-Site: cross-site rejected with 403.
+        for (hdr_k, hdr_v) in [
+            ("Origin", "http://evil.example.com"),
+            ("Origin", "http://127.0.0.1:9999"),
+            ("Origin", "null"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ] {
+            let evil = client
+                .post(format!("{base}/api/ping/echo"))
+                .header(hdr_k, hdr_v)
+                .json(&json!({ "type": "client-request", "rpcId": "r0", "method": "ping/echo", "payload": {} }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(evil.status(), StatusCode::FORBIDDEN, "expected 403 for {hdr_k}: {hdr_v}");
+        }
 
         // 2. Unauthenticated RPC rejected with 401.
         let unauth = client
@@ -412,16 +533,56 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-        // 3. Exchange launch token via /connect for Bearer token.
+        // 3. GET /?token= mints cookie and 303 redirects to ./; POST /connect with cookie mints Bearer token.
+        let root_auth = client
+            .get(handle.authenticated_url())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_auth.status(), StatusCode::SEE_OTHER);
+        let cookie = root_auth
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let index_res = client
+            .get(format!("{base}/"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(index_res.status(), StatusCode::OK);
+        let index_html = index_res.text().await.unwrap();
+        assert!(index_html.contains("window.__DSH_BOOT__="));
+        assert!(index_html.contains("@deepseek-ai/dsh-client-demo"));
+
         let conn = client
             .post(format!("{base}/connect"))
-            .json(&json!({ "token": handle.launch_token() }))
+            .header(header::COOKIE, &cookie)
             .send()
             .await
             .unwrap();
         assert_eq!(conn.status(), StatusCode::OK);
         let conn_json: Value = conn.json().await.unwrap();
         let bearer = conn_json["token"].as_str().unwrap().to_string();
+
+        // GET /connect?token=... sets cookie and redirects to ./api/remote.mux
+        let get_conn = client
+            .get(format!("{base}/connect?token={}", handle.launch_token()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_conn.status(), StatusCode::FOUND);
+        assert_eq!(
+            get_conn.headers().get(header::LOCATION).unwrap(),
+            "./api/remote.mux"
+        );
 
         // 4. Authenticated unary RPC succeeds with ServerResponse envelope.
         let rpc_res = client
@@ -438,7 +599,7 @@ mod tests {
         assert_eq!(body["result"]["ok"], true);
         assert_eq!(body["result"]["value"]["echo"]["x"], 42);
 
-        // 5. Static ETag + 304 + traversal 403.
+        // 5. Static ETag + 304 + plugin assets + traversal 403.
         let js1 = client.get(format!("{base}/app.js")).send().await.unwrap();
         assert_eq!(js1.status(), StatusCode::OK);
         let etag = js1.headers().get("etag").unwrap().to_str().unwrap().to_string();
@@ -450,14 +611,23 @@ mod tests {
             .unwrap();
         assert_eq!(js2.status(), StatusCode::NOT_MODIFIED);
 
-        let trav = client
-            .get(format!("{base}/..%5cCargo.toml"))
+        let plug_js = client
+            .get(format!("{base}/plugins/@deepseek-ai/dsh-client-demo/client.js"))
             .send()
             .await
             .unwrap();
-        assert!(trav.status() == StatusCode::FORBIDDEN || trav.status() == StatusCode::NOT_FOUND);
+        assert_eq!(plug_js.status(), StatusCode::OK);
+        assert!(plug_js.text().await.unwrap().contains("export default"));
+
+        let plug_asset = client
+            .get(format!("{base}/plugins/@deepseek-ai/dsh-client-demo/assets/logo.svg"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plug_asset.status(), StatusCode::OK);
+
         let direct_trav = static_files::serve_static_path(
-            &dir,
+            &dist_dir,
             "../Cargo.toml",
             &HeaderMap::new(),
             &static_files::WebBootGraph::default(),
@@ -465,7 +635,7 @@ mod tests {
         );
         assert_eq!(direct_trav.status(), StatusCode::FORBIDDEN);
 
-        // 6. WebSocket /api/remote.mux $events stream ready frame + cancel.
+        // 6. WebSocket /api/remote.mux burst ordering (all 20 items arrive BEFORE End).
         let ws_url = format!("ws://{}/api/remote.mux", handle.bound_addr());
         let mut req = ws_url.into_client_request().unwrap();
         req.headers_mut().insert(
@@ -474,25 +644,27 @@ mod tests {
         );
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "type": "open", "streamId": "s1", "endpoint": "$events", "payload": {} })
+            json!({ "type": "open", "streamId": "b1", "endpoint": "burst/items", "payload": {} })
                 .to_string()
                 .into(),
         ))
         .await
         .unwrap();
-        let first = ws.next().await.unwrap().unwrap();
-        let txt = first.into_text().unwrap();
-        let frame: Value = serde_json::from_str(&txt).unwrap();
-        assert_eq!(frame["type"], "item");
-        assert_eq!(frame["streamId"], "s1");
-        assert_eq!(frame["value"]["type"], "ready");
 
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({ "type": "cancel", "streamId": "s1" }).to_string().into(),
-        ))
-        .await
-        .unwrap();
+        let mut received = Vec::new();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+                let frame: Value = serde_json::from_str(&txt).unwrap();
+                if frame["type"] == "item" {
+                    received.push(frame["value"]["seq"].as_u64().unwrap());
+                } else if frame["type"] == "end" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(received, (0..20).collect::<Vec<u64>>());
 
+        ctx.dispose();
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

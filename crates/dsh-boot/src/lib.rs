@@ -32,7 +32,9 @@ impl PluginRegistry {
         self.plugins.insert(plugin.name().to_string(), plugin);
     }
 
-    /// Resolve package name (e.g. `@deepseek-ai/dsh-agent-loop` -> `agent-loop`) or direct name.
+    /// Resolve package name (e.g. `@deepseek-ai/dsh-agent-loop` -> `agent-loop`,
+    /// `@deepseek-ai/dsh-api-session-controller` -> `session-controller`,
+    /// `@deepseek-ai/dsh-webserver` -> `host-webserver`) or direct name.
     pub fn get(&self, name_or_pkg: &str) -> Option<&Arc<dyn Plugin>> {
         if let Some(p) = self.plugins.get(name_or_pkg) {
             return Some(p);
@@ -42,6 +44,21 @@ impl PluginRegistry {
             .or_else(|| name_or_pkg.strip_prefix("@deepseek-ai/cordis-plugin-"));
         if let Some(s) = short {
             if let Some(p) = self.plugins.get(s) {
+                return Some(p);
+            }
+            if let Some(api_short) = s.strip_prefix("api-")
+                && let Some(p) = self.plugins.get(api_short)
+            {
+                return Some(p);
+            }
+            if s == "webserver"
+                && let Some(p) = self.plugins.get("host-webserver")
+            {
+                return Some(p);
+            }
+            if s == "host-webserver"
+                && let Some(p) = self.plugins.get("webserver")
+            {
                 return Some(p);
             }
             if let Some(slash) = s.find('/') {
@@ -135,7 +152,7 @@ fn collect_pending(
         if let Some(plugin) = registry.get(pkg_name) {
             out.push((entry.clone(), Arc::clone(plugin)));
         } else {
-            tracing::debug!("skipping unported plugin {pkg_name}");
+            tracing::warn!("skipping unported/unregistered plugin {pkg_name}");
         }
     }
     Ok(())

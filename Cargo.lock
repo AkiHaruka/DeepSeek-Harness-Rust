@@ -378,6 +378,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "dsh-agent",
  "dsh-agent-loop",
  "dsh-context",
@@ -386,6 +387,7 @@ dependencies = [
  "dsh-llm",
  "dsh-sandbox",
  "dsh-session",
+ "dsh-session-persistence-jsonl",
  "dsh-storage",
  "dsh-subprocess",
  "dsh-util",
@@ -442,7 +444,9 @@ dependencies = [
  "dsh-tools",
  "dsh-util",
  "dsh-web",
+ "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
 ]
@@ -532,6 +536,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dsh-cordis",
+ "dsh-storage",
  "dsh-util",
  "futures",
  "hmac",

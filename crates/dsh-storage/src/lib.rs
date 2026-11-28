@@ -9,7 +9,7 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_session::{SessionCreatedEvent, SessionEventData, SessionEventNotification};
 use dsh_util::atomic_write::atomic_write_bytes;
 use dsh_util::{dsh_home_path, now_millis, random_uuid};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,12 +26,16 @@ pub struct StorageJsonConfig {
 /// Atomic JSON domain storage (`ctx.storage`).
 pub struct StorageJsonService {
     root: PathBuf,
+    write_lock: Mutex<()>,
 }
 
 impl StorageJsonService {
     pub fn new(ctx: &Context, root: Option<PathBuf>) -> Arc<Self> {
         let root = root.unwrap_or_else(|| dsh_home_path(&["storages"]));
-        let svc = Arc::new(Self { root });
+        let svc = Arc::new(Self {
+            root,
+            write_lock: Mutex::new(()),
+        });
         ctx.provide_named("storage", Arc::clone(&svc));
         svc
     }
@@ -72,10 +76,31 @@ impl StorageJsonService {
     }
 
     pub fn write_domain<T: Serialize>(&self, domain: &str, value: &T) -> anyhow::Result<()> {
+        let _guard = self.write_lock.lock();
         let path = self.domain_file(domain);
         let bytes = serde_json::to_vec_pretty(value)?;
         atomic_write_bytes(&path, &bytes)?;
         Ok(())
+    }
+
+    /// Atomically read-modify-write a domain JSON file under the service lock.
+    pub fn modify_domain<T, F, R>(&self, domain: &str, f: F) -> anyhow::Result<R>
+    where
+        T: DeserializeOwned + Serialize + Default,
+        F: FnOnce(&mut T) -> anyhow::Result<R>,
+    {
+        let _guard = self.write_lock.lock();
+        let path = self.domain_file(domain);
+        let mut current = if path.is_file() {
+            let bytes = std::fs::read(&path)?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            T::default()
+        };
+        let res = f(&mut current)?;
+        let bytes = serde_json::to_vec_pretty(&current)?;
+        atomic_write_bytes(&path, &bytes)?;
+        Ok(res)
     }
 
     pub fn read_record<T: DeserializeOwned>(
@@ -97,6 +122,7 @@ impl StorageJsonService {
         key: &str,
         value: &T,
     ) -> anyhow::Result<()> {
+        let _guard = self.write_lock.lock();
         let path = self.record_file(domain, key);
         let bytes = serde_json::to_vec_pretty(value)?;
         atomic_write_bytes(&path, &bytes)?;
@@ -104,6 +130,7 @@ impl StorageJsonService {
     }
 
     pub fn delete_record(&self, domain: &str, key: &str) -> anyhow::Result<()> {
+        let _guard = self.write_lock.lock();
         let path = self.record_file(domain, key);
         if path.exists() {
             std::fs::remove_file(path)?;
@@ -308,6 +335,33 @@ impl WorkspaceRegistryService {
         Ok(existed)
     }
 
+    pub fn insert_before(
+        &self,
+        id: &str,
+        before_id: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut st = self.state.write();
+        if !st.workspaces.contains_key(id) {
+            anyhow::bail!("workspace not found: {id}");
+        }
+        if let Some(target) = before_id
+            && !st.workspaces.contains_key(target)
+        {
+            anyhow::bail!("anchor workspace not found: {target}");
+        }
+        st.order.retain(|x| x != id);
+        if let Some(target) = before_id
+            && let Some(pos) = st.order.iter().position(|x| x == target)
+        {
+            st.order.insert(pos, id.to_string());
+        } else {
+            st.order.push(id.to_string());
+        }
+        let order = st.order.clone();
+        self.persist_and_notify(&st)?;
+        Ok(order)
+    }
+
     pub fn set_session_archived(
         &self,
         ws_id: &str,
@@ -412,6 +466,24 @@ impl SessionProjectionCacheService {
             self.cache.write().insert(session_id.to_string(), d.clone());
         }
         disk
+    }
+
+    pub fn set_title(&self, session_id: &str, title: String) {
+        let mut map = self.cache.write();
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionProjectionSummary {
+                session_id: session_id.to_string(),
+                cwd: None,
+                title: None,
+                turn_count: 0,
+                step_count: 0,
+                last_activity_at: now_millis(),
+            });
+        entry.title = Some(title);
+        if let Some(s) = self.ctx.get::<StorageJsonService>() {
+            let _ = s.write_record(PROJ_DOMAIN, session_id, entry);
+        }
     }
 
     fn record_created(&self, ev: &SessionCreatedEvent) {
