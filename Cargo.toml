@@ -19,6 +19,8 @@ members = [
     "crates/dsh-tool-shell",
     "crates/dsh-compaction",
     "crates/dsh-context",
+    "crates/dsh-subagent",
+    "crates/dsh-web",
     "apps/dsh-cli",
 ]
 
@@ -48,6 +50,8 @@ dsh-subprocess = { path = "crates/dsh-subprocess" }
 dsh-tool-shell = { path = "crates/dsh-tool-shell" }
 dsh-compaction = { path = "crates/dsh-compaction" }
 dsh-context = { path = "crates/dsh-context" }
+dsh-subagent = { path = "crates/dsh-subagent" }
+dsh-web = { path = "crates/dsh-web" }
 
 anyhow = "1"
 thiserror = "2"
@@ -57,7 +61,7 @@ serde_yaml_ng = "0.10"
 indexmap = { version = "2", features = ["serde"] }
 parking_lot = "0.12"
 futures = "0.3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "signal", "process"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "signal", "process", "net"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
 bytes = "1"

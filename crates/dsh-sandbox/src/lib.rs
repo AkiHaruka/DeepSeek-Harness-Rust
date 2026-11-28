@@ -8,7 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_session::Session;
+use dsh_session::{Session, SessionStore};
+use dsh_system_prompt::SystemPromptService;
 use dsh_util::SessionId;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -306,6 +307,43 @@ pub fn check_write_access(
     }
 }
 
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn path_starts_with_platform(target: &Path, root: &Path) -> bool {
+    let t = strip_verbatim_prefix(target);
+    let r = strip_verbatim_prefix(root);
+    #[cfg(target_os = "windows")]
+    {
+        let mut t_comps = t.components();
+        for rc in r.components() {
+            let Some(tc) = t_comps.next() else {
+                return false;
+            };
+            if !tc
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        t.starts_with(&r)
+    }
+}
+
 fn is_under_any_allowed_root(resolved_target: &Path, policy: &SandboxExecutionPolicy) -> bool {
     let mut roots = Vec::with_capacity(1 + policy.additional_writable_roots.len());
     roots.push(policy.workspace_root.as_path());
@@ -315,12 +353,12 @@ fn is_under_any_allowed_root(resolved_target: &Path, policy: &SandboxExecutionPo
 
     for root in roots {
         if let Ok(canon_root) = std::fs::canonicalize(root)
-            && resolved_target.starts_with(&canon_root)
+            && path_starts_with_platform(resolved_target, &canon_root)
         {
             return true;
         }
         let norm_root = lexical_normalize(root);
-        if resolved_target.starts_with(&norm_root) {
+        if path_starts_with_platform(resolved_target, &norm_root) {
             return true;
         }
     }
@@ -441,7 +479,18 @@ impl Plugin for SandboxPolicyPlugin {
             } else {
                 serde_json::from_value(config)?
             };
-            SandboxPolicyService::new(ctx, cfg)?;
+            let svc = SandboxPolicyService::new(ctx, cfg)?;
+            if let Some(sp) = ctx.get::<SystemPromptService>() {
+                let ctx_c = ctx.clone();
+                let svc_c = Arc::clone(&svc);
+                sp.add_context(ctx, "sandbox:policy", 10, move |session_id| {
+                    let session = ctx_c
+                        .get::<SessionStore>()
+                        .and_then(|store| store.get(session_id));
+                    let policy = svc_c.resolve(session.as_deref(), None);
+                    Some(SandboxPolicyService::render_policy_context(&policy))
+                });
+            }
             Ok(())
         })
     }

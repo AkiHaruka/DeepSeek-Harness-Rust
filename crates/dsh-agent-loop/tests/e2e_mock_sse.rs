@@ -680,3 +680,141 @@ async fn e2e_coding_tools_write_edit_read_and_shell_loop() {
     ctx.dispose();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_subagent_spawn_fork_and_send_message() {
+    let dir = std::env::temp_dir().join(format!("dsh_e2e_sub_{}", random_uuid()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let make_text_sse = |id: &str, text: &str| {
+        let mut s = String::new();
+        s.push_str(&sse_event(json!({
+            "type": "message_start",
+            "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": text }
+        })));
+        s.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+        s.push_str(&sse_event(json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 4 }
+        })));
+        s.push_str(&sse_event(json!({ "type": "message_stop", "id": id })));
+        s
+    };
+
+    let sub_args = json!({ "prompt": "compute answer" }).to_string();
+    let mut parent_call_sse = String::new();
+    parent_call_sse.push_str(&sse_event(json!({
+        "type": "message_start",
+        "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+    })));
+    parent_call_sse.push_str(&sse_event(json!({
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": { "type": "tool_use", "id": "sub_1", "name": "subagent", "input": {} }
+    })));
+    parent_call_sse.push_str(&sse_event(json!({
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": { "type": "input_json_delta", "partial_json": sub_args }
+    })));
+    parent_call_sse.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+    parent_call_sse.push_str(&sse_event(json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "tool_use" },
+        "usage": { "output_tokens": 8 }
+    })));
+    parent_call_sse.push_str(&sse_event(json!({ "type": "message_stop" })));
+
+    let responses = vec![
+        parent_call_sse,
+        make_text_sse("child", "child_answer_42"),
+        make_text_sse("parent_final", "parent received child_answer_42"),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cap_srv = Arc::clone(&captured);
+    tokio::spawn(async move {
+        for sse in responses {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let req = read_http_request(&mut sock).await;
+                cap_srv.lock().push(req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let (ctx, sessions, agents) = setup_runtime(format!("http://{addr}/anthropic"), dir.clone()).await;
+    dsh_agent_loop::SessionCheckpointPolicyPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_subagent::SubagentPlugin.apply(&ctx, Value::Null).await.unwrap();
+    dsh_subagent::SubagentSpawnInProcessPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_subagent::SubagentForkInProcessPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+    dsh_subagent::ToolSubagentPlugin
+        .apply(&ctx, json!({ "provider": "spawn", "toolName": "subagent" }))
+        .await
+        .unwrap();
+    dsh_subagent::ToolSubagentPlugin
+        .apply(&ctx, json!({ "provider": "fork", "toolName": "subagent_fork" }))
+        .await
+        .unwrap();
+    dsh_subagent::ToolSubagentControlPlugin
+        .apply(&ctx, Value::Null)
+        .await
+        .unwrap();
+
+    let sid = SessionId::new(format!("session-{}", random_uuid()));
+    let sess = sessions.create(sid, SessionHeaderMeta::default()).unwrap();
+    let agent = agents
+        .create(
+            Arc::clone(&sess),
+            ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    agent.followup(create_user_message(
+        vec![ContentBlock::Text {
+            text: "delegate to subagent".into(),
+        }],
+        MessageSource::User,
+    ));
+    let reason = agent.when_idle().await;
+    assert!(matches!(reason, Some(TurnEndReason::Completed)));
+
+    let reqs = captured.lock();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[2].contains("child_answer_42"));
+
+    ctx.dispose();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -28,5 +28,6 @@ dsh-fs.workspace = true
 dsh-llm-deepseek.workspace = true
 dsh-sandbox.workspace = true
 dsh-session-persistence-jsonl.workspace = true
+dsh-subagent.workspace = true
 dsh-subprocess.workspace = true
 dsh-tool-shell.workspace = true

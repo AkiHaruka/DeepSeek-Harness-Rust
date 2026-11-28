@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 
 use crate::FsLocalService;
 
-pub const DEFAULT_GLOB_MAX_RESULTS: usize = 200;
-pub const DEFAULT_GREP_MAX_MATCHES: usize = 200;
-pub const DEFAULT_GREP_MAX_LINE_BYTES: usize = 1000;
+pub const DEFAULT_GLOB_MAX_RESULTS: usize = 100;
+pub const DEFAULT_GREP_MAX_MATCHES: usize = 250;
+pub const DEFAULT_GREP_MAX_LINE_BYTES: usize = 2000;
 pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 30_000;
+const VCS_EXCLUDES: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,15 +161,22 @@ impl ToolDefinition for GlobTool {
                 }
             };
             let cap = self.cfg.glob_max_results;
+            let sample_over_cap = self.cfg.sample_over_cap_glob_results;
             let cancel = exec.cancel.clone();
 
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, bool)> {
                 let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
-                let mut truncated = false;
+                // Align with upstream `rg --files --no-ignore --hidden` excluding VCS dirs.
                 let walker = WalkBuilder::new(&root)
                     .hidden(false)
-                    .require_git(false)
-                    .filter_entry(|entry| entry.file_name() != ".git")
+                    .ignore(false)
+                    .git_ignore(false)
+                    .git_global(false)
+                    .git_exclude(false)
+                    .filter_entry(|entry| {
+                        let name = entry.file_name().to_string_lossy();
+                        !VCS_EXCLUDES.contains(&name.as_ref())
+                    })
                     .build();
                 for entry in walker {
                     if cancel.is_cancelled() {
@@ -191,18 +199,19 @@ impl ToolDefinition for GlobTool {
                             .and_then(|m| m.modified().ok())
                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                         matches.push((mtime, rel));
-                        if matches.len() >= cap * 4 {
-                            truncated = true;
-                            break;
-                        }
                     }
                 }
                 matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                if matches.len() > cap {
-                    truncated = true;
-                    matches.truncate(cap);
-                }
-                Ok((matches.into_iter().map(|(_, p)| p).collect(), truncated))
+                let truncated = matches.len() > cap;
+                let selected: Vec<String> = if truncated && sample_over_cap {
+                    sample_across_top_level(
+                        matches.into_iter().map(|(_, p)| p).collect(),
+                        cap,
+                    )
+                } else {
+                    matches.into_iter().take(cap).map(|(_, p)| p).collect()
+                };
+                Ok((selected, truncated))
             })
             .await;
 
@@ -244,11 +253,12 @@ impl ToolDefinition for GrepTool {
                 "properties": {
                     "pattern": { "type": "string", "description": "Regular expression to search for." },
                     "path": { "type": "string", "description": "Optional file or directory to search." },
-                    "glob": { "type": "string", "description": "Optional glob filter for file names." },
+                    "include": { "type": "string", "description": "One positive glob filter for which files to search (e.g. \"*.rs\", \"*.{ts,tsx}\")." },
+                    "glob": { "type": "string", "description": "Alias for include." },
                     "output_mode": {
                         "type": "string",
-                        "enum": ["files_with_matches", "content", "count"],
-                        "description": "Output mode."
+                        "enum": ["content", "files_with_matches", "count"],
+                        "description": "Output mode (defaults to upstream grouped content)."
                     },
                     "-i": { "type": "boolean", "description": "Case insensitive search." },
                     "-C": { "type": "integer", "description": "Context lines before and after each match." },
@@ -280,23 +290,34 @@ impl ToolDefinition for GrepTool {
                 },
                 None => self.fs.resolve_cwd(&exec.session_id),
             };
-            let glob_filter = match exec.arguments.get("glob").and_then(|v| v.as_str()) {
-                Some(g) => match Glob::new(g) {
-                    Ok(compiled) => Some(compiled.compile_matcher()),
-                    Err(e) => {
-                        return ToolExecutionResult::err_text(
-                            exec.call_id.clone(),
-                            format!("Invalid glob filter {g:?}: {e}"),
-                        );
+            let raw_include = exec
+                .arguments
+                .get("include")
+                .or_else(|| exec.arguments.get("glob"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let glob_filter = match raw_include {
+                Some(g) => {
+                    if let Err(reason) = validate_include_glob(g) {
+                        return ToolExecutionResult::err_text(exec.call_id.clone(), reason);
                     }
-                },
+                    match Glob::new(g) {
+                        Ok(compiled) => Some(compiled.compile_matcher()),
+                        Err(e) => {
+                            return ToolExecutionResult::err_text(
+                                exec.call_id.clone(),
+                                format!("Invalid include filter {g:?}: {e}"),
+                            );
+                        }
+                    }
+                }
                 None => None,
             };
             let output_mode = exec
                 .arguments
                 .get("output_mode")
                 .and_then(|v| v.as_str())
-                .unwrap_or("files_with_matches")
+                .unwrap_or("content")
                 .to_string();
             let case_insensitive = exec
                 .arguments
@@ -346,7 +367,7 @@ impl ToolDefinition for GrepTool {
 
                 let mut files: Vec<String> = Vec::new();
                 let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                let mut content_lines: Vec<String> = Vec::new();
+                let mut grouped_matches: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
                 let mut total_hits = 0usize;
                 let mut truncated = false;
 
@@ -378,6 +399,7 @@ impl ToolDefinition for GrepTool {
                     }
 
                     let mut file_hits = 0usize;
+                    let rel_for_group = rel.clone();
                     let _ = searcher.search_path(
                         &matcher,
                         entry.path(),
@@ -386,7 +408,10 @@ impl ToolDefinition for GrepTool {
                             if output_mode == "content" {
                                 let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                                 let preview = preview_utf8_bytes(trimmed, max_line_bytes);
-                                content_lines.push(format!("{rel}:{line_num}:{preview}"));
+                                grouped_matches
+                                    .entry(rel_for_group.clone())
+                                    .or_default()
+                                    .push((line_num, preview));
                             }
                             if total_hits + file_hits >= max_matches && output_mode == "content" {
                                 truncated = true;
@@ -428,7 +453,24 @@ impl ToolDefinition for GrepTool {
                         .map(|(f, c)| format!("{f}:{c}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
-                    "content" => content_lines.join("\n"),
+                    "content" => {
+                        if grouped_matches.is_empty() {
+                            String::new()
+                        } else {
+                            let sections: Vec<String> = grouped_matches
+                                .into_iter()
+                                .map(|(path, items)| {
+                                    let lines: Vec<String> = items
+                                        .into_iter()
+                                        .map(|(ln, txt)| format!("Line {ln}: {txt}"))
+                                        .collect();
+                                    format!("{path}\n{}", lines.join("\n"))
+                                })
+                                .collect();
+                            let noun = if total_hits == 1 { "match" } else { "matches" };
+                            format!("Found {total_hits} {noun}\n\n{}", sections.join("\n\n"))
+                        }
+                    }
                     _ => files.join("\n"),
                 };
                 if out.is_empty() {
@@ -451,6 +493,52 @@ impl ToolDefinition for GrepTool {
             }
         })
     }
+}
+
+fn validate_include_glob(include: &str) -> Result<(), String> {
+    if include.trim().is_empty() {
+        return Err("include must be a non-empty glob when given".into());
+    }
+    if include.starts_with('!') {
+        return Err("include must be a positive glob filter; negated patterns are not supported".into());
+    }
+    let mut brace_depth = 0usize;
+    for ch in include.chars() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if brace_depth == 0 => {
+                return Err("include must be one glob, not a comma-separated list (use {a,b} alternation instead)".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn sample_across_top_level(paths: Vec<String>, cap: usize) -> Vec<String> {
+    let mut groups: BTreeMap<String, std::collections::VecDeque<String>> = BTreeMap::new();
+    for p in paths {
+        let top = p.split('/').next().unwrap_or(&p).to_string();
+        groups.entry(top).or_default().push_back(p);
+    }
+    let mut out = Vec::with_capacity(cap);
+    while out.len() < cap {
+        let mut progressed = false;
+        for q in groups.values_mut() {
+            if out.len() >= cap {
+                break;
+            }
+            if let Some(p) = q.pop_front() {
+                out.push(p);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
 }
 
 fn preview_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -569,12 +657,21 @@ mod tests {
         let gr = tools
             .execute_one(make(
                 "grep",
-                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy(), "output_mode": "files_with_matches" }),
+                serde_json::json!({ "pattern": "needle", "path": dir.to_string_lossy(), "include": "*.rs" }),
             ))
             .await;
         let gr_text = format!("{:?}", gr.content);
-        assert!(gr_text.contains("hello.rs"));
+        assert!(gr_text.contains("hello.rs") && gr_text.contains("Line 2:"), "{gr_text}");
         assert!(!gr_text.contains("ignored.txt"));
+
+        // Verify invalid negated include is rejected.
+        let bad_gr = tools
+            .execute_one(make(
+                "grep",
+                serde_json::json!({ "pattern": "needle", "include": "!*.txt" }),
+            ))
+            .await;
+        assert!(bad_gr.is_error);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -76,3 +76,19 @@ fn nested_group_entries_can_be_patched() {
     assert_eq!(entries[0].children.len(), 1);
     assert_eq!(entries[0].children[0].disabled, Some(serde_json::json!(true)));
 }
+
+#[test]
+fn ternary_and_strict_equality_js_expressions_evaluate() {
+    let yaml = r#"
+- insert:
+    - id: approval
+      name: '@deepseek-ai/dsh-user-approval'
+      config:
+        policy: !!js "(process.env.DSH_TEST_PERM_ABSENT ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"
+"#;
+    let patches = parse_patch_yaml(yaml).unwrap();
+    let entries = apply_patches(Vec::new(), &patches);
+    let ctx = Context::root();
+    let dumped = resolve_entries_for_dump(&entries, &ctx).unwrap();
+    assert_eq!(dumped[0]["config"]["policy"], "ask");
+}

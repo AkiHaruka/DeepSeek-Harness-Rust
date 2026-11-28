@@ -1,14 +1,15 @@
-//! Workspace instruction loader (`agent-instructions`) and task list tool (`tool-todo`).
+//! Workspace instruction loader (`agent-instructions`), durable task list
+//! (`tool-todo`), and plan mode (`plan-mode`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dsh_agent::{PreStepDecision, PreStepInput};
-use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin};
+use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message};
 use dsh_sandbox::WorkingDirectoryService;
-use dsh_session::SessionStore;
+use dsh_session::{SessionEventData, SessionStore};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::SessionId;
 use parking_lot::Mutex;
@@ -39,8 +40,8 @@ impl Default for AgentInstructionsConfig {
 #[derive(Default)]
 struct InstructionSessionState {
     baseline_loaded: bool,
-    loaded_files: HashSet<PathBuf>,
-    pending_nested: Vec<(PathBuf, String)>,
+    loaded_digests: HashMap<PathBuf, String>,
+    pending_updates: Vec<(PathBuf, String)>,
 }
 
 pub struct AgentInstructionsPlugin;
@@ -65,7 +66,7 @@ impl Plugin for AgentInstructionsPlugin {
             let max_bytes = cfg.max_bytes;
             let d1 = ctx.on_waterfall::<PreStepInput, PreStepDecision, _>(
                 "agent/pre-step",
-                EventOptions::default(),
+                dsh_cordis::EventOptions::default(),
                 move |input, next| {
                     let ctx_inner = ctx_pre.clone();
                     let st_inner = Arc::clone(&st_pre);
@@ -101,9 +102,7 @@ impl Plugin for AgentInstructionsPlugin {
             let d2 = ctx.on_emit::<(ToolExecution, ToolExecutionResult), _>(
                 "tools/result",
                 move |(exec, res)| {
-                    if res.is_error
-                        || !matches!(exec.name.as_str(), "read" | "write" | "edit")
-                    {
+                    if res.is_error || !matches!(exec.name.as_str(), "read" | "write" | "edit") {
                         return;
                     }
                     let Some(raw_path) = exec.arguments.get("file_path").and_then(|v| v.as_str())
@@ -117,21 +116,43 @@ impl Plugin for AgentInstructionsPlugin {
                         Some(cwd.join(raw_path))
                     };
                     let Some(path) = resolved else { return };
-                    let Some(dir) = path.parent() else { return };
-                    let candidate = dir.join("AGENTS.md");
-                    if !candidate.is_file() {
+                    let Some(start_dir) = path.parent() else {
                         return;
+                    };
+
+                    // Walk all ancestor directories from `start_dir` up to `cwd` (inclusive).
+                    let mut dirs = Vec::new();
+                    let mut cur = Some(start_dir);
+                    while let Some(d) = cur {
+                        dirs.push(d.to_path_buf());
+                        if d == cwd {
+                            break;
+                        }
+                        cur = d.parent();
                     }
+                    dirs.reverse();
+
                     let mut map = st_res.lock();
                     let entry = map.entry(exec.session_id.clone()).or_default();
-                    if entry.loaded_files.contains(&candidate) {
-                        return;
-                    }
-                    if let Ok(content) = std::fs::read_to_string(&candidate)
-                        && !content.trim().is_empty()
-                    {
-                        entry.loaded_files.insert(candidate.clone());
-                        entry.pending_nested.push((candidate, content));
+                    for dir in dirs {
+                        for name in ["AGENTS.md", "CLAUDE.md"] {
+                            let candidate = dir.join(name);
+                            if !candidate.is_file() {
+                                continue;
+                            }
+                            if let Ok(content) = std::fs::read_to_string(&candidate) {
+                                let trimmed = content.trim().to_string();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let prev = entry.loaded_digests.get(&candidate);
+                                if prev != Some(&trimmed) {
+                                    entry.loaded_digests.insert(candidate.clone(), trimmed);
+                                    entry.pending_updates.push((candidate, content));
+                                }
+                            }
+                            break;
+                        }
                     }
                 },
             );
@@ -168,7 +189,6 @@ fn collect_instructions_for_step(
     let mut sections: Vec<(PathBuf, String)> = Vec::new();
     if !entry.baseline_loaded {
         entry.baseline_loaded = true;
-        // Skip baseline injection if resumed session already contains baseline instructions.
         let already_in_history = ctx
             .get::<SessionStore>()
             .and_then(|s| s.get(&input.session_id))
@@ -181,21 +201,22 @@ fn collect_instructions_for_step(
                     )
                 })
             });
-        if !already_in_history {
-            let cwd = resolve_session_cwd(ctx, &input.session_id);
-            for path in discover_instruction_files(&cwd) {
-                if entry.loaded_files.insert(path.clone())
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                    && !text.trim().is_empty()
-                {
-                    sections.push((path, text));
+        let cwd = resolve_session_cwd(ctx, &input.session_id);
+        for path in discover_instruction_files(&cwd) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let trimmed = text.trim().to_string();
+                if !trimmed.is_empty() {
+                    entry.loaded_digests.insert(path.clone(), trimmed);
+                    if !already_in_history {
+                        sections.push((path, text));
+                    }
                 }
             }
         }
     }
 
-    if !entry.pending_nested.is_empty() {
-        sections.append(&mut entry.pending_nested);
+    if !entry.pending_updates.is_empty() {
+        sections.append(&mut entry.pending_updates);
     }
     if sections.is_empty() {
         return None;
@@ -257,7 +278,7 @@ pub fn discover_instruction_files(cwd: &Path) -> Vec<PathBuf> {
     files
 }
 
-// ── 2. ToolTodoPlugin ───────────────────────────────────────────────────────
+// ── 2. ToolTodoPlugin (durable `todo/write` folding) ────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,11 +307,32 @@ pub enum TodoStatus {
     Completed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TodoItem {
-    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub content: String,
     pub status: TodoStatus,
+}
+
+pub fn fold_session_todos(session: &dsh_session::Session) -> Option<Vec<TodoItem>> {
+    let mut current: Option<Vec<TodoItem>> = None;
+    for ev in session.snapshot_events() {
+        match &ev.payload {
+            SessionEventData::TurnStart { .. } => {
+                current = None;
+            }
+            SessionEventData::KnownOpaque { event_type, data } if event_type == "todo/write" => {
+                if let Some(raw) = data.get("todos")
+                    && let Ok(parsed) = serde_json::from_value::<Vec<TodoItem>>(raw.clone())
+                {
+                    current = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+    current
 }
 
 pub struct ToolTodoPlugin;
@@ -312,7 +354,11 @@ impl Plugin for ToolTodoPlugin {
                 .ok_or_else(|| anyhow::anyhow!("tool-todo requires tools service"))?;
             let store: Arc<Mutex<HashMap<SessionId, Vec<TodoItem>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let d = tools.register(Arc::new(TodoWriteTool { cfg, store }));
+            let d = tools.register(Arc::new(TodoWriteTool {
+                ctx: ctx.clone(),
+                cfg,
+                store,
+            }));
             ctx.fiber().add_disposer(d);
             Ok(())
         })
@@ -320,6 +366,7 @@ impl Plugin for ToolTodoPlugin {
 }
 
 struct TodoWriteTool {
+    ctx: Context,
     cfg: ToolTodoConfig,
     store: Arc<Mutex<HashMap<SessionId, Vec<TodoItem>>>>,
 }
@@ -342,7 +389,7 @@ impl ToolDefinition for TodoWriteTool {
                                 "content": { "type": "string" },
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
                             },
-                            "required": ["id", "content", "status"]
+                            "required": ["content", "status"]
                         }
                     }
                 },
@@ -359,7 +406,7 @@ impl ToolDefinition for TodoWriteTool {
                     "todo_write requires `todos` array",
                 );
             };
-            let items: Vec<TodoItem> = match serde_json::from_value(raw.clone()) {
+            let mut items: Vec<TodoItem> = match serde_json::from_value(raw.clone()) {
                 Ok(v) => v,
                 Err(e) => {
                     return ToolExecutionResult::err_text(
@@ -368,17 +415,46 @@ impl ToolDefinition for TodoWriteTool {
                     );
                 }
             };
-            if !self.cfg.allow_parallel_in_progress {
-                let in_prog = items
-                    .iter()
-                    .filter(|t| t.status == TodoStatus::InProgress)
-                    .count();
-                if in_prog > 1 {
+            let mut seen = HashSet::new();
+            let mut active = 0usize;
+            for (idx, item) in items.iter_mut().enumerate() {
+                item.content = item.content.trim().to_string();
+                if item.content.is_empty() {
                     return ToolExecutionResult::err_text(
                         exec.call_id.clone(),
-                        "Only one task may be `in_progress` at a time",
+                        format!("todos[{idx}].content must be a non-empty string"),
                     );
                 }
+                if !seen.insert(item.content.clone()) {
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("todos[{idx}].content duplicates {:?}", item.content),
+                    );
+                }
+                if item.status == TodoStatus::InProgress {
+                    active += 1;
+                }
+            }
+            if !self.cfg.allow_parallel_in_progress && active > 1 {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "Only one task may be `in_progress` at a time",
+                );
+            }
+
+            if let Some(session) = self
+                .ctx
+                .get::<SessionStore>()
+                .and_then(|s| s.get(&exec.session_id))
+            {
+                let _ = session.append(
+                    SessionEventData::KnownOpaque {
+                        event_type: "todo/write".into(),
+                        data: json!({ "todos": items }),
+                    },
+                    None,
+                    None,
+                );
             }
             self.store
                 .lock()
@@ -386,7 +462,7 @@ impl ToolDefinition for TodoWriteTool {
 
             let rendered = items
                 .iter()
-                .map(|t| format!("- [{:?}] ({}) {}", t.status, t.id, t.content))
+                .map(|t| format!("- [{:?}] {}", t.status, t.content))
                 .collect::<Vec<_>>()
                 .join("\n");
             ToolExecutionResult::ok_text(
@@ -397,16 +473,207 @@ impl ToolDefinition for TodoWriteTool {
     }
 }
 
+// ── 3. PlanModePlugin ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanModeConfig {
+    #[serde(default = "default_plan_section")]
+    pub section: String,
+    #[serde(default = "default_true")]
+    pub headless_auto_approve: bool,
+}
+
+fn default_plan_section() -> String {
+    "You are in plan mode. Explore the codebase with read-only tools and present a clear implementation plan using `exit_plan_mode` before making changes.".into()
+}
+
+impl Default for PlanModeConfig {
+    fn default() -> Self {
+        Self {
+            section: default_plan_section(),
+            headless_auto_approve: true,
+        }
+    }
+}
+
+pub struct PlanModeController {
+    ctx: Context,
+    cfg: PlanModeConfig,
+    entered_sessions: Mutex<HashSet<SessionId>>,
+}
+
+impl PlanModeController {
+    pub fn is_active(&self, session_id: &SessionId) -> bool {
+        let Some(session) = self
+            .ctx
+            .get::<SessionStore>()
+            .and_then(|s| s.get(session_id))
+        else {
+            return false;
+        };
+        let mut active = false;
+        for ev in session.snapshot_events() {
+            if let SessionEventData::KnownOpaque { event_type, data } = &ev.payload
+                && event_type == "plan/mode"
+                && let Some(a) = data.get("active").and_then(|v| v.as_bool())
+            {
+                active = a;
+            }
+        }
+        active
+    }
+
+    pub fn set_active(&self, session_id: &SessionId, active: bool) -> anyhow::Result<()> {
+        let session = self
+            .ctx
+            .get::<SessionStore>()
+            .and_then(|s| s.get(session_id))
+            .ok_or_else(|| anyhow::anyhow!("session not found: {}", session_id.as_str()))?;
+        session.append(
+            SessionEventData::KnownOpaque {
+                event_type: "plan/mode".into(),
+                data: json!({ "active": active }),
+            },
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+}
+
+pub struct PlanModePlugin;
+
+impl Plugin for PlanModePlugin {
+    fn name(&self) -> &'static str {
+        "plan-mode"
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let cfg: PlanModeConfig = if config.is_null() {
+                PlanModeConfig::default()
+            } else {
+                serde_json::from_value(config)?
+            };
+            let ctrl = Arc::new(PlanModeController {
+                ctx: ctx.clone(),
+                cfg: cfg.clone(),
+                entered_sessions: Mutex::new(HashSet::new()),
+            });
+            ctx.provide_named("planMode", Arc::clone(&ctrl));
+
+            let ctrl_pre = Arc::clone(&ctrl);
+            let ctx_pre = ctx.clone();
+            let d = ctx.on_waterfall::<PreStepInput, PreStepDecision, _>(
+                "agent/pre-step",
+                dsh_cordis::EventOptions::default(),
+                move |input, next| {
+                    let ctrl_i = Arc::clone(&ctrl_pre);
+                    let ctx_i = ctx_pre.clone();
+                    Box::pin(async move {
+                        let active = ctrl_i.is_active(&input.session_id);
+                        if active {
+                            let mut entered = ctrl_i.entered_sessions.lock();
+                            if entered.insert(input.session_id.clone())
+                                && let Some(tools) = ctx_i.get::<ToolsService>()
+                                && tools.get("exit_plan_mode").is_none()
+                            {
+                                let d_tool = tools.register(Arc::new(ExitPlanModeTool {
+                                    ctrl: Arc::clone(&ctrl_i),
+                                }));
+                                ctx_i.fiber().add_disposer(d_tool);
+                            }
+                        }
+                        let decision = next(input).await;
+                        if active
+                            && let PreStepDecision::Enter {
+                                mut messages,
+                                starts_request_series,
+                            } = decision
+                        {
+                            messages.push(create_user_message(
+                                vec![ContentBlock::Text {
+                                    text: ctrl_i.cfg.section.clone(),
+                                }],
+                                MessageSource::Other("plan-mode".into()),
+                            ));
+                            return PreStepDecision::Enter {
+                                messages,
+                                starts_request_series,
+                            };
+                        }
+                        decision
+                    })
+                },
+            );
+            ctx.fiber().add_disposer(d);
+            Ok(())
+        })
+    }
+}
+
+struct ExitPlanModeTool {
+    ctrl: Arc<PlanModeController>,
+}
+
+impl ToolDefinition for ExitPlanModeTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "exit_plan_mode".into(),
+            description: "Present your completed implementation plan and exit plan mode when approved.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "plan": { "type": "string", "description": "Complete markdown plan." }
+                },
+                "required": ["plan"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(plan) = exec.arguments.get("plan").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "exit_plan_mode requires string parameter `plan`",
+                );
+            };
+            if plan.trim().is_empty() {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "exit_plan_mode requires a non-empty plan",
+                );
+            }
+            if self.ctrl.cfg.headless_auto_approve {
+                let _ = self.ctrl.set_active(&exec.session_id, false);
+                ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    "Plan approved; exited plan mode. You may now proceed with implementation.",
+                )
+            } else {
+                ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    "Plan presented for user review; remain in plan mode until explicitly switched.",
+                )
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dsh_agent::ModelSelection;
+    use dsh_session::{SessionHeaderMeta, SessionPlugin};
     use dsh_tools::ToolsPlugin;
     use dsh_util::ToolCallId;
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
-    async fn instructions_discovery_and_todo_write_work() {
+    async fn instructions_discovery_todo_persistence_and_plan_mode_work() {
         let dir = std::env::temp_dir().join(format!("dsh_ctx_test_{}", uuid::Uuid::new_v4()));
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
@@ -417,19 +684,37 @@ mod tests {
         assert_eq!(found, vec![dir.join("AGENTS.md")]);
 
         let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolTodoPlugin.apply(&ctx, Value::Null).await.unwrap();
         AgentInstructionsPlugin
             .apply(&ctx, Value::Null)
             .await
             .unwrap();
+        PlanModePlugin.apply(&ctx, Value::Null).await.unwrap();
         init_working_dir_for_test(&ctx, &sub);
+
+        let sessions = ctx.get::<SessionStore>().unwrap();
+        let sid = SessionId::new("s1");
+        let sess = sessions
+            .create(
+                sid.clone(),
+                SessionHeaderMeta {
+                    cwd: Some(sub.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Verify plan mode activates, injects guidance + exit_plan_mode, and exits cleanly.
+        let pm = ctx.get::<PlanModeController>().unwrap();
+        pm.set_active(&sid, true).unwrap();
 
         let decision = ctx
             .waterfall::<PreStepInput, PreStepDecision, _>(
                 "agent/pre-step",
                 PreStepInput {
-                    session_id: SessionId::new("s1"),
+                    session_id: sid.clone(),
                     turn: 1,
                     step: 1,
                     messages: Vec::new(),
@@ -451,22 +736,40 @@ mod tests {
             .await;
         match decision {
             PreStepDecision::Enter { messages, .. } => {
-                assert_eq!(messages.len(), 1);
-                assert!(format!("{:?}", messages[0]).contains("Always write tests."));
+                let txt = format!("{messages:?}");
+                assert!(txt.contains("Always write tests."));
+                assert!(txt.contains("plan mode"));
             }
             PreStepDecision::Reject => panic!("unexpected reject"),
         }
 
         let tools = ctx.get::<ToolsService>().unwrap();
+        assert!(tools.get("exit_plan_mode").is_some());
+        let exit_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("c_exit"),
+                name: "exit_plan_mode".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "plan": "# Plan\n1. Step one" }),
+                session_id: sid.clone(),
+                scope: None,
+                cancel: CancellationToken::new(),
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(!exit_res.is_error);
+        assert!(!pm.is_active(&sid));
+
         let res = tools
             .execute_one(ToolExecution {
                 call_id: ToolCallId::new("c1"),
                 name: "todo_write".into(),
                 raw_arguments: "{}".into(),
                 arguments: json!({
-                    "todos": [{ "id": "1", "content": "Run cargo test", "status": "in_progress" }]
+                    "todos": [{ "content": "Run cargo test", "status": "in_progress" }]
                 }),
-                session_id: SessionId::new("s1"),
+                session_id: sid.clone(),
                 scope: None,
                 cancel: CancellationToken::new(),
                 model_provider: None,
@@ -474,7 +777,9 @@ mod tests {
             })
             .await;
         assert!(!res.is_error);
-        assert!(format!("{:?}", res.content).contains("Run cargo test"));
+        let folded = fold_session_todos(&sess).unwrap();
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].content, "Run cargo test");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

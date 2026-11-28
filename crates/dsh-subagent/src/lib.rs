@@ -1,0 +1,498 @@
+//! In-process subagent delegation (`subagent`, `subagent_fork`, `send_message`)
+//! aligned with `@deepseek-ai/dsh-subagent`, `@deepseek-ai/dsh-subagent-spawn-in-process`,
+//! `@deepseek-ai/dsh-subagent-fork-in-process`, `@deepseek-ai/dsh-tool-subagent`, and
+//! `@deepseek-ai/dsh-tool-subagent-control`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dsh_agent::{Agent, AgentDefaultModelService, AgentRegistry, ModelSelection};
+use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message, extract_text_content};
+use dsh_session::{SessionEventData, SessionHeaderMeta, SessionStore, SurfaceOp};
+use dsh_system_prompt::{PromptSection, SystemPromptService};
+use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
+use dsh_util::{SessionId, random_uuid};
+use parking_lot::RwLock;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentMode {
+    Spawn,
+    Fork,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubagentProviderSpec {
+    pub name: String,
+    pub mode: SubagentMode,
+}
+
+/// Subagent runtime registry (`ctx.subagents`).
+pub struct SubagentService {
+    ctx: Context,
+    providers: RwLock<HashMap<String, SubagentProviderSpec>>,
+    depths: RwLock<HashMap<SessionId, u32>>,
+    children: RwLock<HashMap<SessionId, Arc<dyn Agent>>>,
+}
+
+impl SubagentService {
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let svc = Arc::new(Self {
+            ctx: ctx.clone(),
+            providers: RwLock::new(HashMap::new()),
+            depths: RwLock::new(HashMap::new()),
+            children: RwLock::new(HashMap::new()),
+        });
+        ctx.provide_named("subagents", Arc::clone(&svc));
+        svc
+    }
+
+    pub fn register_provider(&self, spec: SubagentProviderSpec) {
+        self.providers.write().insert(spec.name.clone(), spec);
+    }
+
+    pub fn get_provider(&self, name: &str) -> Option<SubagentProviderSpec> {
+        self.providers.read().get(name).cloned()
+    }
+
+    pub fn depth_of(&self, session_id: &SessionId) -> u32 {
+        self.depths.read().get(session_id).copied().unwrap_or(0)
+    }
+
+    pub async fn delegate(
+        &self,
+        parent_session_id: &SessionId,
+        provider_name: &str,
+        prompt: &str,
+        max_depth: u32,
+        model_override: Option<(Option<String>, Option<String>)>,
+    ) -> anyhow::Result<(SessionId, String)> {
+        let provider = self
+            .get_provider(provider_name)
+            .ok_or_else(|| anyhow::anyhow!("unknown subagent provider {provider_name:?}"))?;
+        let parent_depth = self.depth_of(parent_session_id);
+        if parent_depth >= max_depth {
+            anyhow::bail!(
+                "subagent maxDepth ({max_depth}) reached at depth {parent_depth}; nested delegation refused"
+            );
+        }
+
+        let sessions = self
+            .ctx
+            .get::<SessionStore>()
+            .ok_or_else(|| anyhow::anyhow!("sessions service unavailable"))?;
+        let agents = self
+            .ctx
+            .get::<AgentRegistry>()
+            .ok_or_else(|| anyhow::anyhow!("agents registry unavailable"))?;
+        let parent_sess = sessions.get(parent_session_id);
+
+        let child_sid = SessionId::new(format!("sub-{}", random_uuid()));
+        let child_meta = SessionHeaderMeta {
+            cwd: parent_sess
+                .as_ref()
+                .and_then(|s| s.header().cwd.clone()),
+            parent_session: Some(parent_session_id.clone()),
+            origin: Some("subagent".into()),
+            ..Default::default()
+        };
+        let child_sess = sessions.create(child_sid.clone(), child_meta)?;
+        self.depths.write().insert(child_sid.clone(), parent_depth + 1);
+
+        // For `fork`, seed child session with parent's completed turns up to last TurnEnd.
+        if provider.mode == SubagentMode::Fork
+            && let Some(ref p_sess) = parent_sess
+        {
+            let events = p_sess.snapshot_events();
+            if let Some(last_end_idx) = events
+                .iter()
+                .rposition(|e| matches!(e.payload, SessionEventData::TurnEnd { .. }))
+            {
+                for ev in &events[..=last_end_idx] {
+                    match &ev.payload {
+                        SessionEventData::SystemMessage { .. }
+                        | SessionEventData::UserMessage(_)
+                        | SessionEventData::DeveloperMessage { .. }
+                        | SessionEventData::AssistantMessage { .. }
+                        | SessionEventData::ToolResult { .. } => {
+                            let _ = child_sess.append(
+                                ev.payload.clone(),
+                                Some(SurfaceOp::append()),
+                                None,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(ref p_sess) = parent_sess {
+            let _ = p_sess.append(
+                SessionEventData::KnownOpaque {
+                    event_type: "subagent/descriptor".into(),
+                    data: json!({
+                        "childSessionId": child_sid.as_str(),
+                        "provider": provider_name,
+                        "mode": match provider.mode {
+                            SubagentMode::Spawn => "spawn",
+                            SubagentMode::Fork => "fork",
+                        },
+                    }),
+                },
+                None,
+                None,
+            );
+        }
+
+        let default_sel = self
+            .ctx
+            .get::<AgentDefaultModelService>()
+            .map(|d| d.selection.clone())
+            .unwrap_or(ModelSelection {
+                provider: "deepseek-official".into(),
+                model: "deepseek-flash".into(),
+                reasoning_effort: None,
+            });
+        let parent_route = parent_sess
+            .as_ref()
+            .and_then(|s| s.latest_request_context());
+        let mut selection = ModelSelection {
+            provider: parent_route
+                .as_ref()
+                .map(|r| r.provider.clone())
+                .unwrap_or(default_sel.provider),
+            model: parent_route
+                .map(|r| r.model)
+                .unwrap_or(default_sel.model),
+            reasoning_effort: default_sel.reasoning_effort,
+        };
+        if let Some((p_ov, m_ov)) = model_override {
+            if let Some(p) = p_ov {
+                selection.provider = p;
+            }
+            if let Some(m) = m_ov {
+                selection.model = m;
+            }
+        }
+
+        let child_agent = agents.create(Arc::clone(&child_sess), selection).await?;
+        self.children
+            .write()
+            .insert(child_sid.clone(), Arc::clone(&child_agent));
+
+        child_agent.followup(create_user_message(
+            vec![ContentBlock::Text {
+                text: prompt.to_string(),
+            }],
+            MessageSource::User,
+        ));
+        let _ = child_agent.when_idle().await;
+
+        let reply = last_assistant_reply(&child_sess);
+        Ok((child_sid, reply))
+    }
+
+    pub async fn send_message(
+        &self,
+        child_session_id: &SessionId,
+        message: &str,
+    ) -> anyhow::Result<String> {
+        let child = self
+            .children
+            .read()
+            .get(child_session_id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!("unknown or inactive subagent {}", child_session_id.as_str())
+            })?;
+        child.followup(create_user_message(
+            vec![ContentBlock::Text {
+                text: message.to_string(),
+            }],
+            MessageSource::User,
+        ));
+        let _ = child.when_idle().await;
+        Ok(last_assistant_reply(child.session()))
+    }
+}
+
+fn last_assistant_reply(session: &dsh_session::Session) -> String {
+    for ev in session.snapshot_events().into_iter().rev() {
+        if let SessionEventData::AssistantMessage { message, .. } = ev.payload {
+            let txt = extract_text_content(&message.content, "\n", false);
+            if !txt.trim().is_empty() {
+                return txt;
+            }
+        }
+    }
+    "(subagent completed with no text output)".into()
+}
+
+// ── Plugins ─────────────────────────────────────────────────────────────────
+
+pub struct SubagentPlugin;
+impl Plugin for SubagentPlugin {
+    fn name(&self) -> &'static str {
+        "subagent"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            SubagentService::new(ctx);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentProviderConfig {
+    #[serde(default = "default_spawn_name")]
+    pub provider_name: String,
+}
+
+fn default_spawn_name() -> String {
+    "spawn".into()
+}
+
+pub struct SubagentSpawnInProcessPlugin;
+impl Plugin for SubagentSpawnInProcessPlugin {
+    fn name(&self) -> &'static str {
+        "subagent-spawn-in-process"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let cfg: SubagentProviderConfig = if config.is_null() {
+                SubagentProviderConfig {
+                    provider_name: "spawn".into(),
+                }
+            } else {
+                serde_json::from_value(config)?
+            };
+            let svc = ctx
+                .get::<SubagentService>()
+                .ok_or_else(|| anyhow::anyhow!("subagent-spawn-in-process requires subagents"))?;
+            svc.register_provider(SubagentProviderSpec {
+                name: cfg.provider_name,
+                mode: SubagentMode::Spawn,
+            });
+            Ok(())
+        })
+    }
+}
+
+pub struct SubagentForkInProcessPlugin;
+impl Plugin for SubagentForkInProcessPlugin {
+    fn name(&self) -> &'static str {
+        "subagent-fork-in-process"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let cfg: SubagentProviderConfig = if config.is_null() {
+                SubagentProviderConfig {
+                    provider_name: "fork".into(),
+                }
+            } else {
+                serde_json::from_value(config)?
+            };
+            let svc = ctx
+                .get::<SubagentService>()
+                .ok_or_else(|| anyhow::anyhow!("subagent-fork-in-process requires subagents"))?;
+            svc.register_provider(SubagentProviderSpec {
+                name: cfg.provider_name,
+                mode: SubagentMode::Fork,
+            });
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSubagentConfig {
+    pub provider: String,
+    #[serde(default = "default_tool_name")]
+    pub tool_name: String,
+    #[serde(default = "default_max_depth")]
+    pub max_depth: u32,
+}
+
+fn default_tool_name() -> String {
+    "subagent".into()
+}
+fn default_max_depth() -> u32 {
+    1
+}
+
+pub struct ToolSubagentPlugin;
+impl Plugin for ToolSubagentPlugin {
+    fn name(&self) -> &'static str {
+        "tool-subagent"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let cfg: ToolSubagentConfig = serde_json::from_value(config)?;
+            let tools = ctx
+                .get::<ToolsService>()
+                .ok_or_else(|| anyhow::anyhow!("tool-subagent requires tools service"))?;
+            let sub = ctx
+                .get::<SubagentService>()
+                .ok_or_else(|| anyhow::anyhow!("tool-subagent requires subagents service"))?;
+            let provider = sub
+                .get_provider(&cfg.provider)
+                .ok_or_else(|| anyhow::anyhow!("unknown subagent provider {:?}", cfg.provider))?;
+            let inherits = provider.mode == SubagentMode::Fork;
+            let d = tools.register(Arc::new(SubagentDelegationTool {
+                sub,
+                cfg: cfg.clone(),
+                inherits_parent_context: inherits,
+            }));
+            ctx.fiber().add_disposer(d);
+
+            if let Some(sp) = ctx.get::<SystemPromptService>() {
+                sp.add_section(
+                    ctx,
+                    PromptSection {
+                        name: format!("tool-{}", cfg.tool_name),
+                        order: 40,
+                        text: format!(
+                            "Use `{}` to delegate scoped subtasks to a child agent.",
+                            cfg.tool_name
+                        ),
+                    },
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+struct SubagentDelegationTool {
+    sub: Arc<SubagentService>,
+    cfg: ToolSubagentConfig,
+    inherits_parent_context: bool,
+}
+
+impl ToolDefinition for SubagentDelegationTool {
+    fn schema(&self) -> ToolSchema {
+        let desc = if self.inherits_parent_context {
+            "Delegate a task to a subagent seeded with this conversation's completed turns."
+        } else {
+            "Delegate a self-contained task to a fresh subagent with its own context."
+        };
+        ToolSchema {
+            defer_loading: None,
+            name: self.cfg.tool_name.clone(),
+            description: desc.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Task instruction for the subagent." },
+                    "model": { "type": "string", "description": "Optional model override (spawn only)." }
+                },
+                "required": ["prompt"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(prompt) = exec.arguments.get("prompt").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "subagent requires string parameter `prompt`",
+                );
+            };
+            let model_override = if !self.inherits_parent_context {
+                exec.arguments
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|m| (None, Some(m.to_string())))
+            } else {
+                None
+            };
+            match self
+                .sub
+                .delegate(
+                    &exec.session_id,
+                    &self.cfg.provider,
+                    prompt,
+                    self.cfg.max_depth,
+                    model_override,
+                )
+                .await
+            {
+                Ok((child_id, reply)) => ToolExecutionResult::ok_text(
+                    exec.call_id.clone(),
+                    format!("subagent_id={}\n\n{}", child_id.as_str(), reply),
+                ),
+                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            }
+        })
+    }
+}
+
+pub struct ToolSubagentControlPlugin;
+impl Plugin for ToolSubagentControlPlugin {
+    fn name(&self) -> &'static str {
+        "tool-subagent-control"
+    }
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let tools = ctx
+                .get::<ToolsService>()
+                .ok_or_else(|| anyhow::anyhow!("tool-subagent-control requires tools service"))?;
+            let sub = ctx
+                .get::<SubagentService>()
+                .ok_or_else(|| anyhow::anyhow!("tool-subagent-control requires subagents service"))?;
+            let d = tools.register(Arc::new(SendMessageTool { sub }));
+            ctx.fiber().add_disposer(d);
+            Ok(())
+        })
+    }
+}
+
+struct SendMessageTool {
+    sub: Arc<SubagentService>,
+}
+
+impl ToolDefinition for SendMessageTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            defer_loading: None,
+            name: "send_message".into(),
+            description: "Send a follow-up message to an existing subagent by its subagent_id.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Target subagent session id." },
+                    "message": { "type": "string", "description": "Follow-up instruction." }
+                },
+                "required": ["subagent_id", "message"]
+            }),
+        }
+    }
+
+    fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
+        Box::pin(async move {
+            let Some(sid) = exec.arguments.get("subagent_id").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "send_message requires `subagent_id`",
+                );
+            };
+            let Some(msg) = exec.arguments.get("message").and_then(|v| v.as_str()) else {
+                return ToolExecutionResult::err_text(
+                    exec.call_id.clone(),
+                    "send_message requires `message`",
+                );
+            };
+            match self.sub.send_message(&SessionId::new(sid), msg).await {
+                Ok(reply) => ToolExecutionResult::ok_text(exec.call_id.clone(), reply),
+                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
+            }
+        })
+    }
+}

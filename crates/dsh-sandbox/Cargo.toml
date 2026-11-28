@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 dsh-cordis.workspace = true
 dsh-session.workspace = true
+dsh-system-prompt.workspace = true
 dsh-util.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true

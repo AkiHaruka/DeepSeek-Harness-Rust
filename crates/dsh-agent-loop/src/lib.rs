@@ -494,12 +494,21 @@ impl ReactLoopAgent {
                     );
                 }
 
-                let history: Vec<RequestMessage> = self
+                let mut history: Vec<RequestMessage> = self
                     .session
                     .derive_messages()
                     .into_iter()
                     .map(RequestMessage::Durable)
                     .collect();
+                if let Some(sp) = self.ctx.get::<SystemPromptService>() {
+                    let dyn_ctx = sp.assemble_context(self.session.id());
+                    if !dyn_ctx.is_empty() {
+                        history.push(RequestMessage::Input(dsh_llm::RequestUserInput {
+                            role: "user".into(),
+                            content: vec![ContentBlock::Text { text: dyn_ctx }],
+                        }));
+                    }
+                }
 
                 let gen_opts = GenerateOptions {
                     provider: proposed_config.provider.clone(),
@@ -1165,6 +1174,91 @@ impl Plugin for LlmRetryPlugin {
                     })
                 },
             );
+            Ok(())
+        })
+    }
+}
+
+/// Semantic durability checkpoints for model requests, top-level tool dispatch,
+/// and agent steps (`@deepseek-ai/dsh-session-checkpoint-policy`).
+pub struct SessionCheckpointPolicyPlugin;
+
+impl Plugin for SessionCheckpointPolicyPlugin {
+    fn name(&self) -> &'static str {
+        "session-checkpoint-policy"
+    }
+
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Context,
+        _config: serde_json::Value,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let ctx_llm = ctx.clone();
+            let d1 = ctx.on_waterfall::<GenerateOptions, dsh_llm::StreamResult, _>(
+                "llm/stream",
+                EventOptions::default(),
+                move |opts, next| {
+                    let ctx_i = ctx_llm.clone();
+                    Box::pin(async move {
+                        if let Some(ref sid) = opts.session_id
+                            && let Some(store) = ctx_i.get::<dsh_session::SessionStore>()
+                            && let Err(e) = store.flush(sid).await
+                        {
+                            return Err(LlmError::new(
+                                format!("session checkpoint flush failed before llm/stream: {e}"),
+                                "CHECKPOINT_FAILED",
+                            ));
+                        }
+                        next(opts).await
+                    })
+                },
+            );
+
+            let ctx_tool = ctx.clone();
+            let d2 = ctx.on_waterfall::<ToolExecution, dsh_tools::ToolExecutionResult, _>(
+                "tools/execute",
+                EventOptions::default(),
+                move |exec, next| {
+                    let ctx_i = ctx_tool.clone();
+                    Box::pin(async move {
+                        if let Some(store) = ctx_i.get::<dsh_session::SessionStore>()
+                            && let Err(e) = store.flush(&exec.session_id).await
+                        {
+                            return dsh_tools::ToolExecutionResult::err_text(
+                                exec.call_id,
+                                format!("session checkpoint flush failed before tool dispatch: {e}"),
+                            );
+                        }
+                        if exec.cancel.is_cancelled() {
+                            return dsh_tools::ToolExecutionResult::err_text(
+                                exec.call_id,
+                                "Error: tool call aborted before dispatch",
+                            );
+                        }
+                        next(exec).await
+                    })
+                },
+            );
+
+            let ctx_step = ctx.clone();
+            let d3 = ctx.on_waterfall::<PreStepInput, PreStepDecision, _>(
+                "agent/pre-step",
+                EventOptions::default(),
+                move |input, next| {
+                    let ctx_i = ctx_step.clone();
+                    Box::pin(async move {
+                        if let Some(store) = ctx_i.get::<dsh_session::SessionStore>() {
+                            let _ = store.flush(&input.session_id).await;
+                        }
+                        next(input).await
+                    })
+                },
+            );
+
+            ctx.fiber().add_disposer(d1);
+            ctx.fiber().add_disposer(d2);
+            ctx.fiber().add_disposer(d3);
             Ok(())
         })
     }

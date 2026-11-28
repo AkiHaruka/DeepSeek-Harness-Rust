@@ -11,7 +11,9 @@ use dsh_sandbox::{
     SandboxMode, SandboxPolicyService, UserApprovalService, WorkingDirectoryService,
 };
 use dsh_session::SessionStore;
-use dsh_subprocess::{JobStatus, JobsService, ShellEnvService, SubprocessService};
+use dsh_subprocess::{
+    JobStatus, JobsService, ShellEnvService, SubprocessService, kill_process_tree,
+};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use serde::Deserialize;
@@ -214,17 +216,18 @@ impl ToolDefinition for ShellCommandTool {
                 },
                 None => None,
             };
+            let standing_policy = self
+                .ctx
+                .get::<SandboxPolicyService>()
+                .map(|sp| sp.resolve(session.as_deref(), None));
             if let Some(req_mode) = requested_mode
-                && let Some(sp) = self.ctx.get::<SandboxPolicyService>()
+                && let Some(ref standing) = standing_policy
+                && mode_rank(req_mode) > mode_rank(standing.mode)
+                && let Some(approval) = self.ctx.get::<UserApprovalService>()
             {
-                let standing = sp.resolve(session.as_deref(), None);
-                if mode_rank(req_mode) > mode_rank(standing.mode)
-                    && let Some(approval) = self.ctx.get::<UserApprovalService>()
-                {
-                    let just = exec.arguments.get("justification").and_then(|v| v.as_str());
-                    if let Err(msg) = approval.check_escalation(just) {
-                        return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
-                    }
+                let just = exec.arguments.get("justification").and_then(|v| v.as_str());
+                if let Err(msg) = approval.check_escalation(just) {
+                    return ToolExecutionResult::err_text(exec.call_id.clone(), msg);
                 }
             }
 
@@ -269,8 +272,15 @@ impl ToolDefinition for ShellCommandTool {
                 .map(|e| e.snapshot())
                 .unwrap_or_default();
 
-            let (prog, args) = resolve_shell_invocation(self.dialect, command);
-            let mut cmd = sub.build_command(prog, &args, &cwd, &env_map);
+            let effective_mode = requested_mode
+                .or_else(|| standing_policy.as_ref().map(|p| p.mode))
+                .unwrap_or(SandboxMode::DangerFullAccess);
+            let (prog, args) = maybe_wrap_bwrap(
+                resolve_shell_invocation(self.dialect, command),
+                effective_mode,
+                standing_policy.as_ref().map(|p| p.workspace_root.as_path()),
+            );
+            let mut cmd = sub.build_command(&prog, &args, &cwd, &env_map);
             let child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
@@ -289,12 +299,23 @@ impl ToolDefinition for ShellCommandTool {
                 .max(1);
 
             let Some(jobs) = self.ctx.get::<JobsService>() else {
-                let output = match tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    child.wait_with_output(),
-                )
-                .await
-                {
+                let child_pid = child.id();
+                let res = tokio::select! {
+                    _ = exec.cancel.cancelled() => {
+                        if let Some(pid) = child_pid {
+                            kill_process_tree(pid).await;
+                        }
+                        return ToolExecutionResult::err_text(
+                            exec.call_id.clone(),
+                            "Shell command cancelled",
+                        );
+                    }
+                    r = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        child.wait_with_output(),
+                    ) => r
+                };
+                let output = match res {
                     Ok(Ok(out)) => out,
                     Ok(Err(e)) => {
                         return ToolExecutionResult::err_text(
@@ -303,6 +324,9 @@ impl ToolDefinition for ShellCommandTool {
                         );
                     }
                     Err(_) => {
+                        if let Some(pid) = child_pid {
+                            kill_process_tree(pid).await;
+                        }
                         return ToolExecutionResult::err_text(
                             exec.call_id.clone(),
                             format!("Command timed out after {timeout_ms}ms"),
@@ -337,9 +361,16 @@ impl ToolDefinition for ShellCommandTool {
                 );
             }
 
-            let summary = jobs
-                .wait_for(&job_id, Duration::from_millis(timeout_ms))
-                .await;
+            let summary = tokio::select! {
+                _ = exec.cancel.cancelled() => {
+                    jobs.kill(&job_id);
+                    return ToolExecutionResult::err_text(
+                        exec.call_id.clone(),
+                        format!("Shell command cancelled (job {job_id} terminated)"),
+                    );
+                }
+                s = jobs.wait_for(&job_id, Duration::from_millis(timeout_ms)) => s,
+            };
             match summary {
                 Some(s) if s.status == JobStatus::Running => {
                     if self.cfg.promote_on_timeout {
@@ -387,7 +418,10 @@ fn mode_rank(m: SandboxMode) -> u8 {
     }
 }
 
-fn resolve_shell_invocation(dialect: ShellDialect, command: &str) -> (&'static str, Vec<String>) {
+fn resolve_shell_invocation(
+    dialect: ShellDialect,
+    command: &str,
+) -> (String, Vec<String>) {
     match dialect {
         ShellDialect::Pwsh => {
             let prog = if which_exists("pwsh") {
@@ -396,7 +430,7 @@ fn resolve_shell_invocation(dialect: ShellDialect, command: &str) -> (&'static s
                 "powershell"
             };
             (
-                prog,
+                prog.to_string(),
                 vec![
                     "-NoLogo".into(),
                     "-NoProfile".into(),
@@ -407,10 +441,46 @@ fn resolve_shell_invocation(dialect: ShellDialect, command: &str) -> (&'static s
             )
         }
         ShellDialect::Bash => (
-            "bash",
+            "bash".to_string(),
             vec!["-lc".into(), command.into()],
         ),
     }
+}
+
+fn maybe_wrap_bwrap(
+    invocation: (String, Vec<String>),
+    mode: SandboxMode,
+    workspace_root: Option<&std::path::Path>,
+) -> (String, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        if mode != SandboxMode::DangerFullAccess && which_exists("bwrap") {
+            let (prog, args) = invocation;
+            let mut bwrap_args = vec![
+                "--ro-bind".into(),
+                "/".into(),
+                "/".into(),
+                "--dev".into(),
+                "/dev".into(),
+                "--proc".into(),
+                "/proc".into(),
+                "--tmpfs".into(),
+                "/tmp".into(),
+            ];
+            if mode == SandboxMode::WorkspaceWrite
+                && let Some(ws) = workspace_root
+            {
+                let ws_str = ws.to_string_lossy().into_owned();
+                bwrap_args.extend(["--bind".into(), ws_str.clone(), ws_str]);
+            }
+            bwrap_args.push("--".into());
+            bwrap_args.push(prog);
+            bwrap_args.extend(args);
+            return ("bwrap".to_string(), bwrap_args);
+        }
+    }
+    let _ = (mode, workspace_root);
+    invocation
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -484,5 +554,33 @@ mod tests {
             .await;
         assert!(!res.is_error, "{:?}", res.content);
         assert!(format!("{:?}", res.content).contains("shell_ok"));
+
+        // Verify cancel token immediately aborts foreground command.
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+        #[cfg(target_os = "windows")]
+        let sleep_cmd = "Start-Sleep -Seconds 10";
+        #[cfg(not(target_os = "windows"))]
+        let sleep_cmd = "sleep 10";
+
+        let aborted_res = tools
+            .execute_one(ToolExecution {
+                call_id: ToolCallId::new("c_abort"),
+                name: tool_name.into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({ "command": sleep_cmd, "timeoutMs": 10_000 }),
+                session_id: SessionId::new("s1"),
+                scope: None,
+                cancel,
+                model_provider: None,
+                model_name: None,
+            })
+            .await;
+        assert!(aborted_res.is_error);
+        assert!(format!("{:?}", aborted_res.content).contains("cancelled"));
     }
 }

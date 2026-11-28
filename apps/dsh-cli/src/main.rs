@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dsh_agent::{AgentDefaultModelPlugin, AgentPlugin};
-use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin};
+use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin, SessionCheckpointPolicyPlugin};
 use dsh_boot::{compose_profile_entries, resolve_entries_for_dump, PluginRegistry};
 use dsh_compaction::{
     CompactionBasicPlugin, RepeatToolReminderPlugin, SpillLocalPlugin, SpillPolicyPlugin,
     TimeoutPolicyPlugin, TokenMeterPlugin, ToolResultPrunerPlugin,
 };
-use dsh_context::{AgentInstructionsPlugin, ToolTodoPlugin};
+use dsh_context::{AgentInstructionsPlugin, PlanModePlugin, ToolTodoPlugin};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_fs::{FsLocalPlugin, ToolFsPlugin, ToolFsSearchPlugin};
 use dsh_headless::HeadlessRunnerPlugin;
@@ -24,11 +24,16 @@ use dsh_sandbox::{
 };
 use dsh_session::SessionPlugin;
 use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
+use dsh_subagent::{
+    SubagentForkInProcessPlugin, SubagentPlugin, SubagentSpawnInProcessPlugin,
+    ToolSubagentControlPlugin, ToolSubagentPlugin,
+};
 use dsh_subprocess::{JobsLocalPlugin, ShellEnvPlugin, SubprocessLocalPlugin, ToolJobsPlugin};
 use dsh_system_prompt::SystemPromptPlugin;
 use dsh_tool_shell::{BashLocalPlugin, PwshLocalPlugin, ToolBashPlugin, ToolPwshPlugin};
 use dsh_tools::ToolsPlugin;
 use dsh_util::resolve_dsh_home;
+use dsh_web::{ToolWebPlugin, WebFetchHttpPlugin, WebPlugin, WebSearchDeepSeekPlugin};
 use serde_json::{json, Map, Value};
 
 const BASE_PATCH_YAML: &str = r#"
@@ -145,6 +150,45 @@ const BASE_PATCH_YAML: &str = r#"
       name: '@deepseek-ai/dsh-tool-todo'
       config:
         allowParallelInProgress: true
+    - id: plan-mode
+      name: '@deepseek-ai/dsh-plan-mode'
+    - id: session-checkpoint-policy
+      name: '@deepseek-ai/dsh-session-checkpoint-policy'
+    - id: subagent
+      name: '@deepseek-ai/dsh-subagent'
+    - id: subagent-spawn-in-process
+      name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+      config:
+        providerName: spawn
+    - id: subagent-fork-in-process
+      name: '@deepseek-ai/dsh-subagent-fork-in-process'
+      config:
+        providerName: fork
+    - id: tool-subagent-control
+      name: '@deepseek-ai/dsh-tool-subagent-control'
+    - id: tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: subagent
+    - id: tool-subagent-fork
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: fork
+        toolName: subagent_fork
+    - id: web
+      name: '@deepseek-ai/dsh-web'
+    - id: web-fetch-http
+      name: '@deepseek-ai/dsh-web-fetch-http'
+    - id: web-search-deepseek
+      name: '@deepseek-ai/dsh-web-search-deepseek'
+      config:
+        apiKeyEnv: DEEPSEEK_API_KEY
+    - id: tool-web
+      name: '@deepseek-ai/dsh-tool-web'
+      config:
+        fetch: true
+        searchTimeoutMs: 60000
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
     - id: llm-deepseek
@@ -483,6 +527,17 @@ async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
     registry.register(Arc::new(RepeatToolReminderPlugin));
     registry.register(Arc::new(AgentInstructionsPlugin));
     registry.register(Arc::new(ToolTodoPlugin));
+    registry.register(Arc::new(PlanModePlugin));
+    registry.register(Arc::new(SessionCheckpointPolicyPlugin));
+    registry.register(Arc::new(SubagentPlugin));
+    registry.register(Arc::new(SubagentSpawnInProcessPlugin));
+    registry.register(Arc::new(SubagentForkInProcessPlugin));
+    registry.register(Arc::new(ToolSubagentControlPlugin));
+    registry.register(Arc::new(ToolSubagentPlugin));
+    registry.register(Arc::new(WebPlugin));
+    registry.register(Arc::new(WebFetchHttpPlugin));
+    registry.register(Arc::new(WebSearchDeepSeekPlugin));
+    registry.register(Arc::new(ToolWebPlugin));
     registry.register(Arc::new(AgentLoopPlugin));
     registry.register(Arc::new(DeepSeekApiKeyPlugin));
     registry.register(Arc::new(HeadlessRunnerPlugin));

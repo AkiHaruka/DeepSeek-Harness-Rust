@@ -302,7 +302,14 @@ impl ToolDefinition for WriteTool {
                     format!("Failed to create parent directory {}: {e}", parent.display()),
                 );
             }
-            if let Err(e) = tokio::fs::write(&path, content.as_bytes()).await {
+            let bytes = content.as_bytes().to_vec();
+            let path_c = path.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                dsh_util::atomic_write::atomic_write_bytes(&path_c, &bytes)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
                     format!("Failed to write {}: {e}", path.display()),
@@ -424,7 +431,14 @@ impl ToolDefinition for EditTool {
                 original.replacen(old_string, new_string, 1)
             };
 
-            if let Err(e) = tokio::fs::write(&path, updated.as_bytes()).await {
+            let bytes = updated.as_bytes().to_vec();
+            let path_c = path.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                dsh_util::atomic_write::atomic_write_bytes(&path_c, &bytes)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
                     format!("Failed to write {}: {e}", path.display()),

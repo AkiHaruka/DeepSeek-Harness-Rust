@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 dsh-cordis.workspace = true
 dsh-llm.workspace = true
+dsh-util.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

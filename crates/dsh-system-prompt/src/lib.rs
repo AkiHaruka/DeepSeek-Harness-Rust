@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
+use dsh_util::SessionId;
 use parking_lot::RwLock;
 use serde::Deserialize;
 
@@ -20,9 +21,19 @@ pub struct PromptSection {
     pub text: String,
 }
 
+type ContextRenderer = Arc<dyn Fn(&SessionId) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
+struct ContextEntry {
+    name: String,
+    order: i32,
+    renderer: ContextRenderer,
+}
+
 pub struct SystemPromptService {
     persona_prefix: RwLock<String>,
     sections: RwLock<Vec<PromptSection>>,
+    contexts: RwLock<Vec<ContextEntry>>,
 }
 
 impl SystemPromptService {
@@ -30,6 +41,7 @@ impl SystemPromptService {
         let svc = Arc::new(Self {
             persona_prefix: RwLock::new(config.persona_prefix),
             sections: RwLock::new(Vec::new()),
+            contexts: RwLock::new(Vec::new()),
         });
         ctx.provide_named("systemPrompt", Arc::clone(&svc));
         svc
@@ -50,6 +62,46 @@ impl SystemPromptService {
         });
         ctx.fiber().add_disposer(d.clone());
         d
+    }
+
+    /// Register a per-request dynamic context provider (e.g. `sandbox:policy`)
+    /// rendered after durable history without mutating the stable system prompt.
+    pub fn add_context(
+        &self,
+        ctx: &Context,
+        name: impl Into<String>,
+        order: i32,
+        renderer: impl Fn(&SessionId) -> Option<String> + Send + Sync + 'static,
+    ) -> Disposer {
+        let name = name.into();
+        let name_c = name.clone();
+        self.contexts.write().push(ContextEntry {
+            name,
+            order,
+            renderer: Arc::new(renderer),
+        });
+        let ctx_c = ctx.clone();
+        let d = Disposer::new(move || {
+            if let Some(svc) = ctx_c.get::<SystemPromptService>() {
+                svc.contexts.write().retain(|c| c.name != name_c);
+            }
+        });
+        ctx.fiber().add_disposer(d.clone());
+        d
+    }
+
+    pub fn assemble_context(&self, session_id: &SessionId) -> String {
+        let mut entries = self.contexts.read().clone();
+        entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+        let mut parts = Vec::new();
+        for entry in entries {
+            if let Some(text) = (entry.renderer)(session_id)
+                && !text.trim().is_empty()
+            {
+                parts.push(text);
+            }
+        }
+        parts.join("\n\n")
     }
 
     pub fn assemble(&self, model: &str) -> String {
