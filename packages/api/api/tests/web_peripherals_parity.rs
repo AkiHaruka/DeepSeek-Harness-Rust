@@ -13,10 +13,9 @@ use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
 use dsh_boot::ConfigEditorPlugin;
 use dsh_commands::{CommandDefinition, CommandResult, CommandsPlugin, CommandsService};
 use dsh_connectors::CliAccountsPlugin;
-use dsh_settings::SettingsFormsPlugin;
 use dsh_context::FileReferenceLocalPlugin;
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_credentials::{CredentialsLocalPlugin, CredentialsPlugin};
+use dsh_credentials::CredentialsLocalPlugin;
 use dsh_gateway::{ApiGatewayPlugin, WebServerHandle, WebServerPlugin};
 use dsh_goal::GoalPlugin;
 use dsh_host::{DirectoryPickerPlugin, OpenInAppPlugin, PluginInventoryPlugin};
@@ -34,6 +33,7 @@ use dsh_scope::ScopePlugin;
 use dsh_session::{SessionEventData, SessionPlugin, SessionStore, TurnEndReason};
 use dsh_session_persistence_jsonl::JsonlPersistencePlugin;
 use dsh_session_projection::SessionProjectionPlugin;
+use dsh_settings::SettingsFormsPlugin;
 use dsh_skill::SkillFilesystemPlugin;
 use dsh_storage::{
     SessionProjectionCachePlugin, StorageJsonPlugin, StoragePlugin, WorkspacePlugin,
@@ -218,17 +218,16 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         .unwrap();
     GoalPlugin.apply(&ctx, json!({})).await.unwrap();
     UserQuestionsPlugin.apply(&ctx, json!({})).await.unwrap();
-    CredentialsPlugin
+    CredentialsLocalPlugin
         .apply(
             &ctx,
             json!({
-                "filePath": creds_file.to_string_lossy(),
+                "path": creds_file.to_string_lossy(),
                 "dshHome": root.to_string_lossy(),
             }),
         )
         .await
         .unwrap();
-    CredentialsLocalPlugin.apply(&ctx, json!({})).await.unwrap();
     AttachmentLocalPlugin
         .apply(
             &ctx,

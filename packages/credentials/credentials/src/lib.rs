@@ -10,7 +10,7 @@ use dsh_util::atomic_write::atomic_write_bytes;
 use dsh_util::resolve_dsh_home;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The only document layout the JS harness (`@deepseek-ai/dsh-credentials-local`)
 /// accepts. It rejects any root without `version` — even one already shaped as
@@ -86,6 +86,17 @@ impl CredentialsService {
         serde_yaml_ng::from_str(&raw).unwrap_or_default()
     }
 
+    fn read_file_for_write(&self) -> anyhow::Result<CredentialsFile> {
+        match std::fs::read_to_string(&self.file_path) {
+            Ok(raw) => serde_yaml_ng::from_str(&raw)
+                .map_err(|_| anyhow::anyhow!("credentials document is not valid YAML")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(CredentialsFile::default())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn write_file(&self, doc: &CredentialsFile) -> anyhow::Result<()> {
         // A read of a document written by an older build (or by hand) may carry
         // version 0 or a foreign value; the harness only reads version 1, so
@@ -97,7 +108,8 @@ impl CredentialsService {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.file_path, std::fs::Permissions::from_mode(0o600));
+            let _ =
+                std::fs::set_permissions(&self.file_path, std::fs::Permissions::from_mode(0o600));
         }
         Ok(())
     }
@@ -159,7 +171,7 @@ impl CredentialsService {
             anyhow::bail!("credential value cannot be empty");
         }
         let _guard = self.lock.lock();
-        let mut doc = self.read_file();
+        let mut doc = self.read_file_for_write()?;
         doc.refs.insert(ref_name.to_string(), value.to_string());
         self.write_file(&doc)
     }
@@ -167,7 +179,7 @@ impl CredentialsService {
     pub fn unset_ref(&self, ref_name: &str) -> anyhow::Result<bool> {
         validate_ref_name(ref_name)?;
         let _guard = self.lock.lock();
-        let mut doc = self.read_file();
+        let mut doc = self.read_file_for_write()?;
         let existed = doc.refs.remove(ref_name).is_some();
         if existed {
             self.write_file(&doc)?;
@@ -190,8 +202,10 @@ impl CredentialsService {
     }
 
     pub fn write_record(&self, key: &str, value: Value) -> anyhow::Result<()> {
+        validate_record_key(key)?;
+        validate_record_value(key, &value)?;
         let _guard = self.lock.lock();
-        let mut doc = self.read_file();
+        let mut doc = self.read_file_for_write()?;
         doc.records.insert(key.to_string(), value);
         self.write_file(&doc)
     }
@@ -199,8 +213,9 @@ impl CredentialsService {
     /// Drop a record outright. Clearing a record must not leave `null` behind:
     /// the harness reads `records` strictly and rejects a non-mapping value.
     pub fn remove_record(&self, key: &str) -> anyhow::Result<bool> {
+        validate_record_key(key)?;
         let _guard = self.lock.lock();
-        let mut doc = self.read_file();
+        let mut doc = self.read_file_for_write()?;
         let existed = doc.records.remove(key).is_some();
         if existed {
             self.write_file(&doc)?;
@@ -230,13 +245,80 @@ impl CredentialsService {
         Ok(out)
     }
 
-    pub fn expand_env_map(&self, env: &HashMap<String, String>) -> anyhow::Result<HashMap<String, String>> {
+    pub fn expand_env_map(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<HashMap<String, String>> {
         let mut out = HashMap::with_capacity(env.len());
         for (k, v) in env {
             out.insert(k.clone(), self.expand_templates(v)?);
         }
         Ok(out)
     }
+}
+
+fn validate_record_key(key: &str) -> anyhow::Result<()> {
+    let mut segments = key.split('/');
+    let scope = segments.next().unwrap_or_default();
+    let id = segments.next().unwrap_or_default();
+    let valid_segment = |segment: &str| {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+            && chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+    };
+    if segments.next().is_some() || !valid_segment(scope) || !valid_segment(id) {
+        anyhow::bail!("credential key {key:?} must be \"<scope>/<id>\"");
+    }
+    Ok(())
+}
+
+fn validate_record_value(key: &str, value: &Value) -> anyhow::Result<()> {
+    let Some(fields) = value.as_object() else {
+        anyhow::bail!("credential record {key:?} must be a mapping");
+    };
+    let kind = fields
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("credential record {key:?} has no kind"))?;
+    match kind {
+        "api-key" => {
+            for field in fields.keys() {
+                if !matches!(field.as_str(), "kind" | "key" | "env") {
+                    anyhow::bail!("credential record {key:?} has unknown field {field:?}");
+                }
+            }
+            if let Some(key_value) = fields.get("key")
+                && !key_value.as_str().is_some_and(|value| !value.is_empty())
+            {
+                anyhow::bail!("credential record {key:?} has a non-string or empty key");
+            }
+            if let Some(env) = fields.get("env") {
+                let Some(env) = env.as_object() else {
+                    anyhow::bail!("credential record {key:?} env must be a mapping");
+                };
+                for (name, value) in env {
+                    validate_ref_name(name)?;
+                    if !value.as_str().is_some_and(|value| !value.is_empty()) {
+                        anyhow::bail!(
+                            "credential record {key:?} env {name:?} must be a non-empty string"
+                        );
+                    }
+                }
+            }
+        }
+        "grant" => {
+            for field in fields.keys() {
+                if !matches!(field.as_str(), "kind" | "payload") {
+                    anyhow::bail!("credential record {key:?} has unknown field {field:?}");
+                }
+            }
+            if !fields.contains_key("payload") {
+                anyhow::bail!("credential record {key:?} has no payload");
+            }
+        }
+        other => anyhow::bail!("credential record {key:?} has unknown kind {other:?}"),
+    }
+    Ok(())
 }
 
 fn validate_ref_name(name: &str) -> anyhow::Result<()> {
@@ -337,7 +419,9 @@ mod tests {
         assert_eq!(res.value, "from-yaml");
         assert_eq!(res.source, "file");
 
-        let expanded = creds.expand_templates("Bearer ${credential:TEST_KEY_XYZ}").unwrap();
+        let expanded = creds
+            .expand_templates("Bearer ${credential:TEST_KEY_XYZ}")
+            .unwrap();
         assert_eq!(expanded, "Bearer from-yaml");
 
         let info = creds.describe("TEST_KEY_XYZ");
@@ -354,11 +438,8 @@ mod tests {
         // A document written by an older build carries no `version`; the harness
         // refuses to boot on that shape, so the next write must stamp it.
         std::fs::write(&path, "refs:\n  LEGACY_KEY: keep-me\n").unwrap();
-        let creds = CredentialsService::new(
-            &ctx,
-            Some(path.clone()),
-            Some(dir.path().to_path_buf()),
-        );
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
         creds.set_ref("SECOND_KEY", "value").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -369,5 +450,95 @@ mod tests {
             text.contains("LEGACY_KEY: keep-me"),
             "an unrelated ref was dropped:\n{text}"
         );
+    }
+
+    #[test]
+    fn record_writes_enforce_the_shared_document_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+
+        for key in [
+            "deepseek-account-platform:default",
+            "missing-slash",
+            "Upper/scope",
+            "scope/id/extra",
+        ] {
+            assert!(
+                creds
+                    .write_record(key, json!({ "kind": "grant", "payload": {} }))
+                    .is_err()
+            );
+        }
+        for value in [
+            json!(null),
+            json!({ "id": "legacy-bare-payload" }),
+            json!({ "kind": "unknown" }),
+            json!({ "kind": "grant" }),
+            json!({ "kind": "grant", "payload": {}, "extra": true }),
+            json!({ "kind": "api-key", "key": "" }),
+            json!({ "kind": "api-key", "env": { "BAD-NAME": "value" } }),
+        ] {
+            assert!(creds.write_record("scope/id", value).is_err());
+        }
+        assert!(
+            !path.exists(),
+            "rejected writes must not create or modify the document"
+        );
+
+        creds
+            .write_record(
+                "scope/grant",
+                json!({ "kind": "grant", "payload": { "id": "g" } }),
+            )
+            .unwrap();
+        creds
+            .write_record(
+                "scope/api-key",
+                json!({ "kind": "api-key", "key": "secret", "env": { "VALID_NAME": "value" } }),
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("version: 1\n"));
+        assert!(text.contains("scope/grant:"));
+        assert!(text.contains("kind: grant"));
+        assert!(text.contains("payload:"));
+    }
+
+    #[test]
+    fn remove_record_deletes_the_entry_instead_of_writing_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+        creds
+            .write_record(
+                "scope/id",
+                json!({ "kind": "grant", "payload": { "id": "x" } }),
+            )
+            .unwrap();
+        assert!(creds.remove_record("scope/id").unwrap());
+        assert!(!creds.remove_record("scope/id").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("scope/id"));
+        assert!(!text.contains("null"));
+        let doc: CredentialsFile = serde_yaml_ng::from_str(&text).unwrap();
+        assert!(doc.records.is_empty());
+    }
+
+    #[test]
+    fn malformed_shared_document_is_never_overwritten_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        let original = "version: 1\nrefs: [unterminated\n";
+        std::fs::write(&path, original).unwrap();
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+        assert!(creds.set_ref("VALID_KEY", "value").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }

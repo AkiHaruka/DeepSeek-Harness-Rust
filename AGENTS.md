@@ -19,6 +19,17 @@
 2. **Upstream alignment**: Crates, service names, event names, `SessionEvent` v4 schema, and wire protocols mirror `../deepseek-harness/packages/` so upstream changes can be tracked and ported cleanly.
 3. **Zero-JS config compatibility**: `dsh-boot` parses official `cordis.patch.yml` layers and evaluates the `!!js` expression subset safely in Rust.
 
+## Full Alignment Standard
+
+“Full alignment” means micro-level parity as well as architecture-level parity. A feature is not aligned merely because its happy path works or its public shape looks similar.
+
+- Match upstream **exact model-visible strings, JSON/YAML field sets, error codes, defaults, thresholds, ordering, lifecycle timing, retry/backoff behavior, persistence events, and side effects**. Preserve explicit false/empty values; do not normalize them away.
+- Treat every cross-runtime file and protocol as a compatibility boundary. Rust output must be accepted by the upstream JS parser/consumer without repair, migration, or manual intervention.
+- Shared user state (for example `$DSH_HOME/.credentials.yaml`, profile patches, and session logs) is production data. Tests and diagnostics use isolated temporary fixtures; they must never rewrite, repair, or “helpfully” mutate the user’s real Harness state.
+- A writer must preserve data it does not own (comments, unknown top-level keys, formatting, and concurrent updates) or fail without writing. Whole-document replacement is not parity with an upstream patch writer.
+- “Aligned” requires three forms of evidence: source-level comparison, keyless golden/contract tests, and a real upstream consumer smoke test. If any one is missing, label the surface partial rather than complete.
+- Running the Rust port must leave the original JS/desktop Harness able to open normally. Cross-runtime boot and shared-state round trips are release gates, not optional follow-ups.
+
 ## Workspace Layout
 
 See [Cargo.toml](Cargo.toml) for all 66 workspace members and the [directory map](docs/migration-review/directory-map.md) for the upstream correspondence.
@@ -65,6 +76,34 @@ These are enforced in code today; changing them is an upstream-alignment regress
 - **The DeepSeek serializer rejects, it does not drop.** Unsupported or misplaced content returns `UNSUPPORTED_CONTENT`; tool call/result pairing is validated before the request leaves the process; `is_error` is always written explicitly (`Some(false)`, never `None`); images go through `prepare_images` and a retained image is never silently discarded.
 - **Settings read and write through one seam.** `SettingsForms` owns namespaces over `ConfigEditor`-recorded entries; the API controller only delegates. Do not reintroduce a parallel storage-domain copy of settings.
 - **Platform behavior lives in the platform module.** Confinement selection (bwrap probe → Landlock fallback → fail closed), canonical writable roots, and POSIX process-tree signalling belong in `dsh-sandbox`/`dsh-subprocess`; the POSIX PTY signal target is the foreground PGID, not the shell PID.
+
+## Credential Document Compatibility
+
+`$DSH_HOME/.credentials.yaml` is shared with the JS/desktop Harness. A Rust write that the JS parser rejects can prevent the desktop app from booting, so this file is a compatibility boundary, not an implementation detail.
+
+- Every non-empty document written by Rust carries `version: 1`; `refs` remains a reference-name to string mapping.
+- Record keys use exactly `<scope>/<id>` with lowercase hyphenated segments. Colons, missing slashes, uppercase segments, and extra slashes are rejected before the write lock is taken.
+- Record values are tagged mappings: `{ kind: "grant", payload: ... }` or `{ kind: "api-key", key?, env? }`. Unknown kinds/fields, bare payloads, null records, empty api-key values, and invalid environment names are rejected at `CredentialsService::write_record`.
+- Logout/removal deletes the record with `remove_record`; it never writes `Value::Null`.
+- Mutating operations re-read the shared document strictly. Malformed YAML returns an error and leaves the original bytes untouched instead of replacing the file with an empty default document.
+- Writes are atomic and owner-only on POSIX. Reads in `dsh-account` still accept the legacy bare grant payload so an older document can be repaired by its owner.
+
+## Known Limitations and Deferred Work
+
+The current tree is intentionally not a complete port. Keep these gaps visible; do not describe the corresponding surface as fully aligned until its contract tests and real-consumer smoke pass.
+
+- **DeepSeek Files API**: upload/list/retrieve/delete, durable upload index, file store, stale-id retry, and inline fallback are not ported; only inline base64 images are implemented.
+- **Durable LLM retry events**: retry decisions run in memory, but `llm/retry` and `llm/retry-started` are not yet persisted/projected.
+- **Settings live-apply**: writes update the profile patch and SettingsForms metadata, but mounted DeepSeek/Preset/Permission instances adopt the new values after restart. The wire currently still reports `applies: "live"`.
+- **Standard JS dynamic plugins**: `dsh-plugin-runtime` is a Luau-only ecosystem. The upstream `cordis-host-runner`, `cordis-inspect`, and client Remote/event protocol are not mounted.
+- **PTC parity**: schema, success/error text, truncation, timeout, subcall limits, and image output still need a source-to-source mapping before implementation.
+- **Session-query presentation**: the five tools and cursor-free search are aligned, but results remain JSON text instead of the upstream human-readable renderer.
+- **Agent Teams visibility**: list/filter/page/owner projection is aligned, but tool registration is still global; disabled teams are rejected at execution time instead of hiding the tools.
+- **Compaction image recovery**: the agent request-error offload path exists; the `compaction/summary-error` recovery path is absent because Rust does not emit that event yet.
+- **Credentials concurrency/preservation**: Rust uses an in-process mutex plus atomic whole-document rewrite. The upstream cross-process writer lock, comment/format preservation, ignored-top-level-key preservation, and hot-reload watcher are not ported.
+- **Repository formatting**: `cargo fmt --check` remains non-gating because the checked-in tree predates the current rustfmt output.
+
+See [06 模型输入输出分布对齐复审](docs/migration-review/06-model-facing-parity-audit.md) for evidence, verification results, and the implementation order.
 
 ## Conventions
 
