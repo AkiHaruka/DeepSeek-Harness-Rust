@@ -1410,6 +1410,7 @@ mod tests {
                 "bash",
                 None,
                 Some("test approval"),
+                None,
                 Some("echo hi"),
                 Some(SandboxMode::DangerFullAccess),
             )
