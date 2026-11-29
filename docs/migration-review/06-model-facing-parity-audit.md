@@ -172,27 +172,26 @@ cargo test --offline --locked -p dsh-context -p dsh-lsp --all-targets --no-fail-
 
 ### 已落地并验证
 
-- **工具结果**：bash/pwsh 双流捕获、spill、canonical renderer、非零退出不再是工具错误；read 严格参数与 canonical envelope/meta；apply_patch parse→preflight→commit 与 canonical 摘要；skill `<skill_content>` 与校验；glob/grep 完整计数与 spill；schedule required/timing/结构错误；session-query 五工具与 cursor-free；agent-team 过滤/分页/owner 投影；terminal 256KiB canonical renderer 与真实 signal；repeat-reminder 与 pruner marker 对齐。
+- **工具结果**：bash/pwsh 双流捕获、spill、canonical renderer、非零退出不再是工具错误；read 严格参数与 canonical envelope/meta；apply_patch parse→preflight→commit 与 canonical 摘要；skill `<skill_content>` 与校验；glob/grep 完整计数与 spill；schedule required/timing/结构错误；PTC staged scheduler/truncation/dispatch log/image projection；session-query 五工具、cursor-free 与人类可读 renderer；agent-team 过滤/分页/owner 投影与 per-session 工具可见性；terminal 256KiB canonical renderer 与真实 signal；repeat-reminder 与 pruner marker 对齐。
 - **交互与等待**：`wait_agent` 改为 calling-agent inbox 等待（10s–1h，仅返回 `timedOut`）；`ask_user_question` 超时返回 pending 成功值，晚到回答以 `answer_to_pending_question` 注入。
-- **DeepSeek Wire**：tool-update 投影、call/result 配对与 results-first 重排、未知内容 fail loud、thinking 默认 high、catalog capability、严格 SSE、统一错误分类、refusal 先发 usage、retry policy（Normal/Always、jitter、provider delay 上限）、pre-stream assistant/attempt 落盘、取消与 append 失败终止工具执行、inline 图片（handle text + base64 + offload 计数）。
+- **DeepSeek Wire**：tool-update 投影、call/result 配对与 results-first 重排、未知内容 fail loud、thinking 默认 high、catalog capability、严格 SSE、统一错误分类、refusal 先发 usage、retry policy（Normal/Always、jitter、provider delay 上限）、pre-stream assistant/attempt 落盘、取消与 append 失败终止工具执行、inline 图片（handle text + base64 + offload 计数）、Files API CRUD/upload index/shared upload/stale-id retry/quota cleanup/inline fallback、durable `llm/retry` 事件与 `llmRetry` projection、DeepSeek adapter live replacement。
 - **动态 Prompt**：registration id/scope/disposer、SectionAdmissions 投影、PromptAssembly.system_updates、compaction rebuild、MCP instructions/catalog、plan-mode `plan:policy/status`（对上游 base 的 plan-mode→system-prompt 顺序做延迟绑定）、Luau `SystemPrompt:Section/Tools`、session `derive_tool_history` 接入 agent-loop。
-- **协议与平台**：内嵌 sdk profile 挂载 schedule/tool-schedule；真实 ConnectorAccounts 与 CLI/MCP adapter；SettingsForms/settings service 与 controller 重写；bwrap/Landlock probe 与 profile、canonical root 校验、POSIX process-tree/PGID/signal/teardown、`bash -c` 与 terminal-bash 默认 argv。
+- **协议与平台**：内嵌 sdk profile 挂载 schedule/tool-schedule；真实 ConnectorAccounts 与 CLI/MCP adapter；SettingsForms/settings service、ConfigEditor live-apply/rollback 与 controller 重写；标准 JS `cordis-host-runner`/`cordis-inspect` 基础、生成 catalog、service adapter 与 typed errors；凭证写入边界校验、跨进程 `<filename>.lock`、未知顶层键保留与畸形 YAML 防覆盖；bwrap/Landlock probe 与 profile、canonical root 校验、POSIX process-tree/PGID/signal/teardown、`bash -c` 与 terminal-bash 默认 argv。
 
 ### 仍待完成
 
-- DeepSeek Files API（upload/list/retrieve/delete、upload index、file store、stale-id 重试与 inline fallback）。
-- `llm/retry`、`llm/retry-started` 的持久化投影（当前仅内存重试决策）。
-- Settings 写入后的 live-apply（当前需重启实例才采用新配置，wire 仍返回 `applies:"live"`）。
-- 标准 JS `cordis-host-runner`/`cordis-inspect`（Luau 运行时为独立生态）。
-- PTC schema/输出映射；session-query 人类可读 renderer；agent-team 按 Team 启用条件注册（当前执行期拒绝）。
-- `compaction/summary-error` 图片 offload 恢复路径（Rust 尚无该事件）。
+- 标准 JS `cordis-host-runner`/`cordis-inspect`：真实上游 client-runner/Web 端到端 smoke 与其余 catalog service adapter 仍未覆盖；native Schemastery projector、status/tree/packageDir、steering、AbortSignal、in-flight 去重已实现。
+- PTC：function-body runtime flavor 与 nested ToolCallError class/value 投影仍为 partial（07 文档逐行标注）。
+- 真实 DeepSeek 服务 e2e（当前 Files API/live-apply 使用隔离 mock server 与临时状态）。
 - 全 workspace `cargo fmt --check`：基线与当前 rustfmt 版本存在仓库级漂移，格式化不作为本轮门槛。
 
 ### 本轮验证
 
 - `cargo clippy --offline --workspace --all-targets -- -D warnings`：通过。
 - `cargo test --offline --workspace` 与 `--doc`：通过。
-- WSL Ubuntu：`dsh-sandbox/dsh-subprocess/dsh-terminal/dsh-tool-shell` 40 tests 通过，clippy `-D warnings` 通过。
+- WSL Ubuntu：`dsh-sandbox/dsh-subprocess/dsh-terminal/dsh-tool-shell/dsh-util/dsh-credentials` 全部测试通过，clippy `-D warnings` 通过。
+- 凭证：源码保留式 patch writer（libyaml span）覆盖注释、格式与未知顶层键；外部编辑对 `resolve` 立即可见，无需 watcher 快照缓存。
+- 真实 JS 消费者冒烟：Rust 生成的 `.credentials.yaml` 交给已安装 DSH 的 `@deepseek-ai/dsh-credentials-local::parseCredentialsDocument` 解析，得到 1 个 ref 与 2 个 `grant` record，退出码 0。
 
 ## 建议实施顺序与验收门槛
 

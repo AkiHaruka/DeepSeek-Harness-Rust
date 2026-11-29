@@ -32,6 +32,17 @@
       inject: [storage]
     - id: api-gateway
       name: '@deepseek-ai/dsh-api-gateway'
+    - id: cordis-host-runner
+      name: '@deepseek-ai/dsh-cordis-host-runner'
+      inject: [tools, typertGateway]
+    - id: cordis-inspect-providers
+      name: '@deepseek-ai/dsh-tool-cordis/host'
+      inject: [cordisInspect, tools]
+    - id: cordis-inspect-tool
+      name: '@deepseek-ai/dsh-cordis-inspect-tool'
+      inject: [cordisInspect, tools]
+    - id: cordis-client-runner
+      name: '@deepseek-ai/dsh-cordis-client-runner'
     - id: remote-access
       name: '@deepseek-ai/dsh-api-remote-access'
       inject: [typertGateway]

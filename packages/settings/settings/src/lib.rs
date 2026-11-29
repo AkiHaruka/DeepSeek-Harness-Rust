@@ -119,7 +119,10 @@ impl SettingsForms {
         let mut namespaces = Vec::new();
         let mut active = BTreeMap::new();
         for entry in self.editor.entries() {
-            if entry.schema.is_none() || entry.volatile_paths.is_empty() {
+            if entry.schema.is_none()
+                || entry.volatile_paths.is_empty()
+                || !self.editor.has_live_apply(&entry.id)
+            {
                 continue;
             }
             let view = self.view_for_entry(&entry)?;
@@ -223,7 +226,11 @@ impl SettingsForms {
     fn entry(&self, ns: &str) -> anyhow::Result<ConfigEntry> {
         self.editor
             .entry(ns)
-            .filter(|entry| entry.schema.is_some() && !entry.volatile_paths.is_empty())
+            .filter(|entry| {
+                entry.schema.is_some()
+                    && !entry.volatile_paths.is_empty()
+                    && self.editor.has_live_apply(&entry.id)
+            })
             .ok_or_else(|| anyhow::anyhow!("No configurable plugin entry \"{ns}\""))
     }
 
@@ -697,7 +704,7 @@ fn redact_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsh_boot::ConfigEditorService;
+    use dsh_boot::{ConfigEditorService, ConfigLiveApply};
 
     fn schema() -> Value {
         json!({
@@ -715,6 +722,15 @@ mod tests {
                 "ordinary": { "type": "string" }
             }
         })
+    }
+
+    struct TestLiveApply(Mutex<Value>);
+
+    impl ConfigLiveApply for TestLiveApply {
+        fn apply(&self, config: &Value) -> anyhow::Result<()> {
+            *self.0.lock() = config.clone();
+            Ok(())
+        }
     }
 
     fn fixture() -> (
@@ -737,6 +753,7 @@ mod tests {
             Some(schema()),
             &["apiKey", "nested.count", "nested.label"],
         );
+        editor.register_live_apply("fixture", Arc::new(TestLiveApply(Mutex::new(json!({})))));
         let forms = SettingsForms::new(Context::root(), editor.clone());
         (editor, forms, dir)
     }

@@ -3,7 +3,7 @@ use std::time::Duration;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_gateway::RpcFailure;
 use dsh_subprocess::{JobStatus, JobsService};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{get_service, require_gateway, require_str};
 
@@ -14,11 +14,7 @@ impl Plugin for JobControllerPlugin {
         "job-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             for endpoint in ["job/list", "jobs/list"] {
@@ -82,9 +78,7 @@ impl Plugin for JobControllerPlugin {
                             .and_then(|v| v.as_str())
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                require_str(&params, "id").unwrap_err()
-                            })?;
+                            .ok_or_else(|| require_str(&params, "id").unwrap_err())?;
                         let jobs = get_service::<JobsService>(&ctx_c, "jobs")
                             .ok_or_else(|| RpcFailure::new("unavailable", "jobs not mounted"))?;
                         let mut interval = tokio::time::interval(Duration::from_millis(100));

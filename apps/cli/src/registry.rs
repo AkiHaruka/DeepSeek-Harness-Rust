@@ -14,6 +14,8 @@ use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
 use dsh_boot::{ConfigEditorPlugin, PluginRegistry};
 use dsh_browser_policy::BrowserPolicyPlugin;
 use dsh_commands::CommandsPlugin;
+use dsh_cordis_host_runner::DynamicCordisRunnerPlugin;
+use dsh_cordis_inspect::{CordisInspectProvidersPlugin, CordisInspectToolPlugin};
 use dsh_compaction::{
     CommandCompactPlugin, CompactionBasicPlugin, CompactionImageOffloadPlugin,
     RepeatToolReminderPlugin, SpillLocalPlugin, SpillPolicyPlugin, TimeoutPolicyPlugin,
@@ -200,6 +202,10 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(WorkspacePlugin));
     registry.register(Arc::new(SessionProjectionCachePlugin));
     registry.register(Arc::new(ApiGatewayPlugin));
+    registry.register(Arc::new(DynamicCordisRunnerPlugin));
+    registry.register(Arc::new(CordisInspectProvidersPlugin));
+    registry.register(Arc::new(CordisInspectToolPlugin));
+    registry.register_alias("@deepseek-ai/dsh-tool-cordis/host", "cordis-inspect-providers");
     registry.register(Arc::new(WebServerPlugin));
     registry.register(Arc::new(SessionControllerPlugin));
     registry.register(Arc::new(WorkspaceControllerPlugin));

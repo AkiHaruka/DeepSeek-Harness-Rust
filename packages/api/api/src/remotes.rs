@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use dsh_agent::{
-    AgentAssistantStreamEvent, AgentErrorEvent, AgentStatusEvent,
-};
+use dsh_agent::{AgentAssistantStreamEvent, AgentErrorEvent, AgentStatusEvent};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_session::{SessionCreatedEvent, SessionEventNotification, SessionStore};
 use dsh_storage::WorkspaceRegistryService;
@@ -98,11 +96,7 @@ impl Plugin for ApiRemotesPlugin {
         "api-remotes"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             ctx.provide_named("apiRemotes", Arc::new(()));

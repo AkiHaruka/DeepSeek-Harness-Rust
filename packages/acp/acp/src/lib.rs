@@ -21,11 +21,11 @@ use dsh_agent::{
     Agent, AgentErrorEvent, AgentRegistry, AgentStatus, AgentStatusEvent, ModelSelection,
 };
 use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
-use dsh_llm::{ContentBlock, LlmRuntime, MessageSource, extract_text_content, create_user_message};
+use dsh_llm::{ContentBlock, LlmRuntime, MessageSource, create_user_message, extract_text_content};
 use dsh_sandbox::{ApprovalOutcome, ApprovalRequest};
 use dsh_session::{
-    AgentCancelCause, ModelSelectionRecord, SessionEvent, SessionEventData, SessionEventNotification,
-    SessionHeaderMeta, SessionStore, TurnEndReason,
+    AgentCancelCause, ModelSelectionRecord, SessionEvent, SessionEventData,
+    SessionEventNotification, SessionHeaderMeta, SessionStore, TurnEndReason,
 };
 use dsh_util::SessionId;
 use parking_lot::RwLock;
@@ -377,7 +377,11 @@ impl AcpServer {
         Ok(())
     }
 
-    pub async fn handle_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+    pub async fn handle_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, (i64, String)> {
         if *self.closed.read() {
             return Err((-32603, "the ACP bridge has been disposed".into()));
         }
@@ -506,11 +510,13 @@ impl AcpServer {
                         model: r.model,
                         reasoning_effort: r.reasoning_effort,
                     })
-                    .or_else(|| sess.latest_request_context().map(|r| ModelSelection {
-                        provider: r.provider,
-                        model: r.model,
-                        reasoning_effort: None,
-                    }))
+                    .or_else(|| {
+                        sess.latest_request_context().map(|r| ModelSelection {
+                            provider: r.provider,
+                            model: r.model,
+                            reasoning_effort: None,
+                        })
+                    })
                     .unwrap_or_else(|| ModelSelection {
                         provider: self.config.provider.clone(),
                         model: self.config.model.clone(),
@@ -543,10 +549,7 @@ impl AcpServer {
                     .ctx
                     .get::<SessionStore>()
                     .ok_or_else(|| (-32603, "session store unavailable".to_string()))?;
-                let mut headers = store
-                    .list_persisted_headers()
-                    .await
-                    .unwrap_or_default();
+                let mut headers = store.list_persisted_headers().await.unwrap_or_default();
                 for s in store.list() {
                     let h = s.header().clone();
                     if !headers.iter().any(|x| x.id == h.id) {
@@ -555,11 +558,7 @@ impl AcpServer {
                 }
                 headers.retain(|h| h.origin.as_deref() != Some("subagent"));
                 if let Some(filter) = cwd_filter {
-                    headers.retain(|h| {
-                        h.cwd
-                            .as_deref()
-                            .is_some_and(|c| same_directory(c, filter))
-                    });
+                    headers.retain(|h| h.cwd.as_deref().is_some_and(|c| same_directory(c, filter)));
                 }
                 headers.sort_by(|a, b| {
                     b.created_at
@@ -632,7 +631,10 @@ impl AcpServer {
                     .cloned()
                     .ok_or_else(|| (-32602, format!("unknown session: {raw_sid}")))?;
                 if config_id != "model" {
-                    return Err((-32602, format!("unknown session config option: {config_id}")));
+                    return Err((
+                        -32602,
+                        format!("unknown session config option: {config_id}"),
+                    ));
                 }
                 let Some((prov, model)) = value.split_once('/') else {
                     return Err((-32602, format!("invalid model option: {value}")));
@@ -642,27 +644,42 @@ impl AcpServer {
                     model: model.to_string(),
                     reasoning_effort: None,
                 };
-                let llm = self.ctx.get::<LlmRuntime>()
+                let llm = self
+                    .ctx
+                    .get::<LlmRuntime>()
                     .ok_or_else(|| (-32603, "llm service unavailable".to_owned()))?;
-                let adapter = llm.get_adapter(prov)
+                let adapter = llm
+                    .get_adapter(prov)
                     .ok_or_else(|| (-32602, format!("unknown model provider: {prov}")))?;
-                if !adapter.list_models().await.map_err(|err| (-32603, err.to_string()))?
-                    .iter().any(|candidate| candidate.id == model)
+                if !adapter
+                    .list_models()
+                    .await
+                    .map_err(|err| (-32603, err.to_string()))?
+                    .iter()
+                    .any(|candidate| candidate.id == model)
                 {
                     return Err((-32602, format!("unknown model: {value}")));
                 }
-                st.agent.select_model(next_sel.clone()).map_err(|err| (-32602, err.to_string()))?;
-                st.agent.session().append(
-                    SessionEventData::ModelSelection(ModelSelectionRecord {
-                        provider: next_sel.provider.clone(),
-                        model: next_sel.model.clone(),
-                        reasoning_effort: next_sel.reasoning_effort.clone(),
-                    }),
-                    None,
-                    None,
-                ).map_err(|err| (-32603, err.to_string()))?;
+                st.agent
+                    .select_model(next_sel.clone())
+                    .map_err(|err| (-32602, err.to_string()))?;
+                st.agent
+                    .session()
+                    .append(
+                        SessionEventData::ModelSelection(ModelSelectionRecord {
+                            provider: next_sel.provider.clone(),
+                            model: next_sel.model.clone(),
+                            reasoning_effort: next_sel.reasoning_effort.clone(),
+                        }),
+                        None,
+                        None,
+                    )
+                    .map_err(|err| (-32603, err.to_string()))?;
                 if let Some(store) = self.ctx.get::<SessionStore>() {
-                    store.flush(&sid).await.map_err(|err| (-32603, err.to_string()))?;
+                    store
+                        .flush(&sid)
+                        .await
+                        .map_err(|err| (-32603, err.to_string()))?;
                 }
                 let opts = self.build_config_options(&next_sel).await;
                 Ok(json!({ "configOptions": opts }))
@@ -740,7 +757,10 @@ impl AcpServer {
             if self.peer.resolve_incoming_response(&msg) {
                 continue;
             }
-            let Some(method) = msg.get("method").and_then(|v| v.as_str()).map(str::to_string)
+            let Some(method) = msg
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
             else {
                 continue;
             };
@@ -826,8 +846,8 @@ fn translate_session_event(event: &SessionEvent) -> Vec<Value> {
             arguments,
             ..
         } => {
-            let raw_input: Value =
-                serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.clone()));
+            let raw_input: Value = serde_json::from_str(arguments)
+                .unwrap_or_else(|_| Value::String(arguments.clone()));
             out.push(json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": call_id.as_str(),
@@ -899,7 +919,9 @@ pub struct AcpHandle {
 
 impl AcpHandle {
     pub async fn join(self) -> anyhow::Result<()> {
-        self.server.serve_stream(BufReader::new(tokio::io::stdin())).await
+        self.server
+            .serve_stream(BufReader::new(tokio::io::stdin()))
+            .await
     }
 }
 
@@ -923,7 +945,10 @@ impl Plugin for AcpPlugin {
             }
             let peer = AcpPeer::new(tokio::io::stdout());
             let srv = AcpServer::new(ctx.clone(), cfg, peer);
-            ctx.provide_named("acpHandle", Arc::new(AsyncMutex::new(Some(AcpHandle { server: srv }))));
+            ctx.provide_named(
+                "acpHandle",
+                Arc::new(AsyncMutex::new(Some(AcpHandle { server: srv }))),
+            );
             Ok(())
         })
     }
@@ -937,6 +962,7 @@ mod tests {
     use dsh_llm_deepseek::DeepSeekApiKeyPlugin;
     use dsh_sandbox::{SandboxLocalPlugin, SandboxPolicyPlugin, UserApprovalPlugin};
     use dsh_session::SessionPlugin;
+    use dsh_session_projection::SessionProjectionPlugin;
     use dsh_system_prompt::SystemPromptPlugin;
     use dsh_tools::ToolsPlugin;
 
@@ -944,6 +970,10 @@ mod tests {
     async fn acp_roundtrip_over_duplex_stdio_stream() {
         let ctx = Context::root();
         LlmRuntime::new(ctx.clone());
+        SessionProjectionPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
         DeepSeekApiKeyPlugin
             .apply(&ctx, json!({ "apiKey": "test" }))

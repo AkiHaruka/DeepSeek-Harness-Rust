@@ -46,8 +46,8 @@ fn resolve_under_root_secure(root: &Path, rel: &str) -> Result<PathBuf, RpcFailu
     if !candidate.starts_with(root) {
         return Err(RpcFailure::new("forbidden", "path escapes workspace root"));
     }
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
     if candidate.exists() || std::fs::symlink_metadata(&candidate).is_ok() {
         let canon_target = std::fs::canonicalize(&candidate)
             .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
@@ -64,11 +64,14 @@ fn resolve_under_root_secure(root: &Path, rel: &str) -> Result<PathBuf, RpcFailu
 
 fn resolve_under_root_for_write(root: &Path, rel: &str) -> Result<PathBuf, RpcFailure> {
     if rel.trim().is_empty() {
-        return Err(RpcFailure::new("invalid_params", "missing destination path"));
+        return Err(RpcFailure::new(
+            "invalid_params",
+            "missing destination path",
+        ));
     }
     let candidate = resolve_under_root_secure(root, rel)?;
-    let canon_root = std::fs::canonicalize(root)
-        .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
     // Ensure the deepest existing ancestor does not escape root via a directory symlink.
     let mut probe = candidate.as_path();
     while !probe.exists() {
@@ -76,8 +79,8 @@ fn resolve_under_root_for_write(root: &Path, rel: &str) -> Result<PathBuf, RpcFa
         probe = parent;
     }
     if probe.exists() {
-        let canon_ancestor = std::fs::canonicalize(probe)
-            .map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
+        let canon_ancestor =
+            std::fs::canonicalize(probe).map_err(|e| RpcFailure::new("io_error", e.to_string()))?;
         if !canon_ancestor.starts_with(&canon_root) {
             return Err(RpcFailure::new(
                 "forbidden",
@@ -322,11 +325,7 @@ impl Plugin for WorkspaceFilesPlugin {
         "workspace-files"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             for endpoint in ["workspaceFiles/list", "workspace-files/list"] {
@@ -420,8 +419,9 @@ impl Plugin for WorkspaceFilesPlugin {
                         let root = resolve_workspace_root(&ctx_c, &params)?;
                         let rel = require_str(&params, "path")?;
                         let file_path = resolve_under_root_secure(&root, &rel)?;
-                        let meta = std::fs::metadata(&file_path)
-                            .map_err(|e| RpcFailure::new("workspace-file/not-found", e.to_string()))?;
+                        let meta = std::fs::metadata(&file_path).map_err(|e| {
+                            RpcFailure::new("workspace-file/not-found", e.to_string())
+                        })?;
                         Ok(json!({
                             "absolutePath": file_path.to_string_lossy(),
                             "bytes": meta.len(),
@@ -658,20 +658,20 @@ impl Plugin for WorkspaceFilesPlugin {
                                 .get(header::CONTENT_TYPE)
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("");
-                            let (part_path, data) =
-                                if let Some(boundary) = extract_multipart_boundary(ctype) {
-                                    let Some(parsed) =
-                                        parse_multipart_upload(&ep_ctx.body, &boundary)
-                                    else {
-                                        return rpc_err_response(RpcFailure::new(
-                                            "invalid_params",
-                                            "invalid multipart/form-data payload",
-                                        ));
-                                    };
-                                    parsed
-                                } else {
-                                    (None, ep_ctx.body.to_vec())
+                            let (part_path, data) = if let Some(boundary) =
+                                extract_multipart_boundary(ctype)
+                            {
+                                let Some(parsed) = parse_multipart_upload(&ep_ctx.body, &boundary)
+                                else {
+                                    return rpc_err_response(RpcFailure::new(
+                                        "invalid_params",
+                                        "invalid multipart/form-data payload",
+                                    ));
                                 };
+                                parsed
+                            } else {
+                                (None, ep_ctx.body.to_vec())
+                            };
                             let Some(rel) = q
                                 .get("path")
                                 .cloned()
@@ -752,7 +752,10 @@ fn search_workspace_files(
         if path == walk_root || path == root {
             continue;
         }
-        let Ok(rel_os) = path.strip_prefix(&walk_root).or_else(|_| path.strip_prefix(root)) else {
+        let Ok(rel_os) = path
+            .strip_prefix(&walk_root)
+            .or_else(|_| path.strip_prefix(root))
+        else {
             continue;
         };
         let rel = rel_os.to_string_lossy().replace('\\', "/");

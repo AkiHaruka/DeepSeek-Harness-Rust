@@ -1,16 +1,23 @@
+#![recursion_limit = "256"]
+
 //! DeepSeek Messages API adapter (`deepseek-official` and `deepseek-account`) aligned with
 //! `@deepseek-ai/dsh-llm-deepseek`, `@deepseek-ai/dsh-llm-deepseek-api-key`, and
 //! `@deepseek-ai/dsh-llm-deepseek-account`.
 
 pub mod config;
 pub mod defaults;
+pub mod file_store;
+pub mod files_api;
 pub mod images;
 pub mod model_info;
+pub mod request_files;
 pub mod serialize;
 pub mod translate;
 pub mod transport;
 pub mod types;
+pub mod upload_index;
 
+use crate::transport::provider_error_detail;
 pub use config::{RetryPolicyConfig, default_models, resolve_adapter_options};
 pub use defaults::*;
 pub use transport::{classify_http_error, provider_error};
@@ -24,6 +31,7 @@ use dsh_account::{
     DeepSeekAuthRequest, DeepSeekAuthService,
 };
 use dsh_attachment::AttachmentStore;
+use dsh_boot::{ConfigEditorService, ConfigLiveApply};
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_deepseek_extensions::{DeepSeekLlmApiExtensionRegistry, ExtensionRequest};
 use dsh_llm::runtime::StreamResult;
@@ -33,7 +41,7 @@ use dsh_llm::{
 };
 use dsh_util::ReasoningEffortId;
 use futures::StreamExt;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,6 +89,12 @@ pub struct DeepSeekAdapterConfig {
     #[serde(default)]
     pub discover_models: bool,
     #[serde(default)]
+    pub models_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub models_max_age_ms: Option<u64>,
+    #[serde(default)]
+    pub model_overrides: Option<HashMap<String, config::DeepSeekModelOverride>>,
+    #[serde(default)]
     pub thinking: Option<ThinkingMode>,
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffortId>,
@@ -95,9 +109,29 @@ pub struct DeepSeekAdapterConfig {
     #[serde(default)]
     pub max_images_per_request: Option<usize>,
     #[serde(default)]
+    pub image_offload_byte_quantum: Option<usize>,
+    #[serde(default)]
     pub inline_image_offload_byte_quantum: Option<usize>,
     #[serde(default)]
     pub image_offload_count_quantum: Option<usize>,
+    #[serde(default)]
+    pub max_request_files_bytes: Option<usize>,
+    #[serde(default)]
+    pub file_expires_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub file_refresh_margin_seconds: Option<u64>,
+    #[serde(default)]
+    pub file_quota_cleanup_batch: Option<usize>,
+    #[serde(default)]
+    pub file_upload_concurrency: Option<usize>,
+    #[serde(default)]
+    pub file_upload_max_retries: Option<usize>,
+    #[serde(default)]
+    pub file_upload_retry_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub files_api_timeout_ms: Option<u64>,
+    #[serde(skip)]
+    pub file_index_path: Option<std::path::PathBuf>,
 }
 
 impl Default for DeepSeekAdapterConfig {
@@ -111,6 +145,9 @@ impl Default for DeepSeekAdapterConfig {
             stream_idle_timeout_ms: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
             billing: None,
             discover_models: false,
+            models_timeout_ms: None,
+            models_max_age_ms: None,
+            model_overrides: None,
             thinking: None,
             reasoning_effort: None,
             default_context_window: None,
@@ -118,8 +155,18 @@ impl Default for DeepSeekAdapterConfig {
             retry_policy: None,
             max_inline_request_image_bytes: None,
             max_images_per_request: None,
+            image_offload_byte_quantum: None,
             inline_image_offload_byte_quantum: None,
             image_offload_count_quantum: None,
+            max_request_files_bytes: None,
+            file_expires_after_seconds: None,
+            file_refresh_margin_seconds: None,
+            file_quota_cleanup_batch: None,
+            file_upload_concurrency: None,
+            file_upload_max_retries: None,
+            file_upload_retry_delay_ms: None,
+            files_api_timeout_ms: None,
+            file_index_path: None,
         }
     }
 }
@@ -152,14 +199,33 @@ pub struct DeepSeekAdapter {
     credentials: Option<Arc<dsh_credentials::CredentialsService>>,
     auth: Option<Arc<DeepSeekAuthService>>,
     extensions: Option<Arc<DeepSeekLlmApiExtensionRegistry>>,
-    cached_models: RwLock<Option<Vec<LlmModelInfo>>>,
+    cached_models: RwLock<Option<(Vec<LlmModelInfo>, std::time::Instant)>>,
+    resolved_models: RwLock<Option<Vec<DeepSeekCatalogModel>>>,
+    models_timeout_ms: u64,
+    models_max_age_ms: u64,
+    model_overrides: HashMap<String, config::DeepSeekModelOverride>,
     connection: DeepSeekConnectionOptions,
     attachments: Option<Arc<AttachmentStore>>,
     client: Client,
+    file_index_path: Option<std::path::PathBuf>,
+    file_store: std::sync::OnceLock<Arc<file_store::DeepSeekFileStore>>,
 }
 
 impl DeepSeekAdapter {
     pub fn try_from_config(cfg: DeepSeekAdapterConfig) -> Result<Self, LlmError> {
+        let file_index_path = cfg.file_index_path.clone();
+        let model_overrides = cfg.model_overrides.clone().unwrap_or_default();
+        let models_timeout_ms = cfg.models_timeout_ms.unwrap_or(5_000);
+        let models_max_age_ms = cfg.models_max_age_ms.unwrap_or(600_000);
+        if models_timeout_ms == 0
+            || models_timeout_ms > 2_147_483_647
+            || models_max_age_ms > 9_007_199_254_740_991
+        {
+            return Err(LlmError::new(
+                "llm-deepseek: invalid model listing timing",
+                "INVALID_CONFIG",
+            ));
+        }
         let base_url = cfg
             .base_url
             .or_else(|| {
@@ -168,7 +234,7 @@ impl DeepSeekAdapter {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| PUBLIC_BASE_URL.to_string());
-        let connection = config::resolve_adapter_options(
+        let mut connection = config::resolve_adapter_options(
             base_url.clone(),
             cfg.thinking,
             cfg.reasoning_effort,
@@ -182,6 +248,51 @@ impl DeepSeekAdapter {
             cfg.inline_image_offload_byte_quantum,
             cfg.image_offload_count_quantum,
         )?;
+        config::apply_model_overrides(&mut connection.models, &model_overrides)?;
+        connection.max_request_files_bytes = cfg
+            .max_request_files_bytes
+            .unwrap_or(connection.max_request_files_bytes);
+        connection.image_offload_byte_quantum = cfg
+            .image_offload_byte_quantum
+            .unwrap_or(connection.image_offload_byte_quantum);
+        connection.file_expires_after_seconds = cfg
+            .file_expires_after_seconds
+            .unwrap_or(connection.file_expires_after_seconds);
+        connection.file_refresh_margin_seconds = cfg
+            .file_refresh_margin_seconds
+            .unwrap_or(connection.file_refresh_margin_seconds);
+        connection.file_quota_cleanup_batch = cfg
+            .file_quota_cleanup_batch
+            .unwrap_or(connection.file_quota_cleanup_batch);
+        connection.file_upload_concurrency = cfg
+            .file_upload_concurrency
+            .unwrap_or(connection.file_upload_concurrency);
+        connection.file_upload_max_retries = cfg
+            .file_upload_max_retries
+            .unwrap_or(connection.file_upload_max_retries);
+        connection.file_upload_retry_delay_ms = cfg
+            .file_upload_retry_delay_ms
+            .unwrap_or(connection.file_upload_retry_delay_ms);
+        connection.files_api_timeout_ms = cfg
+            .files_api_timeout_ms
+            .unwrap_or(connection.files_api_timeout_ms);
+        if connection.max_request_files_bytes == 0
+            || connection.image_offload_byte_quantum == 0
+            || connection.image_offload_byte_quantum > connection.max_request_files_bytes
+            || connection.file_upload_concurrency == 0
+            || connection.file_upload_concurrency > 3
+            || connection.file_upload_max_retries > 2
+            || connection.file_upload_retry_delay_ms == 0
+            || connection.files_api_timeout_ms == 0
+            || connection.file_quota_cleanup_batch == 0
+            || connection.file_quota_cleanup_batch > 1_000
+            || !(3_600..=2_592_000).contains(&connection.file_expires_after_seconds)
+        {
+            return Err(LlmError::new(
+                "llm-deepseek: invalid Files API policy",
+                "INVALID_CONFIG",
+            ));
+        }
         let billing = cfg.billing.unwrap_or_else(|| {
             if cfg.provider == ACCOUNT_PROVIDER_ID {
                 DeepSeekAuthBilling::Account
@@ -202,14 +313,20 @@ impl DeepSeekAdapter {
             api_key_env: cfg.api_key_env,
             billing,
             discover_remote_models: cfg.discover_models,
+            models_timeout_ms,
+            models_max_age_ms,
+            model_overrides,
             anonymous_user_id: uuid_for_process(),
             credentials: None,
             auth: None,
             extensions: None,
             cached_models: RwLock::new(None),
+            resolved_models: RwLock::new(None),
             connection,
             attachments: None,
             client: Client::new(),
+            file_index_path,
+            file_store: std::sync::OnceLock::new(),
         })
     }
 
@@ -239,6 +356,172 @@ impl DeepSeekAdapter {
     pub fn with_attachments(mut self, attachments: Option<Arc<AttachmentStore>>) -> Self {
         self.attachments = attachments;
         self
+    }
+
+    fn file_store(&self) -> Arc<file_store::DeepSeekFileStore> {
+        Arc::clone(self.file_store.get_or_init(|| {
+            let index = Arc::new(upload_index::DeepSeekUploadIndex::new(
+                self.file_index_path.clone(),
+            ));
+            Arc::new(file_store::DeepSeekFileStore::new(
+                index,
+                self.client.clone(),
+            ))
+        }))
+    }
+
+    async fn stream_inner(
+        &self,
+        options: dsh_llm::GenerateOptions,
+        allow_retry: bool,
+    ) -> StreamResult {
+        let url = format!("{}/messages", messages_api_root(&self.base_url));
+        let auth_headers = self.resolve_auth_headers(&url).await?;
+        let retry_options = options.clone();
+        let mut request_files = None;
+        let mut prepared = images::prepare_images(
+            &options.messages,
+            &self.connection,
+            &options.model,
+            self.attachments.as_ref(),
+            &options.cancel,
+        )
+        .await?;
+        if !prepared.images.is_empty() {
+            let connection = files_api::FileConnection {
+                base_url: self.base_url.clone(),
+                headers: auth_headers.clone(),
+            };
+            let policy = file_store::DeepSeekFilePolicy {
+                expires_after_seconds: self.connection.file_expires_after_seconds,
+                refresh_margin_seconds: self.connection.file_refresh_margin_seconds,
+                quota_cleanup_batch: self.connection.file_quota_cleanup_batch,
+                upload_concurrency: self.connection.file_upload_concurrency,
+                upload_timeout_ms: self.connection.files_api_timeout_ms,
+                upload_max_retries: self.connection.file_upload_max_retries,
+                upload_retry_delay_ms: self.connection.file_upload_retry_delay_ms,
+            };
+            let files = Arc::new(request_files::RequestFiles::new(
+                self.file_store(),
+                connection,
+                policy,
+                options.cancel.clone(),
+            ));
+            request_files = Some(Arc::clone(&files));
+            match files.resolve_all(&prepared.images).await {
+                Ok(file_ids) => {
+                    files.record_prepared(&prepared.messages, &prepared.images, &file_ids);
+                    prepared.file_ids = file_ids;
+                }
+                Err(_) => {
+                    prepared.file_ids.clear();
+                    images::assert_inline_images_fit(
+                        &prepared.messages,
+                        &prepared.images,
+                        &self.connection,
+                    )?;
+                }
+            }
+        }
+        let body = serialize::serialize(&options, &self.connection, &prepared)?;
+        let mut wire_body = serde_json::to_value(&body).map_err(|e| {
+            LlmError::new(
+                format!("failed to serialize request body: {e}"),
+                "SERIALIZE",
+            )
+        })?;
+
+        let prepared_ext = if let Some(ref ext_reg) = self.extensions {
+            let ext = ext_reg
+                .prepare(&ExtensionRequest {
+                    body: wire_body.clone(),
+                    session_id: options.session_id.as_ref().map(|s| s.as_str().to_string()),
+                    purpose: options.purpose.clone(),
+                })
+                .await;
+            wire_body = ext
+                .merge_into_body(&wire_body)
+                .map_err(|e| LlmError::new(e.to_string(), "REQUEST_EXTENSION"))?;
+            Some(ext)
+        } else {
+            None
+        };
+
+        let cancel = options.cancel.clone();
+        let model_id = options.model.clone();
+        let idle_timeout_ms = self.connection.stream_idle_timeout_ms;
+
+        let mut req = self
+            .client
+            .post(&url)
+            .header("user-agent", HARNESS_USER_AGENT)
+            .header("x-deepseek-harness-user-id", &self.anonymous_user_id)
+            .header("anthropic-version", "2023-06-01")
+            .header("accept", "text/event-stream")
+            .header("content-type", "application/json");
+
+        for (hk, hv) in auth_headers {
+            req = req.header(hk, hv);
+        }
+        if let Some(ref sid) = options.session_id {
+            req = req.header("x-deepseek-harness-session-id", sid.as_str());
+        }
+        if options.purpose.as_deref() == Some("compaction") {
+            req = req.header("x-deepseek-harness-compact", "1");
+        }
+        let mut betas = Vec::new();
+        if !prepared.file_ids.is_empty() {
+            betas.push(files_api::MESSAGES_FILES_BETA);
+        }
+        if serialize::has_tool_changes(&body) {
+            betas.push(MESSAGES_TOOL_CHANGES_BETA);
+        }
+        if !betas.is_empty() {
+            req = req.header("anthropic-beta", betas.join(","));
+        }
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(LlmError::new("DeepSeek Messages request aborted", "ABORTED"));
+            }
+            res = req.json(&wire_body).send() => {
+                res.map_err(|e| LlmError::new(format!("DeepSeek HTTP request failed: {e}"), "TRANSPORT"))?
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let headers = resp.headers().clone();
+            let text = resp.text().await.unwrap_or_default();
+            let mut err = classify_http_error(status.as_u16(), &headers, &text);
+            if self.billing == DeepSeekAuthBilling::Account {
+                if err.code == "AUTH" {
+                    err.code = "ACCOUNT_TOKEN_INVALID".into();
+                } else if err.code == "QUOTA" {
+                    err.code = "ACCOUNT_QUOTA_EXCEEDED".into();
+                }
+            }
+            let raw = serde_json::from_str::<Value>(&text).ok();
+            let detail = raw.as_ref().map(provider_error_detail).unwrap_or_default();
+            if let Some(files) = &request_files {
+                err.message = files.error_message(status.as_u16(), &err.message, &detail);
+                if allow_retry && files.retry(&detail).await? {
+                    return Box::pin(self.stream_inner(retry_options, false)).await;
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(ext) = prepared_ext {
+            let _ = ext.accept().await;
+        }
+
+        let byte_stream = resp
+            .bytes_stream()
+            .map(|r| r.map_err(|e| LlmError::new(format!("stream read error: {e}"), "TRANSPORT")));
+        let chunk_stream =
+            translate::translate_sse_stream(byte_stream, model_id, cancel, idle_timeout_ms);
+        Ok(Box::pin(chunk_stream) as dsh_llm::runtime::ChunkStream)
     }
 
     async fn resolve_auth_headers(
@@ -341,7 +624,7 @@ impl DeepSeekAdapter {
             req = req.header(k, v);
         }
         let resp = req
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_millis(self.models_timeout_ms))
             .send()
             .await
             .ok()?;
@@ -351,39 +634,64 @@ impl DeepSeekAdapter {
         let val: Value = resp.json().await.ok()?;
         let arr = val.get("data").and_then(|v| v.as_array())?;
         let mut models = Vec::new();
+        let mut catalog = Vec::new();
         for item in arr {
             let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let name = item
+            let mut entry = self
+                .connection
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .cloned()
+                .unwrap_or_default();
+            entry.id = id.to_string();
+            if let Some(name) = item
                 .get("display_name")
                 .or_else(|| item.get("name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or(id)
-                .to_string();
-            let desc = item
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string);
-            let mods = item
-                .get("input_modalities")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
-                        .collect::<Vec<_>>()
-                });
-            models.push(LlmModelInfo {
-                provider: self.provider_id.clone(),
-                id: id.to_string(),
-                name,
-                description: desc,
-                input_modalities: mods,
-            });
+            {
+                entry.name = Some(name.to_string());
+            }
+            if let Some(description) = item.get("description").and_then(|v| v.as_str()) {
+                entry.description = Some(description.to_string());
+            }
+            if let Some(modalities) = item.get("input_modalities").and_then(|v| v.as_array()) {
+                entry.input_modalities = modalities
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+            }
+            let original = entry.clone();
+            if let Some(override_value) = self.model_overrides.get(id)
+                && let Err(error) = override_value.apply(&mut entry)
+            {
+                tracing::warn!("modelOverrides.{id} does not apply ({error})");
+                entry = original;
+            }
+            models.push(model_info::catalog_model_info(&self.provider_id, &entry));
+            catalog.push(entry);
+        }
+        let offered_ids = catalog
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        catalog.extend(
+            self.connection
+                .models
+                .iter()
+                .filter(|model| !offered_ids.contains(&model.id))
+                .cloned(),
+        );
+        let known_ids = catalog.iter().map(|model| model.id.as_str());
+        for diagnostic in config::unknown_override_errors(&self.model_overrides, known_ids) {
+            tracing::warn!("{diagnostic}");
         }
         if models.is_empty() {
             None
         } else {
+            *self.resolved_models.write() = Some(catalog);
             Some(models)
         }
     }
@@ -408,11 +716,15 @@ impl LlmAdapter for DeepSeekAdapter {
     fn list_models<'a>(&'a self) -> BoxFuture<'a, Result<Vec<LlmModelInfo>, LlmError>> {
         Box::pin(async move {
             if self.discover_remote_models {
-                if let Some(remote) = self.fetch_models_listing().await {
-                    *self.cached_models.write() = Some(remote.clone());
+                let cached = self.cached_models.read().clone();
+                let fresh = cached.as_ref().is_some_and(|(_, cached_at)| {
+                    cached_at.elapsed().as_millis() < self.models_max_age_ms as u128
+                });
+                if !fresh && let Some(remote) = self.fetch_models_listing().await {
+                    *self.cached_models.write() = Some((remote.clone(), std::time::Instant::now()));
                     return Ok(remote);
                 }
-                if let Some(cached) = self.cached_models.read().clone() {
+                if let Some((cached, _)) = cached {
                     return Ok(cached);
                 }
             }
@@ -425,6 +737,15 @@ impl LlmAdapter for DeepSeekAdapter {
         model: &'a str,
     ) -> BoxFuture<'a, Result<LlmResolvedModelInfo, LlmError>> {
         Box::pin(async move {
+            if let Some(models) = self.resolved_models.read().clone() {
+                let mut connection = self.connection.clone();
+                connection.models = models;
+                return Ok(model_info::model_info(
+                    &connection,
+                    &self.provider_id,
+                    model,
+                ));
+            }
             Ok(model_info::model_info(
                 &self.connection,
                 &self.provider_id,
@@ -434,102 +755,7 @@ impl LlmAdapter for DeepSeekAdapter {
     }
 
     fn stream<'a>(&'a self, options: dsh_llm::GenerateOptions) -> BoxFuture<'a, StreamResult> {
-        Box::pin(async move {
-            let url = format!("{}/messages", messages_api_root(&self.base_url));
-            let auth_headers = self.resolve_auth_headers(&url).await?;
-            let prepared = images::prepare_images(
-                &options.messages,
-                &self.connection,
-                &options.model,
-                self.attachments.as_ref(),
-                &options.cancel,
-            )
-            .await?;
-            let body = serialize::serialize(&options, &self.connection, &prepared)?;
-            let mut wire_body = serde_json::to_value(&body).map_err(|e| {
-                LlmError::new(
-                    format!("failed to serialize request body: {e}"),
-                    "SERIALIZE",
-                )
-            })?;
-
-            let prepared_ext = if let Some(ref ext_reg) = self.extensions {
-                let ext = ext_reg
-                    .prepare(&ExtensionRequest {
-                        body: wire_body.clone(),
-                        session_id: options.session_id.as_ref().map(|s| s.as_str().to_string()),
-                        purpose: options.purpose.clone(),
-                    })
-                    .await;
-                wire_body = ext
-                    .merge_into_body(&wire_body)
-                    .map_err(|e| LlmError::new(e.to_string(), "REQUEST_EXTENSION"))?;
-                Some(ext)
-            } else {
-                None
-            };
-
-            let cancel = options.cancel.clone();
-            let model_id = options.model.clone();
-            let idle_timeout_ms = self.connection.stream_idle_timeout_ms;
-
-            let mut req = self
-                .client
-                .post(&url)
-                .header("user-agent", HARNESS_USER_AGENT)
-                .header("x-deepseek-harness-user-id", &self.anonymous_user_id)
-                .header("anthropic-version", "2023-06-01")
-                .header("accept", "text/event-stream")
-                .header("content-type", "application/json");
-
-            for (hk, hv) in auth_headers {
-                req = req.header(hk, hv);
-            }
-            if let Some(ref sid) = options.session_id {
-                req = req.header("x-deepseek-harness-session-id", sid.as_str());
-            }
-            if options.purpose.as_deref() == Some("compaction") {
-                req = req.header("x-deepseek-harness-compact", "1");
-            }
-            if serialize::has_tool_changes(&body) {
-                req = req.header("anthropic-beta", MESSAGES_TOOL_CHANGES_BETA);
-            }
-
-            let resp = tokio::select! {
-                _ = cancel.cancelled() => {
-                    return Err(LlmError::new("DeepSeek Messages request aborted", "ABORTED"));
-                }
-                res = req.json(&wire_body).send() => {
-                    res.map_err(|e| LlmError::new(format!("DeepSeek HTTP request failed: {e}"), "TRANSPORT"))?
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let headers = resp.headers().clone();
-                let text = resp.text().await.unwrap_or_default();
-                let mut err = classify_http_error(status.as_u16(), &headers, &text);
-                if self.billing == DeepSeekAuthBilling::Account {
-                    if err.code == "AUTH" {
-                        err.code = "ACCOUNT_TOKEN_INVALID".into();
-                    } else if err.code == "QUOTA" {
-                        err.code = "ACCOUNT_QUOTA_EXCEEDED".into();
-                    }
-                }
-                return Err(err);
-            }
-
-            if let Some(ext) = prepared_ext {
-                let _ = ext.accept().await;
-            }
-
-            let byte_stream = resp.bytes_stream().map(|r| {
-                r.map_err(|e| LlmError::new(format!("stream read error: {e}"), "TRANSPORT"))
-            });
-            let chunk_stream =
-                translate::translate_sse_stream(byte_stream, model_id, cancel, idle_timeout_ms);
-            Ok(Box::pin(chunk_stream) as dsh_llm::runtime::ChunkStream)
-        })
+        Box::pin(self.stream_inner(options, true))
     }
 }
 
@@ -570,6 +796,80 @@ fn build_deepseek_adapter(
     ))
 }
 
+fn parse_deepseek_config(
+    config: Value,
+    kind: DeepSeekAuthKind,
+) -> anyhow::Result<DeepSeekAdapterConfig> {
+    if kind == DeepSeekAuthKind::Account && config.get("models").is_some() {
+        anyhow::bail!(
+            "invalid llm-deepseek-account config: models is not supported; use modelOverrides"
+        );
+    }
+    let mut cfg: DeepSeekAdapterConfig = if config.is_null() {
+        DeepSeekAdapterConfig::default()
+    } else {
+        serde_json::from_value(config)
+            .map_err(|error| anyhow::anyhow!("invalid llm-deepseek config: {error}"))?
+    };
+    match kind {
+        DeepSeekAuthKind::ApiKey => {
+            if cfg.billing.is_none() {
+                cfg.billing = Some(DeepSeekAuthBilling::ApiKey);
+            }
+        }
+        DeepSeekAuthKind::Account => {
+            cfg.provider = ACCOUNT_PROVIDER_ID.to_string();
+            cfg.billing = Some(DeepSeekAuthBilling::Account);
+            cfg.discover_models = true;
+        }
+    }
+    Ok(cfg)
+}
+
+struct DeepSeekLiveApply {
+    ctx: Context,
+    runtime: Arc<LlmRuntime>,
+    kind: DeepSeekAuthKind,
+    config: Mutex<DeepSeekAdapterConfig>,
+}
+
+impl ConfigLiveApply for DeepSeekLiveApply {
+    fn apply(&self, config: &Value) -> anyhow::Result<()> {
+        let mut next = parse_deepseek_config(config.clone(), self.kind)?;
+        let previous_provider = {
+            let current = self.config.lock();
+            next.file_index_path = current.file_index_path.clone();
+            current.provider.clone()
+        };
+        let adapter = build_deepseek_adapter(&self.ctx, next.clone(), self.kind)?;
+        self.runtime
+            .replace_adapter(&previous_provider, adapter)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        *self.config.lock() = next;
+        Ok(())
+    }
+}
+
+fn register_deepseek_live_apply(
+    ctx: &Context,
+    runtime: &Arc<LlmRuntime>,
+    config: DeepSeekAdapterConfig,
+    kind: DeepSeekAuthKind,
+    entry_id: &str,
+) {
+    let Some(editor) = ctx.get::<ConfigEditorService>() else {
+        return;
+    };
+    let handler = Arc::new(DeepSeekLiveApply {
+        ctx: ctx.clone(),
+        runtime: Arc::clone(runtime),
+        kind,
+        config: Mutex::new(config),
+    });
+    let disposer = editor.register_live_apply(entry_id, handler);
+    ctx.fiber().add_disposer(disposer);
+}
+
 /// Cordis plugin registering `deepseek-official` on `ctx.llm`.
 pub struct DeepSeekApiKeyPlugin;
 
@@ -598,6 +898,14 @@ impl Plugin for DeepSeekApiKeyPlugin {
         }))
     }
 
+    fn config_native(&self) -> Option<Value> {
+        self.config_schema()
+    }
+
+    fn package_dir(&self) -> Option<&'static str> {
+        Some(env!("CARGO_MANIFEST_DIR"))
+    }
+
     fn config_volatile_paths(&self) -> &'static [&'static str] {
         &[
             "provider",
@@ -617,20 +925,19 @@ impl Plugin for DeepSeekApiKeyPlugin {
         config: serde_json::Value,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let mut cfg: DeepSeekAdapterConfig = if config.is_null() {
-                DeepSeekAdapterConfig::default()
-            } else {
-                serde_json::from_value(config)
-                    .map_err(|error| anyhow::anyhow!("invalid llm-deepseek config: {error}"))?
-            };
-            if cfg.billing.is_none() {
-                cfg.billing = Some(DeepSeekAuthBilling::ApiKey);
-            }
+            let cfg = parse_deepseek_config(config, DeepSeekAuthKind::ApiKey)?;
             let runtime = ctx
                 .get::<LlmRuntime>()
                 .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
-            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::ApiKey)?;
+            let adapter = build_deepseek_adapter(ctx, cfg.clone(), DeepSeekAuthKind::ApiKey)?;
             let disposer = runtime.register_adapter(adapter)?;
+            register_deepseek_live_apply(
+                ctx,
+                &runtime,
+                cfg,
+                DeepSeekAuthKind::ApiKey,
+                "llm-deepseek",
+            );
             ctx.fiber().add_disposer(Disposer::new(move || {
                 disposer.dispose();
             }));
@@ -651,25 +958,41 @@ impl Plugin for DeepSeekAccountLlmPlugin {
         &["llm", "deepseekAuth"]
     }
 
+    fn config_schema(&self) -> Option<Value> {
+        Some(config::account_config_schema())
+    }
+
+    fn config_native(&self) -> Option<Value> {
+        self.config_schema()
+    }
+
+    fn package_dir(&self) -> Option<&'static str> {
+        Some(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn config_volatile_paths(&self) -> &'static [&'static str] {
+        config::ACCOUNT_CONFIG_VOLATILE_PATHS
+    }
+
     fn apply<'a>(
         &'a self,
         ctx: &'a Context,
         config: serde_json::Value,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let mut cfg: DeepSeekAdapterConfig = if config.is_null() {
-                DeepSeekAdapterConfig::default()
-            } else {
-                serde_json::from_value(config)
-                    .map_err(|error| anyhow::anyhow!("invalid llm-deepseek config: {error}"))?
-            };
-            cfg.provider = ACCOUNT_PROVIDER_ID.to_string();
-            cfg.billing = Some(DeepSeekAuthBilling::Account);
+            let cfg = parse_deepseek_config(config, DeepSeekAuthKind::Account)?;
             let runtime = ctx
                 .get::<LlmRuntime>()
                 .ok_or_else(|| anyhow::anyhow!("llm service not available"))?;
-            let adapter = build_deepseek_adapter(ctx, cfg, DeepSeekAuthKind::Account)?;
+            let adapter = build_deepseek_adapter(ctx, cfg.clone(), DeepSeekAuthKind::Account)?;
             let disposer = runtime.register_adapter(adapter)?;
+            register_deepseek_live_apply(
+                ctx,
+                &runtime,
+                cfg,
+                DeepSeekAuthKind::Account,
+                "llm-deepseek-account",
+            );
             ctx.fiber().add_disposer(Disposer::new(move || {
                 disposer.dispose();
             }));
@@ -699,6 +1022,302 @@ mod tests {
         assert_eq!(err.provider_retry_after_ms, Some(2500));
         assert_eq!(err.request_id.as_ref().map(|r| r.as_str()), Some("req-99"));
         assert!(err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn settings_live_apply_replaces_adapter_and_rolls_back_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let runtime = LlmRuntime::new(ctx.clone());
+        dsh_boot::ConfigEditorPlugin
+            .apply(
+                &ctx,
+                json!({ "patchPath": dir.path().join("cordis.patch.yml") }),
+            )
+            .await
+            .unwrap();
+        let editor = ctx.get::<ConfigEditorService>().unwrap();
+        let initial = json!({ "apiKey": "old-key" });
+        editor.record_entry(
+            "llm-deepseek".to_string(),
+            Some("@deepseek-ai/dsh-llm-deepseek-api-key".to_string()),
+            initial.clone(),
+            DeepSeekApiKeyPlugin.config_schema(),
+            DeepSeekApiKeyPlugin.config_volatile_paths(),
+        );
+        DeepSeekApiKeyPlugin.apply(&ctx, initial).await.unwrap();
+        assert!(editor.has_live_apply("llm-deepseek"));
+        let old = runtime.get_adapter("deepseek-official").unwrap();
+
+        let mut next = serde_json::Map::new();
+        next.insert("provider".to_string(), json!("deepseek-live"));
+        next.insert("apiKey".to_string(), json!("new-key"));
+        assert!(
+            editor
+                .replace_entry_config("llm-deepseek", None, next)
+                .unwrap()
+        );
+        assert!(runtime.get_adapter("deepseek-official").is_none());
+        let live = runtime.get_adapter("deepseek-live").unwrap();
+        assert!(!Arc::ptr_eq(&old, &live));
+
+        let mut invalid = serde_json::Map::new();
+        invalid.insert("provider".to_string(), json!("deepseek-bad"));
+        invalid.insert("maxTokens".to_string(), json!(0));
+        assert!(
+            editor
+                .replace_entry_config("llm-deepseek", None, invalid)
+                .is_err()
+        );
+        assert!(runtime.get_adapter("deepseek-live").is_some());
+        assert!(runtime.get_adapter("deepseek-bad").is_none());
+    }
+
+    #[tokio::test]
+    async fn account_settings_are_visible_and_live_reload_without_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let runtime = LlmRuntime::new(ctx.clone());
+        dsh_boot::ConfigEditorPlugin
+            .apply(
+                &ctx,
+                json!({ "patchPath": dir.path().join("cordis.patch.yml") }),
+            )
+            .await
+            .unwrap();
+        let editor = ctx.get::<ConfigEditorService>().unwrap();
+        let initial = json!({
+            "baseURL": "https://api.deepseek.com/anthropic",
+            "modelOverrides": { "deepseek-flash": { "name": "Before" } }
+        });
+        editor.record_entry(
+            "llm-deepseek-account".to_string(),
+            Some("@deepseek-ai/dsh-llm-deepseek-account".to_string()),
+            initial.clone(),
+            DeepSeekAccountLlmPlugin.config_schema(),
+            DeepSeekAccountLlmPlugin.config_volatile_paths(),
+        );
+        DeepSeekAccountLlmPlugin.apply(&ctx, initial).await.unwrap();
+        let old = runtime.get_adapter(ACCOUNT_PROVIDER_ID).unwrap();
+        let forms = dsh_settings::SettingsForms::new(ctx.clone(), editor.clone());
+        let described = forms.describe().unwrap();
+        let account = described
+            .namespaces
+            .iter()
+            .find(|view| view.ns == "llm-deepseek-account")
+            .unwrap();
+        assert_eq!(account.applies, "live");
+        assert_eq!(
+            account.value["modelOverrides"]["deepseek-flash"]["name"],
+            "Before"
+        );
+        assert!(account.value.get("models").is_none());
+        assert!(account.schema["dict"].get("models").is_none());
+
+        forms
+            .update(
+                "llm-deepseek-account",
+                json!({ "modelOverrides": { "deepseek-flash": { "name": "After" } } })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                None,
+            )
+            .unwrap();
+        let live = runtime.get_adapter(ACCOUNT_PROVIDER_ID).unwrap();
+        assert!(!Arc::ptr_eq(&old, &live));
+        let described = forms.describe().unwrap();
+        let account = described
+            .namespaces
+            .iter()
+            .find(|view| view.ns == "llm-deepseek-account")
+            .unwrap();
+        assert_eq!(
+            account.value["modelOverrides"]["deepseek-flash"]["name"],
+            "After"
+        );
+        assert!(
+            forms
+                .update(
+                    "llm-deepseek-account",
+                    json!({ "models": [] }).as_object().unwrap().clone(),
+                    None,
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &live,
+            &runtime.get_adapter(ACCOUNT_PROVIDER_ID).unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn files_api_upload_stale_retry_and_inline_fallback_are_isolated() {
+        use axum::http::{HeaderMap as AxumHeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::{Json, Router, body::Body, extract::State, response::IntoResponse};
+        use dsh_attachment::{AttachmentStore, FileUploadService};
+        use dsh_llm::{
+            ContentBlock, MessageSource, RequestMessage, RequestUserInput, create_user_message,
+        };
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            uploads: Arc<AtomicUsize>,
+            fail_uploads: Arc<AtomicUsize>,
+            messages: Arc<Mutex<Vec<(Value, AxumHeaderMap)>>>,
+        }
+
+        let capture = Capture::default();
+        let app = Router::new()
+            .route(
+                "/v1/files",
+                post(|State(state): State<Capture>| async move {
+                    if state.fail_uploads.load(Ordering::SeqCst) != 0 {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                            "error": { "message": "upload unavailable" }
+                        }))).into_response();
+                    }
+                    let id = format!("file-{}", state.uploads.fetch_add(1, Ordering::SeqCst) + 1);
+                    Json(serde_json::json!({
+                        "id": id, "type": "file", "mime_type": "image/png",
+                        "size_bytes": PNG.len(), "created_at": "Fri, 01 Jan 2100 00:00:00 GMT",
+                        "filename": "dsh-test.png"
+                    })).into_response()
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|State(state): State<Capture>, headers: AxumHeaderMap, Json(body): Json<Value>| async move {
+                    let index = state.messages.lock().len();
+                    state.messages.lock().push((body, headers));
+                    if index == 0 {
+                        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                            "error": { "type": "invalid_request_error", "message": "file_id file-1 not found" }
+                        }))).into_response();
+                    }
+                    let sse = concat!(
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}\n\n"
+                    );
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], Body::from(sse)).into_response()
+                }),
+            )
+            .with_state(capture.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+
+        let attachment_dir = tempfile::tempdir().unwrap();
+        let index_dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let store = AttachmentStore::new(&ctx, Some(attachment_dir.path().to_path_buf()));
+        let uploads = FileUploadService::new(&ctx, Arc::clone(&store));
+        let staged = uploads
+            .upload_bytes(
+                &dsh_util::SessionId::new("files"),
+                PNG,
+                Some("image/png"),
+                Some("dot.png"),
+            )
+            .unwrap();
+        let image_ref =
+            AttachmentStore::parse_image_ref(&serde_json::to_value(staged.attachment).unwrap())
+                .unwrap();
+        let store_for_fallback = Arc::clone(&store);
+        let adapter = DeepSeekAdapter::try_from_config(DeepSeekAdapterConfig {
+            base_url: Some(base.clone()),
+            api_key: Some("sk-test".into()),
+            file_index_path: Some(index_dir.path().join("files-v3.json")),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_attachments(Some(store));
+        let options = dsh_llm::GenerateOptions {
+            provider: "deepseek-official".into(),
+            model: "deepseek-flash".into(),
+            reasoning_effort: None,
+            messages: vec![RequestMessage::Input(RequestUserInput {
+                role: "user".into(),
+                content: create_user_message(
+                    vec![ContentBlock::Image {
+                        attachment: serde_json::to_value(&image_ref).unwrap(),
+                        offloaded: None,
+                    }],
+                    MessageSource::User,
+                )
+                .content,
+            })],
+            system: None,
+            tools: None,
+            tool_history: None,
+            temperature: None,
+            max_tokens: None,
+            stop: None,
+            cancel: CancellationToken::new(),
+            session_id: None,
+            purpose: None,
+        };
+        let mut stream = adapter.stream(options.clone()).await.unwrap();
+        while stream.next().await.is_some() {}
+
+        assert_eq!(capture.uploads.load(Ordering::SeqCst), 2);
+        {
+            let messages = capture.messages.lock();
+            assert_eq!(messages.len(), 2);
+            let image = messages[1].0["messages"][0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|block| block["type"] == "image")
+                .unwrap();
+            assert_eq!(image["source"]["type"], "file");
+            assert_eq!(image["source"]["file_id"], "file-2");
+            assert!(
+                messages[1]
+                    .1
+                    .get("anthropic-beta")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("files-api-2025-04-14")
+            );
+        }
+
+        capture.fail_uploads.store(1, Ordering::SeqCst);
+        let fallback = DeepSeekAdapter::try_from_config(DeepSeekAdapterConfig {
+            base_url: Some(base.clone()),
+            api_key: Some("sk-test".into()),
+            file_index_path: Some(index_dir.path().join("fallback-files-v3.json")),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_attachments(Some(store_for_fallback));
+        let mut stream = fallback.stream(options).await.unwrap();
+        while stream.next().await.is_some() {}
+        let messages = capture.messages.lock();
+        assert_eq!(messages.len(), 3);
+        let image = messages[2].0["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["type"] == "image")
+            .unwrap();
+        assert_eq!(image["source"]["type"], "base64");
+        assert!(messages[2].1.get("anthropic-beta").is_none());
     }
 
     #[tokio::test]
@@ -735,7 +1354,8 @@ mod tests {
                 get(|| async {
                     Json(json!({
                         "data": [
-                            { "id": "deepseek-flash", "name": "DeepSeek-Flash-Remote" }
+                            { "id": "deepseek-flash", "name": "DeepSeek-Flash-Remote" },
+                            { "id": "remote-account", "name": "Remote Account", "input_modalities": ["image"] }
                         ]
                     }))
                 }),
@@ -838,7 +1458,19 @@ mod tests {
             .await
             .unwrap();
         DeepSeekAccountLlmPlugin
-            .apply(&ctx, json!({ "baseUrl": base }))
+            .apply(
+                &ctx,
+                json!({
+                    "baseUrl": base,
+                    "modelOverrides": {
+                        "remote-account": {
+                            "name": "Account Remote",
+                            "contextWindow": 321,
+                            "imageTargetBytes": 1024
+                        }
+                    }
+                }),
+            )
             .await
             .unwrap();
 
@@ -850,6 +1482,16 @@ mod tests {
             .await
             .unwrap();
         assert!(listed.iter().any(|m| m.name == "DeepSeek-Flash-Remote"));
+        let account = llm.get_adapter(ACCOUNT_PROVIDER_ID).unwrap();
+        let account_models = account.list_models().await.unwrap();
+        assert!(
+            account_models
+                .iter()
+                .any(|m| m.id == "remote-account" && m.name == "Account Remote")
+        );
+        let resolved = account.resolve_model("remote-account").await.unwrap();
+        assert_eq!(resolved.name, "Account Remote");
+        assert_eq!(resolved.context.unwrap().context_window, 321);
 
         let mut s1 = llm
             .stream(dsh_llm::GenerateOptions {

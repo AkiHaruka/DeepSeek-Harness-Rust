@@ -22,7 +22,8 @@ pub use store::{
 pub use types::{
     decode_seq_ranges, encode_seq_ranges, validate_session_event_data, AgentCancelCause,
     CompactionSummaryData, EpochHeader, ImageOffloadTarget, InboxTargetKind,
-    ModelSelectionRecord, PresentedFileRecord, RequestContext, RequestHeaderReason, SeqRange,
+    LlmRetryEventData, LlmRetryStartedEventData, ModelSelectionRecord, PresentedFileRecord,
+    RequestContext, RequestHeaderReason, SeqRange,
     SessionEvent, SessionEventData, SessionHeader, SessionHeaderMeta, SurfaceOp,
     TurnEndCancelCause, TurnEndReason, SESSION_FORMAT_VERSION,
 };

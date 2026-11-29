@@ -15,15 +15,15 @@ use dsh_agent::{AgentRequestErrorInput, PreStepDecision, PreStepInput, RequestEr
 use dsh_commands::{CommandDefinition, CommandResult, CommandsService};
 use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin};
 use dsh_llm::{
-    ContentBlock, GenerateOptions, LlmRuntime, Message, MessageSource, RequestMessage, StreamChunk,
-    create_user_message,
+    ContentBlock, FinishReason, GenerateOptions, LlmFailure, LlmRuntime, Message, MessageSource,
+    RequestMessage, StreamChunk, create_user_message,
 };
 use dsh_session::{
     CompactionSummaryData, ImageOffloadTarget, SeqRange, Session, SessionEventData, SessionStore,
     SurfaceOp,
 };
 use dsh_tools::{PostToolDecision, ToolExecution, ToolExecutionResult, ToolsService};
-use dsh_util::{SessionId, atomic_write::atomic_write_bytes, dsh_home_path};
+use dsh_util::{SessionId, SessionSeq, atomic_write::atomic_write_bytes, dsh_home_path};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -539,6 +539,7 @@ impl Plugin for CompactionBasicPlugin {
                             &input.selection.model,
                             &cfg_inner,
                             false,
+                            CancellationToken::new(),
                         )
                         .await;
                         next(input).await
@@ -574,6 +575,7 @@ impl Plugin for CompactionBasicPlugin {
                                     &model,
                                     &cfg_inner,
                                     true,
+                                    input.cancel.clone(),
                                 )
                                 .await,
                                 Ok(true)
@@ -662,8 +664,77 @@ async fn maybe_compact_session(
     model: &str,
     cfg: &CompactionBasicConfig,
     force: bool,
+    cancel: CancellationToken,
 ) -> anyhow::Result<bool> {
-    compact_session_with_options(ctx, session_id, provider, model, cfg, force, None, None).await
+    compact_session_with_options(
+        ctx, session_id, provider, model, cfg, force, None, None, cancel,
+    )
+    .await
+}
+
+fn active_messages_in_range(
+    session: &Arc<Session>,
+    start_seq: SessionSeq,
+    end_seq: SessionSeq,
+) -> Vec<Message> {
+    let mut surface: Vec<(SessionSeq, Message)> = Vec::new();
+    for event in session.snapshot_events() {
+        if let SessionEventData::ImageOffload { targets } = &event.payload {
+            for target in targets {
+                if let Some(entry) = surface.iter_mut().find(|(seq, _)| *seq == target.seq) {
+                    let content = match &mut entry.1 {
+                        Message::System(message) => &mut message.content,
+                        Message::Developer(message) => &mut message.content,
+                        Message::User(message) => &mut message.content,
+                        Message::Assistant(message) => &mut message.content,
+                        Message::Tool(message) => &mut message.content,
+                    };
+                    for index in &target.image_indexes {
+                        if let Some(ContentBlock::Image { offloaded, .. }) = content.get_mut(*index)
+                        {
+                            *offloaded = Some(true);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let message = match &event.payload {
+            SessionEventData::SystemMessage { message, .. } => Message::System(message.clone()),
+            SessionEventData::DeveloperMessage { message, .. } => {
+                Message::Developer(message.clone())
+            }
+            SessionEventData::UserMessage(message) => Message::User(message.clone()),
+            SessionEventData::AssistantMessage { message, .. } => {
+                Message::Assistant(message.clone())
+            }
+            SessionEventData::ToolResult { message, .. } => Message::Tool(message.clone()),
+            _ => continue,
+        };
+        match &event.surface_op {
+            Some(SurfaceOp::Replace {
+                start_seq: start,
+                end_seq: end,
+                ..
+            }) => {
+                if let (Some(first), Some(last)) = (
+                    surface.iter().position(|(seq, _)| seq == start),
+                    surface.iter().position(|(seq, _)| seq == end),
+                ) && first <= last
+                {
+                    surface.splice(first..=last, std::iter::once((event.seq, message)));
+                } else {
+                    surface.push((event.seq, message));
+                }
+            }
+            _ => surface.push((event.seq, message)),
+        }
+    }
+    surface
+        .into_iter()
+        .filter(|(seq, _)| *seq >= start_seq && *seq <= end_seq)
+        .map(|(_, message)| message)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -676,6 +747,7 @@ async fn compact_session_with_options(
     force: bool,
     source_command_id: Option<&str>,
     custom_instructions: Option<&str>,
+    cancel: CancellationToken,
 ) -> anyhow::Result<bool> {
     let Some(store) = ctx.get::<SessionStore>() else {
         return Ok(false);
@@ -696,18 +768,30 @@ async fn compact_session_with_options(
     }
 
     // Collect active surface-bearing events in positional order (respecting SurfaceOp::replace).
-    let mut surface_entries: Vec<(dsh_util::SessionSeq, &str, String, bool)> = Vec::new();
+    let mut surface_entries: Vec<(dsh_util::SessionSeq, &str, String, bool, Message)> = Vec::new();
     let snapshot = session.snapshot_events();
     for ev in &snapshot {
         let node = match &ev.payload {
-            SessionEventData::SystemMessage { .. } => {
-                Some((ev.seq, "system", String::new(), false))
-            }
+            SessionEventData::SystemMessage { message, .. } => Some((
+                ev.seq,
+                "system",
+                String::new(),
+                false,
+                Message::System(message.clone()),
+            )),
+            SessionEventData::DeveloperMessage { message, .. } => Some((
+                ev.seq,
+                "developer",
+                format!("Developer: {}", flatten_blocks(&message.content)),
+                false,
+                Message::Developer(message.clone()),
+            )),
             SessionEventData::UserMessage(m) => Some((
                 ev.seq,
                 "user",
                 format!("User: {}", flatten_blocks(&m.content)),
                 false,
+                Message::User(m.clone()),
             )),
             SessionEventData::AssistantMessage { message, .. } => {
                 let has_tool_call = message
@@ -719,6 +803,7 @@ async fn compact_session_with_options(
                     "assistant",
                     format!("Assistant: {}", flatten_blocks(&message.content)),
                     has_tool_call,
+                    Message::Assistant(message.clone()),
                 ))
             }
             SessionEventData::ToolResult { message, .. } => Some((
@@ -726,6 +811,7 @@ async fn compact_session_with_options(
                 "tool",
                 format!("ToolResult: {}", flatten_blocks(&message.content)),
                 false,
+                Message::Tool(message.clone()),
             )),
             _ => None,
         };
@@ -804,16 +890,19 @@ async fn compact_session_with_options(
         .iter()
         .map(|e| TokenMeterService.estimate_text(&e.2) + 8)
         .sum();
-    let mut transcript: String = surface_entries[first_idx..keep_from_idx]
+    let mut summary_messages: Vec<Message> = surface_entries[first_idx..keep_from_idx]
         .iter()
-        .map(|e| e.2.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|entry| entry.4.clone())
+        .collect();
     if let Some(instr) = custom_instructions
         && !instr.trim().is_empty()
     {
-        transcript.push_str("\n\nUser compaction instructions: ");
-        transcript.push_str(instr.trim());
+        summary_messages.push(Message::User(create_user_message(
+            vec![ContentBlock::Text {
+                text: format!("User compaction instructions: {}", instr.trim()),
+            }],
+            MessageSource::User,
+        )));
     }
 
     let compaction_id = dsh_util::random_uuid();
@@ -832,12 +921,67 @@ async fn compact_session_with_options(
         None,
     )?;
 
-    let summary_text = summarize_transcript(ctx, session_id, provider, model, &transcript)
-        .await
-        .unwrap_or_else(|| {
-            let preview: String = transcript.chars().take(2000).collect();
-            format!("[Compacted conversation summary]\n{preview}")
-        });
+    let summary_text = loop {
+        if cancel.is_cancelled() {
+            let message = "compaction cancelled".to_string();
+            session.append(
+                SessionEventData::CompactionEnd {
+                    compaction_id: compaction_id.clone(),
+                    source_command_id: source_command_id.map(str::to_string),
+                    turn: Some(turn),
+                    error: Some(message.clone()),
+                },
+                None,
+                None,
+            )?;
+            anyhow::bail!(message);
+        }
+
+        match summarize_transcript(ctx, &session, provider, model, &summary_messages, &cancel).await
+        {
+            Ok(summary) => break summary,
+            Err(error) => {
+                let recovered = ctx
+                    .waterfall::<CompactionSummaryErrorInput, bool, _>(
+                        "compaction/summary-error",
+                        CompactionSummaryErrorInput {
+                            session: Arc::clone(&session),
+                            source_event_seqs: shadowed_seqs.clone(),
+                            error: error.clone(),
+                            cancel: cancel.clone(),
+                        },
+                        |_| Box::pin(async { false }),
+                    )
+                    .await;
+                if recovered {
+                    summary_messages = active_messages_in_range(&session, start_seq, end_seq);
+                    if let Some(instr) = custom_instructions
+                        && !instr.trim().is_empty()
+                    {
+                        summary_messages.push(Message::User(create_user_message(
+                            vec![ContentBlock::Text {
+                                text: format!("User compaction instructions: {}", instr.trim()),
+                            }],
+                            MessageSource::User,
+                        )));
+                    }
+                    continue;
+                }
+
+                session.append(
+                    SessionEventData::CompactionEnd {
+                        compaction_id: compaction_id.clone(),
+                        source_command_id: source_command_id.map(str::to_string),
+                        turn: Some(turn),
+                        error: Some(error.message.clone()),
+                    },
+                    None,
+                    None,
+                )?;
+                anyhow::bail!(error.message);
+            }
+        }
+    };
 
     let summary_blocks = vec![ContentBlock::Text {
         text: format!(
@@ -937,43 +1081,93 @@ const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint
 
 async fn summarize_transcript(
     ctx: &Context,
-    session_id: &SessionId,
+    session: &Arc<Session>,
     provider: &str,
     model: &str,
-    transcript: &str,
-) -> Option<String> {
-    let llm = ctx.get::<LlmRuntime>()?;
-    let prompt = format!("{transcript}\n\n{COMPACTION_INSTRUCTION}");
-    let req_msg = RequestMessage::Durable(Message::User(create_user_message(
-        vec![ContentBlock::Text { text: prompt }],
+    input_messages: &[Message],
+    cancel: &CancellationToken,
+) -> Result<String, LlmFailure> {
+    let llm = ctx.get::<LlmRuntime>().ok_or_else(|| LlmFailure {
+        message: "no provider/model available for summarization".into(),
+        code: "NO_LLM_RUNTIME".into(),
+        status: None,
+        provider_retry_after_ms: None,
+        request_id: None,
+        offload_images: None,
+    })?;
+    let mut messages: Vec<RequestMessage> = input_messages
+        .iter()
+        .cloned()
+        .map(RequestMessage::Durable)
+        .collect();
+    messages.push(RequestMessage::Durable(Message::User(create_user_message(
+        vec![ContentBlock::Text {
+            text: COMPACTION_INSTRUCTION.into(),
+        }],
         MessageSource::User,
-    )));
+    ))));
     let opts = GenerateOptions {
         provider: provider.to_string(),
         model: model.to_string(),
         reasoning_effort: None,
-        messages: vec![req_msg],
+        messages,
         system: None,
         tools: None,
-        tool_history: None,
+        tool_history: Some(session.derive_tool_history()),
         temperature: Some(0.2),
         max_tokens: Some(1024),
         stop: None,
-        cancel: CancellationToken::new(),
-        session_id: Some(session_id.clone()),
+        cancel: cancel.clone(),
+        session_id: Some(session.id().clone()),
         purpose: Some("compaction".into()),
     };
-    let mut stream = llm.stream(opts).await.ok()?;
+    let mut stream = llm.stream(opts).await.map_err(|error| error.to_failure())?;
     let mut out = String::new();
     while let Some(chunk) = stream.next().await {
-        if let Ok(StreamChunk::TextDelta { text, .. }) = chunk {
-            out.push_str(&text);
+        if cancel.is_cancelled() {
+            return Err(LlmFailure {
+                message: "compaction cancelled".into(),
+                code: "CANCELLED".into(),
+                status: None,
+                provider_retry_after_ms: None,
+                request_id: None,
+                offload_images: None,
+            });
+        }
+        match chunk.map_err(|error| error.to_failure())? {
+            StreamChunk::TextDelta { text, .. } => out.push_str(&text),
+            StreamChunk::Finish {
+                reason: FinishReason::Error { failure } | FinishReason::Aborted { failure },
+                ..
+            } => return Err(failure),
+            StreamChunk::Finish {
+                reason: FinishReason::MaxTokens,
+                ..
+            } => {
+                return Err(LlmFailure {
+                    message: "summarization truncated at the token cap (incomplete checkpoint)"
+                        .into(),
+                    code: "MAX_TOKENS".into(),
+                    status: None,
+                    provider_retry_after_ms: None,
+                    request_id: None,
+                    offload_images: None,
+                });
+            }
+            _ => {}
         }
     }
     if out.trim().is_empty() {
-        None
+        Err(LlmFailure {
+            message: "summarization produced no text summary content".into(),
+            code: "EMPTY_SUMMARY".into(),
+            status: None,
+            provider_retry_after_ms: None,
+            request_id: None,
+            offload_images: None,
+        })
     } else {
-        Some(out)
+        Ok(out)
     }
 }
 
@@ -1188,6 +1382,15 @@ fn detailed_reminder(tool: &str, count: usize, canonical: &str, cap: usize) -> S
 
 pub const IMAGE_OFFLOAD_REQUIRED_CODE: &str = "IMAGE_OFFLOAD_REQUIRED";
 
+/// Live recovery request emitted when compaction summarization fails.
+#[derive(Clone)]
+pub struct CompactionSummaryErrorInput {
+    pub session: Arc<Session>,
+    pub source_event_seqs: Vec<SessionSeq>,
+    pub error: LlmFailure,
+    pub cancel: CancellationToken,
+}
+
 /// Programmatic compaction service exposed on Cordis (`ctx.compaction`).
 pub struct CompactionEngineService {
     ctx: Context,
@@ -1222,6 +1425,7 @@ impl CompactionEngineService {
             force,
             source_command_id,
             custom_instructions,
+            CancellationToken::new(),
         )
         .await
     }
@@ -1281,6 +1485,7 @@ impl Plugin for CommandCompactPlugin {
                                 true,
                                 Some(inv.command_id.as_str()),
                                 instr_opt,
+                                CancellationToken::new(),
                             )
                             .await
                             {
@@ -1343,6 +1548,32 @@ impl Plugin for CompactionImageOffloadPlugin {
                 },
             );
             ctx.fiber().add_disposer(d);
+
+            let summary_error = ctx.on_waterfall::<CompactionSummaryErrorInput, bool, _>(
+                "compaction/summary-error",
+                EventOptions::default(),
+                |input, next| {
+                    Box::pin(async move {
+                        if input.error.code != IMAGE_OFFLOAD_REQUIRED_CODE
+                            || input.cancel.is_cancelled()
+                        {
+                            return next(input).await;
+                        }
+                        let Some(count) = input.error.offload_images else {
+                            return next(input).await;
+                        };
+                        if count == 0 {
+                            return next(input).await;
+                        }
+                        if offload_oldest_images(&input.session, count as usize) {
+                            true
+                        } else {
+                            next(input).await
+                        }
+                    })
+                },
+            );
+            ctx.fiber().add_disposer(summary_error);
             Ok(())
         })
     }
@@ -1480,9 +1711,102 @@ trait HasSeq {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsh_llm::runtime::ChunkStream;
+    use dsh_llm::{
+        LlmAdapter, LlmError, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamResult,
+    };
+    use dsh_session::SessionHeaderMeta;
     use dsh_tools::{ToolDefinition, ToolsPlugin};
     use dsh_util::ToolCallId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_util::sync::CancellationToken;
+
+    struct SummaryAdapter {
+        calls: Arc<AtomicUsize>,
+        first_failure: Option<LlmError>,
+        always_failure: Option<LlmError>,
+        observed_offloaded: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl LlmAdapter for SummaryAdapter {
+        fn info(&self) -> LlmProviderInfo {
+            LlmProviderInfo {
+                id: "mock".into(),
+                name: "Mock".into(),
+            }
+        }
+
+        fn list_models<'a>(&'a self) -> BoxFuture<'a, Result<Vec<LlmModelInfo>, LlmError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn resolve_model<'a>(
+            &'a self,
+            model: &'a str,
+        ) -> BoxFuture<'a, Result<LlmResolvedModelInfo, LlmError>> {
+            Box::pin(async move {
+                Ok(LlmResolvedModelInfo {
+                    provider: "mock".into(),
+                    id: model.into(),
+                    name: model.into(),
+                    context: None,
+                    default_max_tokens: None,
+                    system_prompt_update: None,
+                    tool_update: None,
+                })
+            })
+        }
+
+        fn stream<'a>(&'a self, options: GenerateOptions) -> BoxFuture<'a, StreamResult> {
+            Box::pin(async move {
+                let observed_offloaded = options
+                    .messages
+                    .iter()
+                    .flat_map(|message| message.content())
+                    .any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::Image {
+                                offloaded: Some(true),
+                                ..
+                            }
+                        )
+                    });
+                self.observed_offloaded.lock().push(observed_offloaded);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0
+                    && let Some(error) = self.first_failure.clone()
+                {
+                    return Err(error);
+                }
+                if let Some(error) = self.always_failure.clone() {
+                    return Err(error);
+                }
+                let stream: ChunkStream = Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::TextDelta {
+                        index: 0,
+                        text: "Summary.".into(),
+                    }),
+                    Ok(StreamChunk::Finish {
+                        reason: FinishReason::Stop,
+                        replay_state: None,
+                    }),
+                ]));
+                Ok(stream)
+            })
+        }
+    }
+
+    fn failure(code: &str, offload_images: Option<u32>) -> LlmError {
+        LlmError {
+            code: code.into(),
+            message: code.into(),
+            status: None,
+            provider_retry_after_ms: None,
+            request_id: None,
+            offload_images,
+        }
+    }
 
     struct SlowTool;
     impl ToolDefinition for SlowTool {
@@ -1711,6 +2035,14 @@ mod tests {
     async fn compaction_emits_typed_start_summary_replace_and_end_events() {
         let ctx = Context::root();
         let store = SessionStore::new(ctx.clone());
+        let llm = LlmRuntime::new(ctx.clone());
+        llm.register_adapter(Arc::new(SummaryAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            first_failure: None,
+            always_failure: None,
+            observed_offloaded: Arc::new(Mutex::new(Vec::new())),
+        }))
+        .unwrap();
         let session = store
             .create(
                 SessionId::new("s_compact"),
@@ -1740,12 +2072,13 @@ mod tests {
         let compacted = compact_session_with_options(
             &ctx,
             &SessionId::new("s_compact"),
-            "deepseek",
-            "deepseek-chat",
+            "mock",
+            "mock-model",
             &cfg,
             true,
             Some("cmd_1"),
             Some("Keep summary tight"),
+            CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -1802,6 +2135,232 @@ mod tests {
             derived.len() < 8,
             "surface should be compacted: {}",
             derived.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_error_offloads_images_without_retry_budget() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed_offloaded = Arc::new(Mutex::new(Vec::new()));
+        let llm = LlmRuntime::new(ctx.clone());
+        llm.register_adapter(Arc::new(SummaryAdapter {
+            calls: Arc::clone(&calls),
+            first_failure: Some(failure(IMAGE_OFFLOAD_REQUIRED_CODE, Some(1))),
+            always_failure: None,
+            observed_offloaded: Arc::clone(&observed_offloaded),
+        }))
+        .unwrap();
+        CompactionImageOffloadPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        let session = store
+            .create(
+                SessionId::new("summary-offload"),
+                SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        session
+            .append(
+                SessionEventData::UserMessage(create_user_message(
+                    vec![ContentBlock::Image {
+                        attachment: json!({ "id": "img1" }),
+                        offloaded: None,
+                    }],
+                    MessageSource::User,
+                )),
+                Some(SurfaceOp::append()),
+                None,
+            )
+            .unwrap();
+        for index in 0..8 {
+            session
+                .append(
+                    SessionEventData::UserMessage(create_user_message(
+                        vec![ContentBlock::Text {
+                            text: format!("message {index}"),
+                        }],
+                        MessageSource::User,
+                    )),
+                    Some(SurfaceOp::append()),
+                    None,
+                )
+                .unwrap();
+        }
+        let compacted = compact_session_with_options(
+            &ctx,
+            session.id(),
+            "mock",
+            "mock-model",
+            &CompactionBasicConfig {
+                retain_recent_messages: 2,
+                retain_tokens: 1,
+                ..Default::default()
+            },
+            true,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(compacted);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            session
+                .snapshot_events()
+                .iter()
+                .any(|event| matches!(event.payload, SessionEventData::ImageOffload { .. }))
+        );
+        assert!(
+            session
+                .snapshot_events()
+                .iter()
+                .any(|event| matches!(event.payload, SessionEventData::CompactionSummary(_)))
+        );
+        assert!(!session.snapshot_events().iter().any(|event| matches!(
+            event.payload,
+            SessionEventData::LlmRetry(_) | SessionEventData::LlmRetryStarted(_)
+        )));
+        assert_eq!(*observed_offloaded.lock(), vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_summary_recovery_does_not_offload_images() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let llm = LlmRuntime::new(ctx.clone());
+        llm.register_adapter(Arc::new(SummaryAdapter {
+            calls: Arc::clone(&calls),
+            first_failure: Some(failure(IMAGE_OFFLOAD_REQUIRED_CODE, Some(1))),
+            always_failure: None,
+            observed_offloaded: Arc::new(Mutex::new(Vec::new())),
+        }))
+        .unwrap();
+        CompactionImageOffloadPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        let session = store
+            .create(
+                SessionId::new("summary-cancel"),
+                SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        session
+            .append(
+                SessionEventData::UserMessage(create_user_message(
+                    vec![ContentBlock::Image {
+                        attachment: json!({ "id": "img1" }),
+                        offloaded: None,
+                    }],
+                    MessageSource::User,
+                )),
+                Some(SurfaceOp::append()),
+                None,
+            )
+            .unwrap();
+        for index in 0..8 {
+            session
+                .append(
+                    SessionEventData::UserMessage(create_user_message(
+                        vec![ContentBlock::Text {
+                            text: format!("message {index}"),
+                        }],
+                        MessageSource::User,
+                    )),
+                    Some(SurfaceOp::append()),
+                    None,
+                )
+                .unwrap();
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = compact_session_with_options(
+            &ctx,
+            session.id(),
+            "mock",
+            "mock-model",
+            &CompactionBasicConfig {
+                retain_recent_messages: 2,
+                retain_tokens: 1,
+                ..Default::default()
+            },
+            true,
+            None,
+            None,
+            cancel,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !session
+                .snapshot_events()
+                .iter()
+                .any(|event| matches!(event.payload, SessionEventData::ImageOffload { .. }))
+        );
+        assert!(session.snapshot_events().iter().any(|event| matches!(event.payload, SessionEventData::CompactionEnd { error: Some(ref error), .. } if error == "compaction cancelled")));
+    }
+
+    #[tokio::test]
+    async fn unrecovered_summary_error_closes_compaction_without_summary() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let llm = LlmRuntime::new(ctx.clone());
+        llm.register_adapter(Arc::new(SummaryAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            first_failure: None,
+            always_failure: Some(failure("AUTH", None)),
+            observed_offloaded: Arc::new(Mutex::new(Vec::new())),
+        }))
+        .unwrap();
+        let session = store
+            .create(
+                SessionId::new("summary-error"),
+                SessionHeaderMeta::default(),
+            )
+            .unwrap();
+        for index in 0..8 {
+            session
+                .append(
+                    SessionEventData::UserMessage(create_user_message(
+                        vec![ContentBlock::Text {
+                            text: format!("message {index}"),
+                        }],
+                        MessageSource::User,
+                    )),
+                    Some(SurfaceOp::append()),
+                    None,
+                )
+                .unwrap();
+        }
+        let result = compact_session_with_options(
+            &ctx,
+            session.id(),
+            "mock",
+            "mock-model",
+            &CompactionBasicConfig {
+                retain_recent_messages: 2,
+                retain_tokens: 1,
+                ..Default::default()
+            },
+            true,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(session.snapshot_events().iter().any(|event| matches!(event.payload, SessionEventData::CompactionEnd { error: Some(ref error), .. } if error == "AUTH")));
+        assert!(
+            !session
+                .snapshot_events()
+                .iter()
+                .any(|event| matches!(event.payload, SessionEventData::CompactionSummary(_)))
         );
     }
 

@@ -74,6 +74,27 @@ impl LlmRuntime {
         }))
     }
 
+    /// Atomically replace one registered adapter, optionally moving it to a new provider id.
+    pub fn replace_adapter(
+        &self,
+        previous_provider: &str,
+        adapter: Arc<dyn LlmAdapter>,
+    ) -> Result<Option<Arc<dyn LlmAdapter>>, LlmError> {
+        let next_provider = adapter.info().id;
+        let mut map = self.adapters.write();
+        if next_provider != previous_provider && map.contains_key(&next_provider) {
+            return Err(LlmError::new(
+                format!("duplicate LLM adapter for provider {next_provider:?}"),
+                "DUPLICATE_ADAPTER",
+            ));
+        }
+        let previous = map.remove(previous_provider);
+        map.insert(next_provider, adapter);
+        drop(map);
+        self.ctx.emit("llm/adapters-updated", &());
+        Ok(previous)
+    }
+
     pub fn get_adapter(&self, provider: &str) -> Option<Arc<dyn LlmAdapter>> {
         self.adapters.read().get(provider).cloned()
     }

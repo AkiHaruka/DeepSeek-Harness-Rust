@@ -1,0 +1,1 @@
+return { inject: ['lateService'], apply(ctx) { ctx.provide('fixtureActivated', { ok: true }); } };

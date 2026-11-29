@@ -448,6 +448,29 @@ async fn e2e_request_error_triggers_retry_and_recovers() {
     let reason = agent.when_idle().await;
     assert_eq!(reason, Some(TurnEndReason::Completed));
     assert_eq!(count.load(Ordering::SeqCst), 2);
+    let events = sess.snapshot_events();
+    let retry = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            dsh_session::SessionEventData::LlmRetry(retry) => Some((event, retry)),
+            _ => None,
+        })
+        .expect("retry decision must be durable before the wait");
+    assert_eq!(retry.1.retry, 1);
+    assert_eq!(retry.1.provider, "deepseek-official");
+    assert_eq!(retry.1.delay_ms, 10.0);
+    assert_eq!(retry.1.max_retries, Some(5));
+    assert!(retry.0.surface_op.is_none());
+    assert!(retry.0.source_event_seqs.is_none());
+    let started = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            dsh_session::SessionEventData::LlmRetryStarted(started) => Some(started),
+            _ => None,
+        })
+        .expect("completed retry wait must be durable before the next attempt");
+    assert_eq!(started.retry_id, retry.1.retry_id);
+    assert_eq!(started.retry, 1);
     let first_attempt = sess
         .snapshot_events()
         .into_iter()

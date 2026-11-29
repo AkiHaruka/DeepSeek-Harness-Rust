@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dsh-agent.workspace = true
 dsh-cordis.workspace = true
 dsh-llm.workspace = true
 dsh-sandbox.workspace = true

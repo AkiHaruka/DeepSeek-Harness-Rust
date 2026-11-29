@@ -1,12 +1,13 @@
 //! Opt-in Workspace/Session list, search, trace, and export command/tool plugins.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dsh_commands::{CommandDefinition, CommandResult, CommandsService};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::ToolSchema;
+use dsh_session::SessionEventData;
 use dsh_storage::{SessionProjectionCacheService, WorkspaceRegistryService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use dsh_util::SessionId;
@@ -16,12 +17,55 @@ use crate::export::{
     DEFAULT_SESSION_LOG_COMPRESSION_LEVEL, build_session_zip_bytes, flatten_descendant_ids,
     flush_live_session_for_export,
 };
-use crate::service::{compute_session_list_metadata_from_engine, get_query_engine};
+use crate::render::{AuthorizedSessions, SessionTitles};
+use crate::service::{
+    SessionQueryEngine, compute_session_list_metadata_from_engine, get_query_engine,
+};
 use crate::types::{
     SESSION_QUERY_DEFAULT_LIMIT, SESSION_QUERY_MAX_LIMIT, SESSION_QUERY_READ_WINDOW_MAX,
-    SessionEventResultFilter, SessionEventSearchRequest, SessionResultFilter, SessionSearchRequest,
+    SessionEventResultFilter, SessionEventSearchRequest, SessionLineageNode, SessionRecord,
+    SessionResultFilter, SessionSearchRequest,
 };
 
+async fn load_titles(engine: &Arc<dyn SessionQueryEngine>, ids: &[SessionId]) -> SessionTitles {
+    let mut titles = HashMap::new();
+    for id in ids {
+        let title = match engine.read_session_log(id).await {
+            Ok(snapshot) => snapshot
+                .events
+                .iter()
+                .rev()
+                .find(|event| event.event_type() == "session/title")
+                .and_then(|event| match &event.payload {
+                    SessionEventData::SessionTitle { title, .. } => Some(title.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "untitled".into()),
+            Err(error) => format!("untitled (title unavailable: {})", error.code.as_str()),
+        };
+        titles.insert(id.clone(), title);
+    }
+    titles
+}
+
+fn same_workspace(left: Option<&str>, right: Option<&str>) -> bool {
+    left.is_some() && left == right
+}
+
+fn authorize_records(records: &[SessionRecord], caller_cwd: Option<&str>) -> AuthorizedSessions {
+    records
+        .iter()
+        .filter(|record| same_workspace(record.header.cwd.as_deref(), caller_cwd))
+        .map(|record| record.header.id.clone())
+        .collect()
+}
+
+fn collect_lineage_records<'a>(node: &'a SessionLineageNode, out: &mut Vec<&'a SessionRecord>) {
+    out.push(&node.session);
+    for child in &node.descendants {
+        collect_lineage_records(child, out);
+    }
+}
 fn iso_millis(ms: u64) -> String {
     let dt = DateTime::<Utc>::from_timestamp_millis(ms as i64)
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
@@ -334,22 +378,62 @@ impl ToolDefinition for SessionSearchTool {
                     "sessionQuery service not mounted",
                 );
             };
-            match engine
-                .search_sessions(SessionSearchRequest {
-                    query: query.to_string(),
-                    session_filters,
-                    event_filters,
-                    limit,
-                    cursor: None,
-                })
-                .await
-            {
-                Ok(page) => ToolExecutionResult::ok_text(
-                    exec.call_id.clone(),
-                    serde_json::to_string(&page).unwrap_or_default(),
-                ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
-            }
+            let max_results = limit
+                .unwrap_or(SESSION_QUERY_MAX_LIMIT)
+                .clamp(1, SESSION_QUERY_MAX_LIMIT);
+            let mut hits = Vec::new();
+            let mut cursor = None;
+            let capped = loop {
+                let page = match engine
+                    .search_sessions(SessionSearchRequest {
+                        query: query.to_string(),
+                        session_filters: session_filters.clone(),
+                        event_filters: event_filters.clone(),
+                        limit: Some(max_results.saturating_sub(hits.len()).max(1)),
+                        cursor: cursor.clone(),
+                    })
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        return ToolExecutionResult::err_text(
+                            exec.call_id.clone(),
+                            error.to_string(),
+                        );
+                    }
+                };
+                hits.extend(
+                    page.hits
+                        .into_iter()
+                        .filter(|hit| hit.session.header.id != exec.session_id),
+                );
+                if hits.len() >= max_results {
+                    break page.next_cursor.is_some();
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break false,
+                }
+            };
+            let records = hits
+                .iter()
+                .map(|hit| hit.session.clone())
+                .collect::<Vec<_>>();
+            let ids = records
+                .iter()
+                .map(|record| record.header.id.clone())
+                .collect::<Vec<_>>();
+            let titles = load_titles(&engine, &ids).await;
+            let caller_cwd = self
+                .ctx
+                .get::<dsh_session::SessionStore>()
+                .and_then(|store| store.get(&exec.session_id))
+                .and_then(|session| session.header().cwd.clone());
+            let authorized = authorize_records(&records, caller_cwd.as_deref());
+            ToolExecutionResult::ok_text(
+                exec.call_id.clone(),
+                crate::render::format_session_search(&hits, capped, &titles, &authorized),
+            )
         })
     }
 }
@@ -372,7 +456,7 @@ impl ToolDefinition for SessionEventSearchTool {
                     "filters": { "type": "array" },
                     "limit": { "type": "integer" }
                 },
-                "required": ["session_id", "query"],
+                "required": ["query"],
                 "additionalProperties": false
             }),
         }
@@ -380,9 +464,12 @@ impl ToolDefinition for SessionEventSearchTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(sid) = exec.arguments.get("session_id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing session_id");
-            };
+            let sid = exec
+                .arguments
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| exec.session_id.as_str().to_string());
             let Some(query) = exec.arguments.get("query").and_then(|v| v.as_str()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "missing query");
             };
@@ -403,22 +490,53 @@ impl ToolDefinition for SessionEventSearchTool {
                     "sessionQuery service not mounted",
                 );
             };
-            match engine
-                .search_events(SessionEventSearchRequest {
-                    session_id: sid.to_string(),
-                    query: query.to_string(),
-                    filters,
-                    limit,
-                    cursor: None,
-                })
-                .await
-            {
-                Ok(page) => ToolExecutionResult::ok_text(
-                    exec.call_id.clone(),
-                    serde_json::to_string(&page).unwrap_or_default(),
-                ),
-                Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
-            }
+            let max_results = limit
+                .unwrap_or(SESSION_QUERY_MAX_LIMIT)
+                .clamp(1, SESSION_QUERY_MAX_LIMIT);
+            let current_seq = self
+                .ctx
+                .get::<dsh_session::SessionStore>()
+                .and_then(|store| store.get(&exec.session_id))
+                .map(|session| session.seq());
+            let mut hits = Vec::new();
+            let mut cursor = None;
+            let capped = loop {
+                let page = match engine
+                    .search_events(SessionEventSearchRequest {
+                        session_id: sid.clone(),
+                        query: query.to_string(),
+                        filters: filters.clone(),
+                        limit: Some(max_results.saturating_sub(hits.len()).max(1)),
+                        cursor: cursor.clone(),
+                    })
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        return ToolExecutionResult::err_text(
+                            exec.call_id.clone(),
+                            error.to_string(),
+                        );
+                    }
+                };
+                hits.extend(page.hits.into_iter().filter(|hit| {
+                    sid != exec.session_id.as_str()
+                        || current_seq.is_none_or(|seq| hit.event.seq < seq)
+                }));
+                if hits.len() >= max_results {
+                    break page.next_cursor.is_some();
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break false,
+                }
+            };
+            let target_id = SessionId::new(sid);
+            let titles = load_titles(&engine, std::slice::from_ref(&target_id)).await;
+            ToolExecutionResult::ok_text(
+                exec.call_id.clone(),
+                crate::render::format_event_search(&target_id, &hits, capped, &titles),
+            )
         })
     }
 }
@@ -441,7 +559,7 @@ impl ToolDefinition for SessionEventReadTool {
                     "before": { "type": "integer", "maximum": SESSION_QUERY_READ_WINDOW_MAX },
                     "after": { "type": "integer", "maximum": SESSION_QUERY_READ_WINDOW_MAX }
                 },
-                "required": ["session_id", "seq"],
+                "required": ["seq"],
                 "additionalProperties": false
             }),
         }
@@ -449,9 +567,12 @@ impl ToolDefinition for SessionEventReadTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(sid) = exec.arguments.get("session_id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing session_id");
-            };
+            let sid = exec
+                .arguments
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| exec.session_id.as_str().to_string());
             let Some(seq) = exec.arguments.get("seq").and_then(|v| v.as_u64()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "missing seq");
             };
@@ -459,12 +580,12 @@ impl ToolDefinition for SessionEventReadTool {
                 .arguments
                 .get("before")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
+                .unwrap_or(0) as usize;
             let after = exec
                 .arguments
                 .get("after")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
+                .unwrap_or(0) as usize;
             let Some(engine) = get_query_engine(&self.ctx) else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
@@ -476,14 +597,11 @@ impl ToolDefinition for SessionEventReadTool {
                 .await
             {
                 Ok(win) => {
-                    let payload = json!({
-                        "session": win.session,
-                        "target": win.target,
-                        "events": win.events,
-                    });
+                    let target_id = SessionId::new(sid.to_string());
+                    let titles = load_titles(&engine, std::slice::from_ref(&target_id)).await;
                     ToolExecutionResult::ok_text(
                         exec.call_id.clone(),
-                        serde_json::to_string(&payload).unwrap_or_default(),
+                        crate::render::format_event_read(&target_id, &win, &titles),
                     )
                 }
                 Err(e) => ToolExecutionResult::err_text(exec.call_id.clone(), e.to_string()),
@@ -505,7 +623,7 @@ impl ToolDefinition for SessionTraceTool {
             parameters: json!({
                 "type": "object",
                 "properties": { "session_id": { "type": "string" } },
-                "required": ["session_id"],
+                "required": [],
                 "additionalProperties": false
             }),
         }
@@ -513,9 +631,12 @@ impl ToolDefinition for SessionTraceTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(sid) = exec.arguments.get("session_id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing session_id");
-            };
+            let sid = exec
+                .arguments
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| exec.session_id.as_str().to_string());
             let Some(engine) = get_query_engine(&self.ctx) else {
                 return ToolExecutionResult::err_text(
                     exec.call_id.clone(),
@@ -523,10 +644,29 @@ impl ToolDefinition for SessionTraceTool {
                 );
             };
             match engine.trace_lineage(&SessionId::new(sid.to_string())).await {
-                Ok(trace) => ToolExecutionResult::ok_text(
-                    exec.call_id.clone(),
-                    serde_json::to_string(&trace).unwrap_or_default(),
-                ),
+                Ok(trace) => {
+                    let mut records = vec![&trace.target];
+                    records.extend(trace.ancestors.iter());
+                    for node in &trace.descendants {
+                        collect_lineage_records(node, &mut records);
+                    }
+                    let ids = records
+                        .iter()
+                        .map(|record| record.header.id.clone())
+                        .collect::<Vec<_>>();
+                    let titles = load_titles(&engine, &ids).await;
+                    let caller_cwd = self
+                        .ctx
+                        .get::<dsh_session::SessionStore>()
+                        .and_then(|store| store.get(&exec.session_id))
+                        .and_then(|session| session.header().cwd.clone());
+                    let owned = records.into_iter().cloned().collect::<Vec<_>>();
+                    let authorized = authorize_records(&owned, caller_cwd.as_deref());
+                    ToolExecutionResult::ok_text(
+                        exec.call_id.clone(),
+                        crate::render::format_session_trace(&trace, &titles, &authorized),
+                    )
+                }
                 Err(error) => {
                     ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string())
                 }
@@ -551,7 +691,7 @@ impl ToolDefinition for SessionEventTraceTool {
                     "session_id": { "type": "string" },
                     "seq": { "type": "integer" }
                 },
-                "required": ["session_id", "seq"],
+                "required": ["seq"],
                 "additionalProperties": false
             }),
         }
@@ -559,9 +699,12 @@ impl ToolDefinition for SessionEventTraceTool {
 
     fn execute<'a>(&'a self, exec: &'a ToolExecution) -> BoxFuture<'a, ToolExecutionResult> {
         Box::pin(async move {
-            let Some(sid) = exec.arguments.get("session_id").and_then(|v| v.as_str()) else {
-                return ToolExecutionResult::err_text(exec.call_id.clone(), "missing session_id");
-            };
+            let sid = exec
+                .arguments
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| exec.session_id.as_str().to_string());
             let Some(seq) = exec.arguments.get("seq").and_then(|v| v.as_u64()) else {
                 return ToolExecutionResult::err_text(exec.call_id.clone(), "missing seq");
             };
@@ -575,10 +718,14 @@ impl ToolDefinition for SessionEventTraceTool {
                 .trace_event(&SessionId::new(sid.to_string()), seq)
                 .await
             {
-                Ok(trace) => ToolExecutionResult::ok_text(
-                    exec.call_id.clone(),
-                    serde_json::to_string(&trace).unwrap_or_default(),
-                ),
+                Ok(trace) => {
+                    let target_id = SessionId::new(sid.to_string());
+                    let titles = load_titles(&engine, std::slice::from_ref(&target_id)).await;
+                    ToolExecutionResult::ok_text(
+                        exec.call_id.clone(),
+                        crate::render::format_event_trace(&target_id, &trace, &titles),
+                    )
+                }
                 Err(error) => {
                     ToolExecutionResult::err_text(exec.call_id.clone(), error.to_string())
                 }
@@ -745,9 +892,6 @@ mod tests {
             .iter()
             .find(|schema| schema.name == "session_event_trace")
             .unwrap();
-        assert_eq!(
-            event_trace.parameters["required"],
-            json!(["session_id", "seq"])
-        );
+        assert_eq!(event_trace.parameters["required"], json!(["seq"]));
     }
 }

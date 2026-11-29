@@ -6,6 +6,7 @@ use std::sync::Arc;
 use dsh_attachment::{AttachmentStore, ImageAttachmentRef, StoredImageAttachment};
 use dsh_llm::{ContentBlock, LlmError, Message, RequestMessage};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::types::DeepSeekConnectionOptions;
 
@@ -13,12 +14,15 @@ use crate::types::DeepSeekConnectionOptions;
 pub struct InlineImage {
     pub image_ref: ImageAttachmentRef,
     pub data: Vec<u8>,
+    pub variant_id: String,
+    pub has_alpha: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PreparedImages {
     pub messages: Vec<RequestMessage>,
     pub images: HashMap<String, InlineImage>,
+    pub file_ids: HashMap<String, String>,
 }
 
 fn quoted(value: &str) -> String {
@@ -209,6 +213,62 @@ fn required_offload_count(
     count
 }
 
+fn required_raw_offload_count(
+    messages: &[RequestMessage],
+    images: &HashMap<String, InlineImage>,
+    connection: &DeepSeekConnectionOptions,
+) -> usize {
+    let mut lengths = Vec::new();
+    for message in messages {
+        for block in message.content() {
+            if let ContentBlock::Image {
+                attachment,
+                offloaded,
+            } = block
+                && *offloaded != Some(true)
+                && let Ok(image_ref) = parse_ref(attachment)
+                && let Some(image) = images.get(&image_ref.attachment_id)
+            {
+                lengths.push(image.data.len());
+            }
+        }
+    }
+    let excess_count = lengths
+        .len()
+        .saturating_sub(connection.max_images_per_request);
+    let total = lengths
+        .iter()
+        .fold(0usize, |sum, value| sum.saturating_add(*value));
+    let excess_bytes = total.saturating_sub(connection.max_request_files_bytes);
+    if excess_count == 0 && excess_bytes == 0 {
+        return 0;
+    }
+    let count_quantum = connection.image_offload_count_quantum.max(1);
+    let byte_quantum = connection.image_offload_byte_quantum.max(1);
+    let count_target = excess_count
+        .div_ceil(count_quantum)
+        .saturating_mul(count_quantum);
+    let byte_target = excess_bytes
+        .div_ceil(byte_quantum)
+        .saturating_mul(byte_quantum);
+    let mut count = 0usize;
+    let mut removed_bytes = 0usize;
+    for bytes in lengths {
+        let byte_target_met = byte_target == 0
+            || if byte_quantum == 1 {
+                removed_bytes >= byte_target
+            } else {
+                removed_bytes > byte_target
+            };
+        if count >= count_target && byte_target_met {
+            break;
+        }
+        removed_bytes = removed_bytes.saturating_add(bytes);
+        count += 1;
+    }
+    count
+}
+
 /// Project logged offloads/text-only routes and read each retained image once.
 pub async fn prepare_images(
     messages: &[RequestMessage],
@@ -242,6 +302,7 @@ pub async fn prepare_images(
         return Ok(PreparedImages {
             messages: projected,
             images: HashMap::new(),
+            file_ids: HashMap::new(),
         });
     }
     if !vision || attachments.is_none() {
@@ -299,12 +360,40 @@ pub async fn prepare_images(
         images.insert(
             stored.image_ref.attachment_id.clone(),
             InlineImage {
+                variant_id: format!("sha256:{}", hex(&Sha256::digest(&stored.data))),
                 image_ref: stored.image_ref,
                 data: stored.data,
+                has_alpha: false,
             },
         );
     }
-    let offload = required_offload_count(&projected, &images, connection);
+    let offload = required_raw_offload_count(&projected, &images, connection);
+    if offload > 0 {
+        return Err(LlmError {
+            message: format!(
+                "DeepSeek Messages raw request images exceed the route budget; {offload} more oldest occurrence(s) must be offloaded."
+            ),
+            code: "IMAGE_OFFLOAD_REQUIRED".into(),
+            status: None,
+            provider_retry_after_ms: None,
+            request_id: None,
+            offload_images: Some(offload as u32),
+        });
+    }
+    Ok(PreparedImages {
+        messages: projected,
+        images,
+        file_ids: HashMap::new(),
+    })
+}
+
+/// Require the complete inline representation to fit after Files resolution fell back.
+pub fn assert_inline_images_fit(
+    messages: &[RequestMessage],
+    images: &HashMap<String, InlineImage>,
+    connection: &DeepSeekConnectionOptions,
+) -> Result<(), LlmError> {
+    let offload = required_offload_count(messages, images, connection);
     if offload > 0 {
         return Err(LlmError {
             message: format!(
@@ -314,12 +403,14 @@ pub async fn prepare_images(
             status: None,
             provider_retry_after_ms: None,
             request_id: None,
+            offload_images: Some(offload as u32),
         });
     }
-    Ok(PreparedImages {
-        messages: projected,
-        images,
-    })
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -516,15 +607,19 @@ mod tests {
         )));
         let mut options = connection();
         options.max_inline_request_image_bytes = 1;
-        let error = prepare_images(
-            &[message],
+        let messages = vec![message];
+        let prepared = prepare_images(
+            &messages,
             &options,
             "deepseek-flash",
             Some(&store),
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
-        .unwrap_err();
+        .unwrap();
+        let error =
+            assert_inline_images_fit(&prepared.messages, &prepared.images, &options).unwrap_err();
         assert_eq!(error.code, "IMAGE_OFFLOAD_REQUIRED");
+        assert!(error.offload_images.is_some());
     }
 }

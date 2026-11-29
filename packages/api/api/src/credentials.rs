@@ -44,11 +44,7 @@ impl Plugin for CredentialsControllerPlugin {
         "api-credentials-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
 
@@ -110,9 +106,10 @@ impl Plugin for CredentialsControllerPlugin {
                             }
                             return Ok(Value::Object(out));
                         }
-                        let key = extract_str_arg(&params, 0, &["key", "ref"]).ok_or_else(|| {
-                            RpcFailure::new("invalid_params", "missing key or refs")
-                        })?;
+                        let key =
+                            extract_str_arg(&params, 0, &["key", "ref"]).ok_or_else(|| {
+                                RpcFailure::new("invalid_params", "missing key or refs")
+                            })?;
                         if !is_valid_credential_ref(&key) {
                             return Err(RpcFailure::new(
                                 "gateway/bad-request",
@@ -135,9 +132,8 @@ impl Plugin for CredentialsControllerPlugin {
                             .ok_or_else(|| {
                                 RpcFailure::new("unavailable", "credentials not mounted")
                             })?;
-                        let key = extract_str_arg(&params, 0, &["key", "ref"]).ok_or_else(|| {
-                            RpcFailure::new("invalid_params", "missing key/ref")
-                        })?;
+                        let key = extract_str_arg(&params, 0, &["key", "ref"])
+                            .ok_or_else(|| RpcFailure::new("invalid_params", "missing key/ref"))?;
                         if !is_valid_credential_ref(&key) {
                             return Err(RpcFailure::new(
                                 "gateway/bad-request",
@@ -166,9 +162,8 @@ impl Plugin for CredentialsControllerPlugin {
                             .ok_or_else(|| {
                                 RpcFailure::new("unavailable", "credentials not mounted")
                             })?;
-                        let key = extract_str_arg(&params, 0, &["key", "ref"]).ok_or_else(|| {
-                            RpcFailure::new("invalid_params", "missing key/ref")
-                        })?;
+                        let key = extract_str_arg(&params, 0, &["key", "ref"])
+                            .ok_or_else(|| RpcFailure::new("invalid_params", "missing key/ref"))?;
                         if !is_valid_credential_ref(&key) {
                             return Err(RpcFailure::new(
                                 "gateway/bad-request",

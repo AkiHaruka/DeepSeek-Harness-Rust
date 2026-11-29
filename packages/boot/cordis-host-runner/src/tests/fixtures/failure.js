@@ -1,0 +1,1 @@
+return { apply(ctx) { ctx.provide('partialService', { ok: true }); throw new Error('boom'); } };

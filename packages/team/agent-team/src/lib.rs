@@ -1108,17 +1108,35 @@ impl Plugin for ToolAgentTeamPlugin {
                 ctx.fiber().add_disposer(d2);
             }
 
-            let d1 = tools.register(Arc::new(TeamTaskCreateTool {
-                teams: Arc::clone(&teams),
-                ctx: ctx.clone(),
-            }));
-            let d2 = tools.register(Arc::new(TeamTaskListTool {
-                teams: Arc::clone(&teams),
-            }));
-            let d3 = tools.register(Arc::new(TeamTaskGetTool {
-                teams: Arc::clone(&teams),
-            }));
-            let d4 = tools.register(Arc::new(TeamTaskUpdateTool { teams }));
+            let create_teams = Arc::clone(&teams);
+            let list_teams = Arc::clone(&teams);
+            let get_teams = Arc::clone(&teams);
+            let update_teams = Arc::clone(&teams);
+            let create_visibility = Arc::clone(&teams);
+            let list_visibility = Arc::clone(&teams);
+            let get_visibility = Arc::clone(&teams);
+            let update_visibility = Arc::clone(&teams);
+            let d1 = tools.register_when(
+                Arc::new(TeamTaskCreateTool {
+                    teams: create_teams,
+                    ctx: ctx.clone(),
+                }),
+                move |session_id| create_visibility.is_enabled(session_id),
+            );
+            let d2 = tools.register_when(
+                Arc::new(TeamTaskListTool { teams: list_teams }),
+                move |session_id| list_visibility.is_enabled(session_id),
+            );
+            let d3 = tools.register_when(
+                Arc::new(TeamTaskGetTool { teams: get_teams }),
+                move |session_id| get_visibility.is_enabled(session_id),
+            );
+            let d4 = tools.register_when(
+                Arc::new(TeamTaskUpdateTool {
+                    teams: update_teams,
+                }),
+                move |session_id| update_visibility.is_enabled(session_id),
+            );
             ctx.fiber().add_disposer(d1);
             ctx.fiber().add_disposer(d2);
             ctx.fiber().add_disposer(d3);
@@ -1465,7 +1483,28 @@ mod tests {
         let teams = ctx.get::<TeamService>().unwrap();
         let tools = ctx.get::<ToolsService>().unwrap();
 
-        // Disabled by default -> tool returns TEAM_DISABLED.
+        let team_visible = |session_id: &SessionId| {
+            tools
+                .schemas_for_session(session_id)
+                .iter()
+                .any(|schema| schema.name.starts_with("team_task_"))
+        };
+        let other_sid = SessionId::new("lead-2");
+        store
+            .create(other_sid.clone(), SessionHeaderMeta::default())
+            .unwrap();
+        assert!(!team_visible(&sid));
+        assert!(!team_visible(&other_sid));
+        teams.set_enabled(&sid, true).await.unwrap();
+        assert!(team_visible(&sid));
+        assert!(!team_visible(&other_sid));
+        teams.set_enabled(&other_sid, true).await.unwrap();
+        assert!(team_visible(&sid));
+        assert!(team_visible(&other_sid));
+        teams.set_enabled(&sid, false).await.unwrap();
+        assert!(!team_visible(&sid));
+        assert!(team_visible(&other_sid));
+
         let disabled_res = tools
             .execute_one(ToolExecution {
                 call_id: ToolCallId::new("c0"),
@@ -1481,11 +1520,13 @@ mod tests {
             .await;
         assert!(disabled_res.is_error);
         let disabled_txt = dsh_llm::extract_text_content(&disabled_res.content, "\n", false);
-        assert!(disabled_txt.contains("TEAM_DISABLED"), "{disabled_txt}");
+        assert!(disabled_txt.contains("Unknown tool"), "{disabled_txt}");
 
+        teams.set_enabled(&other_sid, false).await.unwrap();
+        assert!(!team_visible(&sid));
+        assert!(!team_visible(&other_sid));
         teams.set_enabled(&sid, true).await.unwrap();
-        assert!(teams.is_enabled(&sid));
-
+        assert!(team_visible(&sid));
         let t1 = teams
             .create_task(
                 &sid,

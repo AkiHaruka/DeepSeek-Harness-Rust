@@ -168,8 +168,8 @@ impl WorkflowEngine {
                 let Some(tools) = ctx_i.get::<ToolsService>() else {
                     return Err("ToolsService unavailable".into());
                 };
-                let res = tools
-                    .execute_one(ToolExecution {
+                let prepared = tools
+                    .prepare(ToolExecution {
                         call_id: ToolCallId::new(format!("wf_tc_{}", random_uuid())),
                         name: tool_name,
                         raw_arguments: serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
@@ -181,11 +181,21 @@ impl WorkflowEngine {
                         model_name: None,
                     })
                     .await;
+                if let Some(ref pre) = prepared.pre_result {
+                    let value = pre.clone();
+                    return if value.is_error {
+                        Err(extract_text_content(&value.content, "\n", true))
+                    } else {
+                        Ok(extract_text_content(&value.content, "\n", true).into())
+                    };
+                }
+                let raw = tools.dispatch(&prepared).await;
+                let (res, structured) = tools.settle_with_value(prepared, raw).await;
                 let txt = extract_text_content(&res.content, "\n", true);
                 if res.is_error {
                     Err(txt)
                 } else {
-                    Ok(txt)
+                    Ok(structured.unwrap_or_else(|| txt.into()))
                 }
             })
         });

@@ -307,6 +307,13 @@ mod tests {
             })),
             &["theme", "apiKey"],
         );
+        struct FixtureLiveApply;
+        impl dsh_boot::ConfigLiveApply for FixtureLiveApply {
+            fn apply(&self, _config: &Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let _fixture_live_apply = editor.register_live_apply("fixture", Arc::new(FixtureLiveApply));
         SettingsControllerPlugin
             .apply(&ctx, json!({}))
             .await

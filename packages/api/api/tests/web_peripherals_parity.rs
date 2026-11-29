@@ -288,6 +288,15 @@ async fn web_peripheral_rpcs_and_streams_full_parity() {
         })),
         &["selectedDefault"],
     );
+    struct FixtureLiveApply;
+    impl dsh_boot::ConfigLiveApply for FixtureLiveApply {
+        fn apply(&self, _config: &serde_json::Value) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let _deepseek_live = editor.register_live_apply("llm-deepseek", Arc::new(FixtureLiveApply));
+    let _preset_live =
+        editor.register_live_apply("agent-preset-registry", Arc::new(FixtureLiveApply));
     SettingsFormsPlugin.apply(&ctx, json!({})).await.unwrap();
     AgentLoopPlugin.apply(&ctx, json!({})).await.unwrap();
 

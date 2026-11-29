@@ -459,6 +459,7 @@ dependencies = [
  "dsh-llm-deepseek",
  "dsh-sandbox",
  "dsh-session",
+ "dsh-session-projection",
  "dsh-system-prompt",
  "dsh-tools",
  "dsh-util",
@@ -646,6 +647,8 @@ dependencies = [
  "dsh-connectors",
  "dsh-context",
  "dsh-cordis",
+ "dsh-cordis-host-runner",
+ "dsh-cordis-inspect",
  "dsh-credentials",
  "dsh-deepseek-extensions",
  "dsh-deliverables",
@@ -806,6 +809,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-cordis-host-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dsh-agent",
+ "dsh-boot",
+ "dsh-commands",
+ "dsh-cordis",
+ "dsh-gateway",
+ "dsh-llm",
+ "dsh-preset",
+ "dsh-sandbox",
+ "dsh-settings",
+ "dsh-system-prompt",
+ "dsh-tools",
+ "dsh-util",
+ "parking_lot",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "dsh-cordis-inspect"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dsh-boot",
+ "dsh-cordis",
+ "dsh-cordis-host-runner",
+ "dsh-gateway",
+ "dsh-llm",
+ "dsh-tools",
+ "dsh-util",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-credentials"
 version = "0.1.0"
 dependencies = [
@@ -818,6 +867,8 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "tracing",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -1068,17 +1119,20 @@ dependencies = [
  "bytes",
  "dsh-account",
  "dsh-attachment",
+ "dsh-boot",
  "dsh-cordis",
  "dsh-credentials",
  "dsh-deepseek-extensions",
  "dsh-llm",
  "dsh-session",
+ "dsh-settings",
  "dsh-util",
  "futures",
  "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1257,6 +1311,7 @@ name = "dsh-sandbox"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dsh-boot",
  "dsh-cordis",
  "dsh-session",
  "dsh-session-projection",
@@ -1709,7 +1764,6 @@ name = "dsh-terminal"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "dsh-agent",
  "dsh-cordis",
  "dsh-llm",
  "dsh-sandbox",
@@ -1769,10 +1823,14 @@ name = "dsh-util"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

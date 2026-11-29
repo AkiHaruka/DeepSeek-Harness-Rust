@@ -32,6 +32,7 @@ pub struct LlmError {
     pub status: Option<u16>,
     pub provider_retry_after_ms: Option<u64>,
     pub request_id: Option<ProviderRequestId>,
+    pub offload_images: Option<u32>,
 }
 
 impl LlmError {
@@ -42,6 +43,7 @@ impl LlmError {
             status: None,
             provider_retry_after_ms: None,
             request_id: None,
+            offload_images: None,
         }
     }
 
@@ -52,6 +54,7 @@ impl LlmError {
             status: failure.status,
             provider_retry_after_ms: failure.provider_retry_after_ms,
             request_id: failure.request_id.clone(),
+            offload_images: failure.offload_images,
         }
     }
 
@@ -62,7 +65,7 @@ impl LlmError {
             status: self.status,
             provider_retry_after_ms: self.provider_retry_after_ms,
             request_id: self.request_id.clone(),
-            offload_images: None,
+            offload_images: self.offload_images,
         }
     }
 

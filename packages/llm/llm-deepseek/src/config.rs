@@ -1,16 +1,25 @@
 //! DeepSeek configuration validation and request-local resolution.
 
+use std::collections::HashMap;
+
 use dsh_llm::{LlmError, ResolvedRetryPolicy, RetryMode, SystemPromptUpdate, ToolUpdate};
 use dsh_util::ReasoningEffortId;
 use serde::Deserialize;
 
 use crate::defaults::{
-    DEFAULT_CONTEXT_WINDOW, DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM,
-    DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM, DEFAULT_MAX_IMAGES_PER_REQUEST,
-    DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM,
+    DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM, DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM,
+    DEFAULT_MAX_IMAGES_PER_REQUEST, DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES,
+};
+use crate::file_store::{
+    DEFAULT_FILE_EXPIRY_SECONDS, DEFAULT_FILE_QUOTA_CLEANUP_BATCH,
+    DEFAULT_FILE_REFRESH_MARGIN_SECONDS, DEFAULT_FILE_UPLOAD_CONCURRENCY,
+    DEFAULT_FILE_UPLOAD_MAX_RETRIES, DEFAULT_FILE_UPLOAD_RETRY_DELAY_MS,
+    DEFAULT_FILES_API_TIMEOUT_MS, DEFAULT_MAX_REQUEST_FILES_BYTES,
 };
 use crate::types::{
-    DeepSeekCatalogModel, DeepSeekConnectionOptions, RequestDefaults, ThinkingMode,
+    DeepSeekCatalogModel, DeepSeekConnectionOptions, ImagePixelBudget, RequestDefaults,
+    ThinkingMode, DEFAULT_REQUEST_IMAGE_TARGET_BYTES,
 };
 
 pub const OFFICIAL_CONTEXT_WINDOW: u64 = 1_048_576;
@@ -26,6 +35,8 @@ pub fn default_models() -> Vec<DeepSeekCatalogModel> {
             input_modalities: vec!["text".into(), "image".into()],
             system_prompt_update: Some(SystemPromptUpdate::InHistory),
             tool_update: Some(ToolUpdate::AdditionOnly),
+            image_pixel_budget: None,
+            image_target_bytes: Some(DEFAULT_REQUEST_IMAGE_TARGET_BYTES),
         },
         DeepSeekCatalogModel {
             id: "deepseek-v4-pro".into(),
@@ -38,8 +49,163 @@ pub fn default_models() -> Vec<DeepSeekCatalogModel> {
             input_modalities: vec!["text".into()],
             system_prompt_update: None,
             tool_update: None,
+            image_pixel_budget: None,
+            image_target_bytes: None,
         },
     ]
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeepSeekModelOverride {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u32>,
+    pub input_modalities: Option<Vec<String>>,
+    pub system_prompt_update: Option<SystemPromptUpdate>,
+    pub tool_update: Option<ToolUpdate>,
+    pub image_pixel_budget: Option<ImagePixelBudget>,
+    pub image_target_bytes: Option<u64>,
+}
+
+impl DeepSeekModelOverride {
+    pub fn validate(&self, model_id: &str) -> Result<(), LlmError> {
+        if model_id.is_empty() {
+            return Err(invalid("llm-deepseek: modelOverrides keys must be non-empty"));
+        }
+        if self.context_window.is_some_and(|value| value == 0)
+            || self.max_tokens.is_some_and(|value| value == 0)
+        {
+            return Err(invalid(format!("llm-deepseek: modelOverrides.{model_id} limits must be positive")));
+        }
+        if let Some(modalities) = &self.input_modalities
+            && (modalities.is_empty() || modalities.iter().any(|value| value != "text" && value != "image"))
+        {
+            return Err(invalid(format!("llm-deepseek: modelOverrides.{model_id}.inputModalities must contain only text or image")));
+        }
+        if self.image_pixel_budget.is_some_and(|value| value == ImagePixelBudget::Pixels(0)) {
+            return Err(invalid(format!("llm-deepseek: modelOverrides.{model_id} imagePixelBudget must be \"low\" or a positive safe integer")));
+        }
+        if self.image_target_bytes.is_some_and(|value| value == 0 || value > 32 * 1024 * 1024) {
+            return Err(invalid(format!("llm-deepseek: modelOverrides.{model_id} imageTargetBytes must be a positive safe integer no greater than 32 MiB")));
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, model: &mut DeepSeekCatalogModel) -> Result<(), LlmError> {
+        if let Some(name) = &self.name { model.name = Some(name.clone()); }
+        if let Some(description) = &self.description { model.description = Some(description.clone()); }
+        if let Some(value) = self.context_window { model.context_window = Some(value); }
+        if let Some(value) = self.max_tokens { model.max_tokens = Some(value); }
+        if let Some(value) = &self.input_modalities { model.input_modalities = value.clone(); }
+        if let Some(value) = self.system_prompt_update { model.system_prompt_update = Some(value); }
+        if let Some(value) = self.tool_update { model.tool_update = Some(value); }
+        if let Some(value) = self.image_pixel_budget { model.image_pixel_budget = Some(value); }
+        if let Some(value) = self.image_target_bytes { model.image_target_bytes = Some(value); }
+        let has_image = model.input_modalities.iter().any(|value| value == "image");
+        if !has_image {
+            if self.image_pixel_budget.is_none() { model.image_pixel_budget = None; }
+            if self.image_target_bytes.is_none() { model.image_target_bytes = None; }
+        }
+        if !has_image && (model.image_pixel_budget.is_some() || model.image_target_bytes.is_some()) {
+            return Err(invalid(format!("llm-deepseek: text-only catalog model \"{}\" cannot declare image request limits", model.id)));
+        }
+        if has_image && model.image_target_bytes.is_none() {
+            model.image_target_bytes = Some(DEFAULT_REQUEST_IMAGE_TARGET_BYTES);
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_model_overrides(
+    models: &mut [DeepSeekCatalogModel],
+    overrides: &HashMap<String, DeepSeekModelOverride>,
+) -> Result<(), LlmError> {
+    for (id, override_value) in overrides {
+        override_value.validate(id)?;
+        if let Some(index) = models.iter().position(|model| model.id == *id) {
+            let mut candidate = models[index].clone();
+            override_value.apply(&mut candidate)?;
+            models[index] = candidate;
+        }
+    }
+    Ok(())
+}
+
+pub fn unknown_override_errors<'a>(
+    overrides: &HashMap<String, DeepSeekModelOverride>,
+    known_ids: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let known = known_ids.into_iter().collect::<std::collections::HashSet<_>>();
+    overrides.keys().filter(|id| !known.contains(id.as_str())).map(|id| {
+        format!("modelOverrides names \"{id}\", which neither the model listing nor the built-in catalog describes")
+    }).collect()
+}
+
+pub const ACCOUNT_CONFIG_VOLATILE_PATHS: &[&str] = &[
+    "baseURL", "thinking", "reasoningEffort", "maxTokens", "defaultContextWindow",
+    "streamIdleTimeoutMs", "maxRequestFilesBytes", "maxInlineRequestImageBytes",
+    "maxImagesPerRequest", "imageOffloadByteQuantum", "inlineImageOffloadByteQuantum",
+    "imageOffloadCountQuantum", "fileUploadConcurrency", "fileUploadMaxRetries",
+    "fileUploadRetryDelayMs", "filesApiTimeoutMs", "fileExpiresAfterSeconds",
+    "fileRefreshMarginSeconds", "fileQuotaCleanupBatch", "retryPolicy",
+    "modelsTimeoutMs", "modelsMaxAgeMs", "modelOverrides",
+];
+
+pub fn account_config_schema() -> serde_json::Value {
+    use crate::defaults::{
+        DEFAULT_FILE_UPLOAD_RETRY_DELAY_MS, DEFAULT_FILES_API_TIMEOUT_MS,
+        DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM, DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM,
+        DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM, DEFAULT_MAX_IMAGES_PER_REQUEST,
+        DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES, DEFAULT_MAX_TOKENS, DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    };
+    use crate::file_store::{
+        DEFAULT_FILE_EXPIRY_SECONDS, DEFAULT_FILE_QUOTA_CLEANUP_BATCH,
+        DEFAULT_FILE_REFRESH_MARGIN_SECONDS, DEFAULT_FILE_UPLOAD_CONCURRENCY,
+        DEFAULT_FILE_UPLOAD_MAX_RETRIES, DEFAULT_MAX_REQUEST_FILES_BYTES,
+    };
+    serde_json::json!({
+        "type": "object",
+        "dict": {
+            "baseURL": { "type": "string" },
+            "thinking": { "type": "string", "enum": ["enabled", "disabled"] },
+            "reasoningEffort": { "type": "string", "enum": ["off", "low", "high", "max"] },
+            "maxTokens": { "type": "number", "meta": { "default": DEFAULT_MAX_TOKENS } },
+            "defaultContextWindow": { "type": "number", "meta": { "default": DEFAULT_CONTEXT_WINDOW } },
+            "streamIdleTimeoutMs": { "type": "number", "meta": { "default": DEFAULT_STREAM_IDLE_TIMEOUT_MS } },
+            "maxRequestFilesBytes": { "type": "number", "meta": { "default": DEFAULT_MAX_REQUEST_FILES_BYTES } },
+            "maxInlineRequestImageBytes": { "type": "number", "meta": { "default": DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES } },
+            "maxImagesPerRequest": { "type": "number", "meta": { "default": DEFAULT_MAX_IMAGES_PER_REQUEST } },
+            "imageOffloadByteQuantum": { "type": "number", "meta": { "default": DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM } },
+            "inlineImageOffloadByteQuantum": { "type": "number", "meta": { "default": DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM } },
+            "imageOffloadCountQuantum": { "type": "number", "meta": { "default": DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM } },
+            "fileUploadConcurrency": { "type": "number", "meta": { "default": DEFAULT_FILE_UPLOAD_CONCURRENCY } },
+            "fileUploadMaxRetries": { "type": "number", "meta": { "default": DEFAULT_FILE_UPLOAD_MAX_RETRIES } },
+            "fileUploadRetryDelayMs": { "type": "number", "meta": { "default": DEFAULT_FILE_UPLOAD_RETRY_DELAY_MS } },
+            "filesApiTimeoutMs": { "type": "number", "meta": { "default": DEFAULT_FILES_API_TIMEOUT_MS } },
+            "fileExpiresAfterSeconds": { "type": "number", "meta": { "default": DEFAULT_FILE_EXPIRY_SECONDS } },
+            "fileRefreshMarginSeconds": { "type": "number", "meta": { "default": DEFAULT_FILE_REFRESH_MARGIN_SECONDS } },
+            "fileQuotaCleanupBatch": { "type": "number", "meta": { "default": DEFAULT_FILE_QUOTA_CLEANUP_BATCH } },
+            "retryPolicy": { "type": "object" },
+            "modelsTimeoutMs": { "type": "number", "meta": { "default": 5_000 } },
+            "modelsMaxAgeMs": { "type": "number", "meta": { "default": 600_000 } },
+            "modelOverrides": {
+                "type": "object", "meta": { "default": {} },
+                "dict": {
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "contextWindow": { "type": "number" },
+                    "maxTokens": { "type": "number" },
+                    "imagePixelBudget": { "type": "union", "list": [{ "type": "number" }, { "type": "const", "value": "low" }] },
+                    "imageTargetBytes": { "type": "number", "meta": { "min": 1, "max": 32 * 1024 * 1024 } },
+                    "inputModalities": { "type": "array", "items": { "type": "string", "enum": ["text", "image"] } },
+                    "systemPromptUpdate": { "type": "string", "const": "in-history" },
+                    "toolUpdate": { "type": "string", "enum": ["in-history", "addition-only"] }
+                }
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -198,8 +364,8 @@ pub fn resolve_adapter_options(
         validate_effort(effort)?;
     }
     let mut seen = std::collections::HashSet::new();
-    let models = models.unwrap_or_else(default_models);
-    for model in &models {
+    let mut models = models.unwrap_or_else(default_models);
+    for model in &mut models {
         if model.id.is_empty() || !seen.insert(model.id.clone()) {
             return Err(invalid(
                 "llm-deepseek: catalog model ids must be non-empty and distinct",
@@ -223,6 +389,19 @@ pub fn resolve_adapter_options(
                 "llm-deepseek: model \"{}\" has invalid input modalities",
                 model.id
             )));
+        }
+        let has_image = model.input_modalities.iter().any(|value| value == "image");
+        if !has_image && (model.image_pixel_budget.is_some() || model.image_target_bytes.is_some()) {
+            return Err(invalid(format!("llm-deepseek: text-only catalog model \"{}\" cannot declare image request limits", model.id)));
+        }
+        if model.image_pixel_budget.is_some_and(|value| value == ImagePixelBudget::Pixels(0)) {
+            return Err(invalid(format!("llm-deepseek: catalog model \"{}\" imagePixelBudget must be \"low\" or a positive safe integer", model.id)));
+        }
+        if model.image_target_bytes.is_some_and(|value| value == 0 || value > 32 * 1024 * 1024) {
+            return Err(invalid(format!("llm-deepseek: catalog model \"{}\" imageTargetBytes must be a positive safe integer no greater than 32 MiB", model.id)));
+        }
+        if has_image && model.image_target_bytes.is_none() {
+            model.image_target_bytes = Some(DEFAULT_REQUEST_IMAGE_TARGET_BYTES);
         }
     }
     let max_inline_request_image_bytes =
@@ -253,7 +432,16 @@ pub fn resolve_adapter_options(
         stream_idle_timeout_ms,
         retry_policy: resolve_retry_policy(retry_policy)?,
         max_inline_request_image_bytes,
+        max_request_files_bytes: DEFAULT_MAX_REQUEST_FILES_BYTES,
+        image_offload_byte_quantum: DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM,
         max_images_per_request,
+        file_expires_after_seconds: DEFAULT_FILE_EXPIRY_SECONDS,
+        file_refresh_margin_seconds: DEFAULT_FILE_REFRESH_MARGIN_SECONDS,
+        file_quota_cleanup_batch: DEFAULT_FILE_QUOTA_CLEANUP_BATCH,
+        file_upload_concurrency: DEFAULT_FILE_UPLOAD_CONCURRENCY,
+        file_upload_max_retries: DEFAULT_FILE_UPLOAD_MAX_RETRIES,
+        file_upload_retry_delay_ms: DEFAULT_FILE_UPLOAD_RETRY_DELAY_MS,
+        files_api_timeout_ms: DEFAULT_FILES_API_TIMEOUT_MS,
         inline_image_offload_byte_quantum,
         image_offload_count_quantum,
     })
@@ -262,6 +450,81 @@ pub fn resolve_adapter_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_schema_exposes_supported_fields_without_models() {
+        let schema = account_config_schema();
+        let fields = schema["dict"].as_object().unwrap();
+        assert!(!fields.contains_key("models"));
+        assert!(!fields.contains_key("apiKey"));
+        assert!(fields.contains_key("modelOverrides"));
+        assert!(fields.contains_key("modelsTimeoutMs"));
+        assert!(ACCOUNT_CONFIG_VOLATILE_PATHS.contains(&"modelOverrides"));
+        assert_eq!(fields["modelsTimeoutMs"]["meta"]["default"], 5_000);
+        assert_eq!(fields["modelsMaxAgeMs"]["meta"]["default"], 600_000);
+        let override_fields = fields["modelOverrides"]["dict"].as_object().unwrap();
+        assert!(override_fields.contains_key("imagePixelBudget"));
+        assert!(override_fields.contains_key("imageTargetBytes"));
+        assert!(override_fields["imagePixelBudget"].get("meta").is_none());
+    }
+
+    #[test]
+    fn image_overrides_project_and_text_only_drops_inherited_limits() {
+        let mut models = default_models();
+        let overrides = HashMap::from([(
+            "deepseek-flash".to_string(),
+            DeepSeekModelOverride {
+                image_pixel_budget: Some(ImagePixelBudget::Pixels(4096)),
+                image_target_bytes: Some(1024),
+                ..Default::default()
+            },
+        )]);
+        apply_model_overrides(&mut models, &overrides).unwrap();
+        assert_eq!(models[0].image_pixel_budget, Some(ImagePixelBudget::Pixels(4096)));
+        assert_eq!(models[0].image_target_bytes, Some(1024));
+        assert_eq!(serde_json::to_value(ImagePixelBudget::Low).unwrap(), "low");
+        assert_eq!(serde_json::from_value::<ImagePixelBudget>(serde_json::json!(4096)).unwrap(), ImagePixelBudget::Pixels(4096));
+        let overrides = HashMap::from([(
+            "deepseek-flash".to_string(),
+            DeepSeekModelOverride { input_modalities: Some(vec!["text".into()]), ..Default::default() },
+        )]);
+        apply_model_overrides(&mut models, &overrides).unwrap();
+        assert_eq!(models[0].image_pixel_budget, None);
+        assert_eq!(models[0].image_target_bytes, None);
+        let invalid = DeepSeekModelOverride { image_target_bytes: Some(32 * 1024 * 1024 + 1), ..Default::default() };
+        assert_eq!(invalid.validate("deepseek-flash").unwrap_err().code, "INVALID_CONFIG");
+    }
+
+    #[test]
+    fn unknown_override_diagnostic_matches_upstream() {
+        let overrides = HashMap::from([(
+            "missing-model".to_string(),
+            DeepSeekModelOverride::default(),
+        )]);
+        assert_eq!(unknown_override_errors(&overrides, ["deepseek-flash"]), vec![
+            "modelOverrides names \"missing-model\", which neither the model listing nor the built-in catalog describes"
+        ]);
+    }
+
+    #[test]
+    fn model_overrides_validate_and_project_supported_fields() {
+        let mut models = default_models();
+        let overrides = HashMap::from([(
+            "deepseek-flash".to_string(),
+            DeepSeekModelOverride {
+                name: Some("Account Flash".into()),
+                context_window: Some(123),
+                input_modalities: Some(vec!["text".into()]),
+                ..Default::default()
+            },
+        )]);
+        apply_model_overrides(&mut models, &overrides).unwrap();
+        assert_eq!(models[0].name.as_deref(), Some("Account Flash"));
+        assert_eq!(models[0].context_window, Some(123));
+        assert_eq!(models[0].input_modalities, vec!["text"]);
+        let invalid = DeepSeekModelOverride { input_modalities: Some(vec!["audio".into()]), ..Default::default() };
+        assert_eq!(invalid.validate("deepseek-flash").unwrap_err().code, "INVALID_CONFIG");
+    }
 
     #[test]
     fn defaults_use_high_thinking_and_official_catalog() {

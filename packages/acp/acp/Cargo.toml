@@ -27,4 +27,5 @@ uuid.workspace = true
 [dev-dependencies]
 dsh-agent-loop.workspace = true
 dsh-llm-deepseek.workspace = true
+dsh-session-projection.workspace = true
 dsh-system-prompt.workspace = true

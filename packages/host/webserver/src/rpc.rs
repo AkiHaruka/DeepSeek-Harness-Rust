@@ -21,7 +21,9 @@ pub struct ClientRequest {
 
 /// Translate generated Typert arguments into the input used by Rust controllers.
 pub(crate) fn controller_payload(payload: Value) -> Value {
-    let Value::Object(mut envelope) = payload else { return payload };
+    let Value::Object(mut envelope) = payload else {
+        return payload;
+    };
     if envelope.len() != 1 {
         return Value::Object(envelope);
     }
@@ -129,9 +131,8 @@ pub struct HttpEndpointContext {
     pub body: axum::body::Bytes,
 }
 
-pub type HttpEndpointHandlerFn = Arc<
-    dyn Fn(HttpEndpointContext) -> BoxFuture<'static, axum::response::Response> + Send + Sync,
->;
+pub type HttpEndpointHandlerFn =
+    Arc<dyn Fn(HttpEndpointContext) -> BoxFuture<'static, axum::response::Response> + Send + Sync>;
 
 #[derive(Debug)]
 pub struct StreamingHttpEndpointContext {
@@ -188,10 +189,10 @@ impl TypertGatewayService {
         });
         svc.register_builtin_events();
         ctx.provide_named("typertGateway", Arc::clone(&svc));
-        if let Some(ra) = ctx
-            .get_named("remoteAccess")
-            .and_then(|v| v.downcast::<crate::remote_access::RemoteAccessService>().ok())
-        {
+        if let Some(ra) = ctx.get_named("remoteAccess").and_then(|v| {
+            v.downcast::<crate::remote_access::RemoteAccessService>()
+                .ok()
+        }) {
             ra.bind_gateway(&svc);
         }
         svc
@@ -210,9 +211,7 @@ impl TypertGatewayService {
         self.register_stream("$events", move |_payload, out, cancel| {
             let mut rx = tx_ref.subscribe();
             Box::pin(async move {
-                let home = dsh_util::dsh_home_path(&[])
-                    .to_string_lossy()
-                    .into_owned();
+                let home = dsh_util::dsh_home_path(&[]).to_string_lossy().into_owned();
                 let ready = json!({
                     "type": "ready",
                     "clientId": dsh_util::random_uuid(),
@@ -244,6 +243,11 @@ impl TypertGatewayService {
         self.register_rpc("$events/result", |_payload| {
             Box::pin(async move { Ok(json!({ "accepted": true })) })
         });
+    }
+
+    /// Whether at least one remote event subscriber is currently connected.
+    pub fn has_live_clients(&self) -> bool {
+        self.events_tx.receiver_count() > 0
     }
 
     pub fn emit_remote_event(&self, event: &str, args: Value) {

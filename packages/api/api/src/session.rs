@@ -7,26 +7,26 @@ use dsh_agent::{
     AgentAssistantStreamEvent, AgentDefaultModelService, AgentErrorEvent, AgentRegistry,
     AgentStatus, AgentStatusEvent, AssistantStreamFrame, ModelSelection,
 };
-use dsh_context::{fold_session_todos, PlanModeController};
+use dsh_context::{PlanModeController, fold_session_todos};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_gateway::RpcFailure;
 use dsh_host::OpenInAppService;
-use dsh_llm::{create_user_message, ContentBlock, LlmRuntime, MessageSource};
-use dsh_sandbox::{lexical_normalize, WorkingDirectoryService};
+use dsh_llm::{ContentBlock, LlmRuntime, MessageSource, create_user_message};
+use dsh_sandbox::{WorkingDirectoryService, lexical_normalize};
 use dsh_session::{
     Session, SessionCreatedEvent, SessionEventData, SessionEventNotification, SessionHeader,
     SessionHeaderMeta, SessionStore,
 };
 use dsh_session_projection::{ProjectionChangeNotification, SessionProjectionRegistry};
 use dsh_storage::{SessionProjectionCacheService, StorageJsonService, WorkspaceRegistryService};
-use dsh_util::{random_uuid, SessionId, SessionSeq};
+use dsh_util::{SessionId, SessionSeq, random_uuid};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::{get_service, require_gateway, require_str};
 use crate::web_timeline::{BrowserStreams, log_end, log_page};
+use crate::{get_service, require_gateway, require_str};
 
 const SESSION_TITLES_DOMAIN: &str = "session-titles";
 
@@ -219,14 +219,13 @@ fn session_summary_json(
         .cloned()
         .or_else(|| default_model.map(|d| d.selection.clone()));
 
-    let (workspace_id, archived, pinned) = workspace_flags(
-        ctx,
-        session.id().as_str(),
-        session.header().cwd.as_deref(),
-    );
+    let (workspace_id, archived, pinned) =
+        workspace_flags(ctx, session.id().as_str(), session.header().cwd.as_deref());
 
     let todos = fold_session_todos(session);
-    let updated_at = session.seq().checked_sub(1)
+    let updated_at = session
+        .seq()
+        .checked_sub(1)
         .and_then(|seq| session.event_at(SessionSeq(seq)))
         .map_or(session.header().created_at, |event| event.time);
     json!({
@@ -289,7 +288,11 @@ fn cold_header_summary_json(
 
 fn load_titles(ctx: &Context) -> HashMap<String, String> {
     get_service::<StorageJsonService>(ctx, "storage")
-        .and_then(|s| s.read_domain::<SessionTitlesStore>(SESSION_TITLES_DOMAIN).ok().flatten())
+        .and_then(|s| {
+            s.read_domain::<SessionTitlesStore>(SESSION_TITLES_DOMAIN)
+                .ok()
+                .flatten()
+        })
         .map(|t| t.titles)
         .unwrap_or_default()
 }
@@ -344,11 +347,7 @@ impl Plugin for SessionControllerPlugin {
         "session-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             let state = Arc::new(SessionControllerState::default());
@@ -389,13 +388,11 @@ impl Plugin for SessionControllerPlugin {
                                 .filter(|s| !s.is_empty());
                             if let Some(ref sid) = sid_opt {
                                 if out.is_empty()
-                                    && let Some(store) = get_service::<SessionStore>(&ctx_ext, "sessions")
+                                    && let Some(store) =
+                                        get_service::<SessionStore>(&ctx_ext, "sessions")
                                     && let Some(sess) = store.get(&SessionId::new(sid))
-                                    && let (Some(ws_id), _, _) = workspace_flags(
-                                        &ctx_ext,
-                                        sid,
-                                        sess.header().cwd.as_deref(),
-                                    )
+                                    && let (Some(ws_id), _, _) =
+                                        workspace_flags(&ctx_ext, sid, sess.header().cwd.as_deref())
                                 {
                                     out.push(dsh_gateway::RemoteAccessResource::Workspace {
                                         id: ws_id,
@@ -442,7 +439,9 @@ impl Plugin for SessionControllerPlugin {
                         let rec = guard.entry(sid.clone()).or_default();
                         rec.completed_turn = ev.session.last_turn_number();
                         let view = rec.view(&sid);
-                        let _ = st_ev.status_tx.send(json!({ "type": "changed", "state": view }));
+                        let _ = st_ev
+                            .status_tx
+                            .send(json!({ "type": "changed", "state": view }));
                     }
                     if !has_central_remotes {
                         gw.emit_remote_event(
@@ -485,27 +484,30 @@ impl Plugin for SessionControllerPlugin {
                 let gw = Arc::clone(&gateway);
                 let tx = stream_tx.clone();
                 let st = Arc::clone(&state);
-                let d = ctx.on_emit("agent/assistant-stream", move |ev: &AgentAssistantStreamEvent| {
-                    let sid = ev.agent.id().as_str().to_string();
-                    let frame = serialize_stream_frame(&ev.frame);
-                    let browser_frame = st.browser_streams.record(
-                        &sid, &ev.frame, log_end(ev.agent.session()),
-                    );
-                    if !has_central_remotes {
-                        gw.emit_remote_event(
-                            "agent/assistant-stream",
-                            json!({
-                                "sessionId": sid,
-                                "frame": frame,
-                            }),
-                        );
-                    }
-                    let _ = tx.send(SessionStreamPayload::AssistantStream {
-                        session_id: sid,
-                        frame,
-                        browser_frame,
-                    });
-                });
+                let d = ctx.on_emit(
+                    "agent/assistant-stream",
+                    move |ev: &AgentAssistantStreamEvent| {
+                        let sid = ev.agent.id().as_str().to_string();
+                        let frame = serialize_stream_frame(&ev.frame);
+                        let browser_frame =
+                            st.browser_streams
+                                .record(&sid, &ev.frame, log_end(ev.agent.session()));
+                        if !has_central_remotes {
+                            gw.emit_remote_event(
+                                "agent/assistant-stream",
+                                json!({
+                                    "sessionId": sid,
+                                    "frame": frame,
+                                }),
+                            );
+                        }
+                        let _ = tx.send(SessionStreamPayload::AssistantStream {
+                            session_id: sid,
+                            frame,
+                            browser_frame,
+                        });
+                    },
+                );
                 ctx.fiber().add_disposer(d);
             }
             if !has_central_remotes {
@@ -532,12 +534,12 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     let st = Arc::clone(&st);
                     Box::pin(async move {
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
-                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
-                            &ctx_c,
-                            "remoteAccess",
-                        );
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
+                        let ra =
+                            get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
                         let titles = load_titles(&ctx_c);
                         let mut seen = HashSet::new();
                         let mut list = Vec::new();
@@ -576,12 +578,12 @@ impl Plugin for SessionControllerPlugin {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_lowercase();
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
-                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
-                            &ctx_c,
-                            "remoteAccess",
-                        );
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
+                        let ra =
+                            get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
                         let titles = load_titles(&ctx_c);
                         let mut seen = HashSet::new();
                         let mut all = Vec::new();
@@ -608,10 +610,24 @@ impl Plugin for SessionControllerPlugin {
                                 if query.is_empty() {
                                     return true;
                                 }
-                                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
-                                let id = v.get("sessionId").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
-                                let cwd = v.get("cwd").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
-                                title.contains(&query) || id.contains(&query) || cwd.contains(&query)
+                                let title = v
+                                    .get("title")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let id = v
+                                    .get("sessionId")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let cwd = v
+                                    .get("cwd")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                title.contains(&query)
+                                    || id.contains(&query)
+                                    || cwd.contains(&query)
                             })
                             .collect();
                         Ok(json!({ "sessions": matches, "items": matches, "hasMore": false }))
@@ -627,8 +643,10 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     let st = Arc::clone(&st);
                     Box::pin(async move {
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let agents = get_service::<AgentRegistry>(&ctx_c, "agents");
                         let default_model =
                             get_service::<AgentDefaultModelService>(&ctx_c, "agentDefaultModel");
@@ -645,7 +663,9 @@ impl Plugin for SessionControllerPlugin {
                                 ));
                             }
                             Some(c.to_string())
-                        } else if let Some(ws_id) = params.get("workspaceId").and_then(|v| v.as_str()) {
+                        } else if let Some(ws_id) =
+                            params.get("workspaceId").and_then(|v| v.as_str())
+                        {
                             ws_reg.as_ref().and_then(|r| r.get(ws_id)).map(|w| w.path)
                         } else {
                             wd.map(|w| w.fallback_root().to_string_lossy().into_owned())
@@ -698,7 +718,9 @@ impl Plugin for SessionControllerPlugin {
                                 })
                         };
 
-                        st.selected_models.write().insert(sid.clone(), selection.clone());
+                        st.selected_models
+                            .write()
+                            .insert(sid.clone(), selection.clone());
                         if let Some(ref reg) = agents {
                             reg.create(Arc::clone(&session), selection)
                                 .await
@@ -708,7 +730,8 @@ impl Plugin for SessionControllerPlugin {
                         }
 
                         if let Some(title) = params.get("title").and_then(|v| v.as_str())
-                            && let Some(storage) = get_service::<StorageJsonService>(&ctx_c, "storage")
+                            && let Some(storage) =
+                                get_service::<StorageJsonService>(&ctx_c, "storage")
                         {
                             let _ = storage.modify_domain::<SessionTitlesStore, _, _>(
                                 SESSION_TITLES_DOMAIN,
@@ -778,8 +801,10 @@ impl Plugin for SessionControllerPlugin {
                     let st = Arc::clone(&st);
                     Box::pin(async move {
                         let sid = SessionId::new(require_str(&params, "sessionId")?);
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let source = resolve_session(&store, &sid).await?;
                         let mut seed = source.snapshot_events();
                         if let Some(upto) = params.get("seq").and_then(|v| v.as_u64()) {
@@ -876,12 +901,14 @@ impl Plugin for SessionControllerPlugin {
                         let sid_str = require_str(&params, "sessionId")?;
                         let sid = SessionId::new(sid_str.clone());
                         let mut blocks: Vec<ContentBlock> = Vec::new();
-                        if let Some(parts_val) = params.get("content").or_else(|| params.get("parts")).and_then(|v| v.as_array())
-                            && let Some(uploads) =
-                                get_service::<dsh_attachment::FileUploadService>(
-                                    &ctx_c,
-                                    "fileUploads",
-                                )
+                        if let Some(parts_val) = params
+                            .get("content")
+                            .or_else(|| params.get("parts"))
+                            .and_then(|v| v.as_array())
+                            && let Some(uploads) = get_service::<dsh_attachment::FileUploadService>(
+                                &ctx_c,
+                                "fileUploads",
+                            )
                         {
                             blocks = uploads
                                 .admit_prompt_parts(&sid, parts_val)
@@ -892,8 +919,10 @@ impl Plugin for SessionControllerPlugin {
                             blocks.push(ContentBlock::Text { text: prompt });
                         }
 
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let agents = get_service::<AgentRegistry>(&ctx_c, "agents")
                             .ok_or_else(|| RpcFailure::new("unavailable", "agents not mounted"))?;
 
@@ -918,26 +947,26 @@ impl Plugin for SessionControllerPlugin {
                                         model: "deepseek-flash".to_string(),
                                         reasoning_effort: None,
                                     });
-                                agents
-                                    .create(session, selection)
-                                    .await
-                                    .map_err(|e| {
-                                        RpcFailure::new("agent_create_failed", e.to_string())
-                                    })?
+                                agents.create(session, selection).await.map_err(|e| {
+                                    RpcFailure::new("agent_create_failed", e.to_string())
+                                })?
                             }
                         };
 
-                        let time_zone = params.get("clientTimeZone").and_then(Value::as_str)
+                        let time_zone = params
+                            .get("clientTimeZone")
+                            .and_then(Value::as_str)
                             .map(str::to_owned);
-                        let source = if let Some(id) = params.get("requestId").and_then(Value::as_str) {
-                            let mut source = json!({ "kind": "user", "rpcId": id });
-                            if let Some(zone) = time_zone {
-                                source["clientTimeZone"] = json!(zone);
-                            }
-                            MessageSource::Other(source)
-                        } else {
-                            MessageSource::user_in_time_zone(time_zone)
-                        };
+                        let source =
+                            if let Some(id) = params.get("requestId").and_then(Value::as_str) {
+                                let mut source = json!({ "kind": "user", "rpcId": id });
+                                if let Some(zone) = time_zone {
+                                    source["clientTimeZone"] = json!(zone);
+                                }
+                                MessageSource::Other(source)
+                            } else {
+                                MessageSource::user_in_time_zone(time_zone)
+                            };
                         let msg = create_user_message(blocks, source);
                         let target = params
                             .get("target")
@@ -993,8 +1022,10 @@ impl Plugin for SessionControllerPlugin {
                     let st = Arc::clone(&st);
                     Box::pin(async move {
                         let sid = SessionId::new(require_str(&params, "sessionId")?);
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let session = resolve_session(&store, &sid).await?;
                         let titles = load_titles(&ctx_c);
                         Ok(session_summary_json(&session, &st, &ctx_c, &titles))
@@ -1010,8 +1041,10 @@ impl Plugin for SessionControllerPlugin {
                     Box::pin(async move {
                         let sid = SessionId::new(require_str(&params, "sessionId")?);
                         let after_seq = params.get("afterSeq").and_then(|v| v.as_u64());
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let session = resolve_session(&store, &sid).await?;
                         let events: Vec<_> = session
                             .snapshot_events()
@@ -1041,8 +1074,10 @@ impl Plugin for SessionControllerPlugin {
                         if let Some(p) = cache.and_then(|c| c.get(sid.as_str())) {
                             return Ok(serde_json::to_value(p).unwrap_or(Value::Null));
                         }
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let session = resolve_session(&store, &sid).await?;
                         let titles = load_titles(&ctx_c);
                         Ok(json!({
@@ -1187,8 +1222,9 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let id = SessionId::new(crate::web_timeline::session_id(&params)?);
-                        let store = ctx_c.get::<SessionStore>()
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store = ctx_c.get::<SessionStore>().ok_or_else(|| {
+                            RpcFailure::new("unavailable", "sessions not mounted")
+                        })?;
                         let session = resolve_session(&store, &id).await?;
                         let (records, has_more) = log_page(&session.snapshot_events(), &params);
                         Ok(json!({ "records": records, "hasMore": has_more }))
@@ -1203,13 +1239,11 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let id = require_str(&params, "id")?;
-                        let store = get_service::<dsh_attachment::AttachmentStore>(
-                            &ctx_c,
-                            "attachments",
-                        )
-                        .ok_or_else(|| {
-                            RpcFailure::new("unavailable", "attachments not mounted")
-                        })?;
+                        let store =
+                            get_service::<dsh_attachment::AttachmentStore>(&ctx_c, "attachments")
+                                .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "attachments not mounted")
+                            })?;
                         let mime = params
                             .get("mimeType")
                             .and_then(|v| v.as_str())
@@ -1238,9 +1272,7 @@ impl Plugin for SessionControllerPlugin {
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                RpcFailure::new("invalid_params", "missing questionId")
-                            })?
+                            .ok_or_else(|| RpcFailure::new("invalid_params", "missing questionId"))?
                             .to_string();
                         let answers: Vec<dsh_interaction::UserQuestionAnswer> =
                             if let Some(arr) = params.get("answers") {
@@ -1272,16 +1304,14 @@ impl Plugin for SessionControllerPlugin {
                 gateway.register_stream("session/control", move |_params, out_tx, cancel| {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
-                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
-                            &ctx_c,
-                            "remoteAccess",
-                        );
-                        let proj_reg = get_service::<SessionProjectionRegistry>(
-                            &ctx_c,
-                            "sessionProjections",
-                        );
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
+                        let ra =
+                            get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
+                        let proj_reg =
+                            get_service::<SessionProjectionRegistry>(&ctx_c, "sessionProjections");
                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
                         let ra_c = ra.clone();
                         let disposer = ctx_c.on_emit(
@@ -1362,10 +1392,8 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     let st = Arc::clone(&st);
                     Box::pin(async move {
-                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
-                            &ctx_c,
-                            "remoteAccess",
-                        );
+                        let ra =
+                            get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
                         let mut rx = st.status_tx.subscribe();
                         let items: Vec<Value> = st
                             .read_statuses
@@ -1419,9 +1447,7 @@ impl Plugin for SessionControllerPlugin {
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                RpcFailure::new("invalid_params", "missing sessionId")
-                            })?
+                            .ok_or_else(|| RpcFailure::new("invalid_params", "missing sessionId"))?
                             .to_string();
                         let action = params
                             .get("action")
@@ -1490,9 +1516,10 @@ impl Plugin for SessionControllerPlugin {
                                     "A non-empty file path is required",
                                 )
                             })?;
-                        let root = get_service::<WorkingDirectoryService>(&ctx_c, "workingDirectory")
-                            .map(|w| w.fallback_root())
-                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                        let root =
+                            get_service::<WorkingDirectoryService>(&ctx_c, "workingDirectory")
+                                .map(|w| w.fallback_root())
+                                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                         let norm = lexical_normalize(Path::new(raw_path));
                         if norm.as_os_str().is_empty() || !norm.exists() {
                             return Err(RpcFailure::new(
@@ -1538,8 +1565,10 @@ impl Plugin for SessionControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let sid = SessionId::new(require_str(&params, "sessionId")?);
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
                         let _ = resolve_session(&store, &sid).await?;
                         Ok(json!({ "sessionId": sid.as_str(), "queue": [] }))
                     })
@@ -1778,12 +1807,12 @@ impl Plugin for SessionControllerPlugin {
                             .unwrap_or("")
                             .trim()
                             .to_lowercase();
-                        let store = get_service::<SessionStore>(&ctx_c, "sessions")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "sessions not mounted"))?;
-                        let ra = get_service::<dsh_gateway::RemoteAccessService>(
-                            &ctx_c,
-                            "remoteAccess",
-                        );
+                        let store =
+                            get_service::<SessionStore>(&ctx_c, "sessions").ok_or_else(|| {
+                                RpcFailure::new("unavailable", "sessions not mounted")
+                            })?;
+                        let ra =
+                            get_service::<dsh_gateway::RemoteAccessService>(&ctx_c, "remoteAccess");
                         let titles = load_titles(&ctx_c);
                         let mut seen = HashSet::new();
                         let mut items = Vec::new();
@@ -1834,10 +1863,7 @@ impl Plugin for SessionControllerPlugin {
     }
 }
 
-fn session_summary_allowed(
-    ra: Option<&dsh_gateway::RemoteAccessService>,
-    summary: &Value,
-) -> bool {
+fn session_summary_allowed(ra: Option<&dsh_gateway::RemoteAccessService>, summary: &Value) -> bool {
     let Some(ra) = ra else {
         return true;
     };

@@ -1315,13 +1315,13 @@ mod tests {
     async fn sdk_stdio_roundtrip_with_commands_presets_and_reverse_approval() {
         let ctx = Context::root();
         LlmRuntime::new(ctx.clone());
-        LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
         DeepSeekApiKeyPlugin
             .apply(&ctx, json!({ "apiKey": "test" }))
             .await
             .unwrap();
         SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
         SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
         AgentPlugin.apply(&ctx, Value::Null).await.unwrap();
         SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
@@ -1478,13 +1478,13 @@ mod tests {
     async fn sdk_activation_schedule_waterfall_query_completed_and_shutdown() {
         let ctx = Context::root();
         LlmRuntime::new(ctx.clone());
-        LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
         DeepSeekApiKeyPlugin
             .apply(&ctx, json!({ "apiKey": "test" }))
             .await
             .unwrap();
         SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
         SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        LlmRetryPlugin.apply(&ctx, Value::Null).await.unwrap();
         AgentPlugin.apply(&ctx, Value::Null).await.unwrap();
         SystemPromptPlugin.apply(&ctx, Value::Null).await.unwrap();
         ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();

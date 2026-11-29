@@ -182,7 +182,11 @@ fn is_context_window_exceeded(detail: &str) -> bool {
                 if !verb_matches {
                     continue;
                 }
-                for token in tokens.iter().take(tokens.len().min(verb + 11)).skip(verb + 1) {
+                for token in tokens
+                    .iter()
+                    .take(tokens.len().min(verb + 11))
+                    .skip(verb + 1)
+                {
                     if *token == "context" {
                         return true;
                     }
@@ -224,7 +228,7 @@ fn parse_http_date(value: &str) -> Option<u64> {
     u64::try_from(seconds).ok()
 }
 
-fn parse_rfc1123_date(value: &str) -> Option<u64> {
+pub(crate) fn parse_rfc1123_date(value: &str) -> Option<u64> {
     let mut parts = value.split_whitespace();
     let _weekday = parts.next()?;
     let day: i64 = parts.next()?.parse().ok()?;
@@ -346,6 +350,7 @@ pub fn provider_error(raw: &Value, status: Option<u16>, headers: Option<&HeaderM
             status: Some(status),
             provider_retry_after_ms: retry_after_ms(headers),
             request_id: headers.and_then(request_id),
+            offload_images: None,
         };
     } else {
         "SERVER"
@@ -356,6 +361,7 @@ pub fn provider_error(raw: &Value, status: Option<u16>, headers: Option<&HeaderM
         status,
         provider_retry_after_ms: retry_after_ms(headers),
         request_id: headers.and_then(request_id),
+        offload_images: None,
     }
 }
 

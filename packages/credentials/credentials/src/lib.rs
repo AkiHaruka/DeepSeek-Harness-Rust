@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_util::atomic_write::atomic_write_bytes;
+use dsh_util::atomic_write::{DEFAULT_LOCK_WAIT_MS, atomic_write_bytes, with_file_lock};
 use dsh_util::resolve_dsh_home;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+mod yaml_patch;
 
 /// The only document layout the JS harness (`@deepseek-ai/dsh-credentials-local`)
 /// accepts. It rejects any root without `version` — even one already shaped as
@@ -31,6 +33,8 @@ struct CredentialsFile {
     refs: BTreeMap<String, String>,
     #[serde(default)]
     records: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    ignored: BTreeMap<String, Value>,
 }
 
 impl Default for CredentialsFile {
@@ -39,6 +43,7 @@ impl Default for CredentialsFile {
             version: DOCUMENT_VERSION,
             refs: BTreeMap::new(),
             records: BTreeMap::new(),
+            ignored: BTreeMap::new(),
         }
     }
 }
@@ -86,25 +91,38 @@ impl CredentialsService {
         serde_yaml_ng::from_str(&raw).unwrap_or_default()
     }
 
-    fn read_file_for_write(&self) -> anyhow::Result<CredentialsFile> {
+    /// The document exactly as it sits on disk, admitted by the same strict
+    /// parser the shared harness uses. `None` means the file is absent.
+    fn read_document_text(&self) -> anyhow::Result<Option<String>> {
         match std::fs::read_to_string(&self.file_path) {
-            Ok(raw) => serde_yaml_ng::from_str(&raw)
-                .map_err(|_| anyhow::anyhow!("credentials document is not valid YAML")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(CredentialsFile::default())
+            Ok(raw) => {
+                serde_yaml_ng::from_str::<CredentialsFile>(&raw)
+                    .map_err(|_| anyhow::anyhow!("credentials document is not valid YAML"))?;
+                Ok(Some(raw))
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 
-    fn write_file(&self, doc: &CredentialsFile) -> anyhow::Result<()> {
-        // A read of a document written by an older build (or by hand) may carry
-        // version 0 or a foreign value; the harness only reads version 1, so
-        // stamp it here rather than trusting whatever came off disk.
-        let mut out = doc.clone();
-        out.version = DOCUMENT_VERSION;
-        let yaml = serde_yaml_ng::to_string(&out)?;
-        atomic_write_bytes(&self.file_path, yaml.as_bytes())?;
+    fn with_document_lock<T>(
+        &self,
+        wait_ms: u64,
+        operation: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _guard = self.lock.lock();
+        with_file_lock(&self.file_path, wait_ms, || {
+            operation().map_err(std::io::Error::other)
+        })
+        .map_err(anyhow::Error::from)
+    }
+
+    /// Persist patched source bytes after admitting them with the shared parser.
+    /// A patch that would make the document unreadable never reaches disk.
+    fn write_document_text(&self, text: &str) -> anyhow::Result<()> {
+        serde_yaml_ng::from_str::<CredentialsFile>(text)
+            .map_err(|_| anyhow::anyhow!("credentials document patch is not valid YAML"))?;
+        atomic_write_bytes(&self.file_path, text.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -170,21 +188,28 @@ impl CredentialsService {
         if value.trim().is_empty() {
             anyhow::bail!("credential value cannot be empty");
         }
-        let _guard = self.lock.lock();
-        let mut doc = self.read_file_for_write()?;
-        doc.refs.insert(ref_name.to_string(), value.to_string());
-        self.write_file(&doc)
+        self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
+            let text = self.read_document_text()?;
+            let out = yaml_patch::render_ref(text.as_deref(), ref_name, Some(value))?;
+            self.write_document_text(&out)
+        })
     }
 
     pub fn unset_ref(&self, ref_name: &str) -> anyhow::Result<bool> {
         validate_ref_name(ref_name)?;
-        let _guard = self.lock.lock();
-        let mut doc = self.read_file_for_write()?;
-        let existed = doc.refs.remove(ref_name).is_some();
-        if existed {
-            self.write_file(&doc)?;
-        }
-        Ok(existed)
+        self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
+            let text = self.read_document_text()?;
+            let existed = text
+                .as_deref()
+                .and_then(|text| serde_yaml_ng::from_str::<CredentialsFile>(text).ok())
+                .is_some_and(|doc| doc.refs.contains_key(ref_name));
+            if !existed {
+                return Ok(false);
+            }
+            let out = yaml_patch::render_ref(text.as_deref(), ref_name, None)?;
+            self.write_document_text(&out)?;
+            Ok(true)
+        })
     }
 
     pub fn list_records(&self) -> Vec<Value> {
@@ -204,23 +229,30 @@ impl CredentialsService {
     pub fn write_record(&self, key: &str, value: Value) -> anyhow::Result<()> {
         validate_record_key(key)?;
         validate_record_value(key, &value)?;
-        let _guard = self.lock.lock();
-        let mut doc = self.read_file_for_write()?;
-        doc.records.insert(key.to_string(), value);
-        self.write_file(&doc)
+        self.with_document_lock(30_000, || {
+            let text = self.read_document_text()?;
+            let out = yaml_patch::render_record(text.as_deref(), key, Some(&value))?;
+            self.write_document_text(&out)
+        })
     }
 
     /// Drop a record outright. Clearing a record must not leave `null` behind:
     /// the harness reads `records` strictly and rejects a non-mapping value.
     pub fn remove_record(&self, key: &str) -> anyhow::Result<bool> {
         validate_record_key(key)?;
-        let _guard = self.lock.lock();
-        let mut doc = self.read_file_for_write()?;
-        let existed = doc.records.remove(key).is_some();
-        if existed {
-            self.write_file(&doc)?;
-        }
-        Ok(existed)
+        self.with_document_lock(30_000, || {
+            let text = self.read_document_text()?;
+            let existed = text
+                .as_deref()
+                .and_then(|text| serde_yaml_ng::from_str::<CredentialsFile>(text).ok())
+                .is_some_and(|doc| doc.records.contains_key(key));
+            if !existed {
+                return Ok(false);
+            }
+            let out = yaml_patch::render_record(text.as_deref(), key, None)?;
+            self.write_document_text(&out)?;
+            Ok(true)
+        })
     }
 
     /// Expand `${credential:VAR_NAME}` placeholders in a string.
@@ -527,6 +559,51 @@ mod tests {
         assert!(!text.contains("null"));
         let doc: CredentialsFile = serde_yaml_ng::from_str(&text).unwrap();
         assert!(doc.records.is_empty());
+    }
+
+    #[test]
+    fn writes_preserve_unknown_top_level_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        std::fs::write(
+            &path,
+            "version: 1\nrefs:\n  EXISTING: keep\nforeignTool:\n  enabled: true\n",
+        )
+        .unwrap();
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+        creds.set_ref("ADDED", "value").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("foreignTool:"));
+        assert!(text.contains("enabled: true"));
+        assert!(text.contains("EXISTING: keep"));
+    }
+
+    #[test]
+    fn service_writes_preserve_comments_and_external_edits_take_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        let original = "version: 1\n# managed by hand\nrefs:\n  # keep this note\n  EXISTING: old\n\nrecords:\n  scope/one:\n    kind: grant\n    payload:\n      v: 1\n";
+        std::fs::write(&path, original).unwrap();
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+        creds.set_ref("ADDED", "value").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# managed by hand"));
+        assert!(text.contains("# keep this note"));
+        assert!(text.contains("EXISTING: old"));
+        assert!(text.contains("ADDED: value"));
+        assert!(text.contains("scope/one:"));
+
+        // The reader has no cached snapshot: an external edit is visible at once.
+        std::fs::write(&path, "version: 1\nrefs:\n  EXTERNAL: outside\n").unwrap();
+        assert_eq!(
+            creds.resolve("EXTERNAL").map(|resolved| resolved.value),
+            Some("outside".to_string())
+        );
+        assert!(creds.resolve("EXISTING").is_none());
     }
 
     #[test]

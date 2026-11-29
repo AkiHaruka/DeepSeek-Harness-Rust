@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dsh_cordis::{BoxFuture, Context, Plugin};
+use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
 use dsh_util::dsh_home_path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,6 +30,15 @@ pub struct ManagedPatchRow {
     pub disabled: bool,
 }
 
+/// Loader-owned metadata retained for exact Config inspection.
+#[derive(Debug, Clone)]
+pub struct ConfigEntryMetadata {
+    pub native: Option<Value>,
+    pub status: String,
+    pub package_dir: Option<String>,
+    pub volatile_paths: Vec<String>,
+}
+
 /// One mounted plugin entry and its Settings metadata.
 #[derive(Debug, Clone)]
 pub struct ConfigEntry {
@@ -37,8 +46,22 @@ pub struct ConfigEntry {
     pub name: Option<String>,
     pub config: Value,
     pub schema: Option<Value>,
+    pub native: Option<Value>,
+    pub status: String,
+    pub package_dir: Option<String>,
+    pub tree: Option<String>,
     pub volatile_paths: Vec<String>,
     pub order: u64,
+}
+
+/// Applies one persisted entry config to an already-mounted provider.
+pub trait ConfigLiveApply: Send + Sync + 'static {
+    fn apply(&self, config: &Value) -> anyhow::Result<()>;
+}
+
+struct LiveApplyRegistration {
+    handler: Arc<dyn ConfigLiveApply>,
+    token: Arc<()>,
 }
 
 /// Serialized atomic writer for `$DSH_HOME/profiles/<profile>/cordis.patch.yml` (or explicit `patchPath`).
@@ -46,6 +69,7 @@ pub struct ConfigEditorService {
     patch_path: PathBuf,
     io_lock: Mutex<()>,
     entries: Mutex<BTreeMap<String, ConfigEntry>>,
+    live_apply: Arc<Mutex<BTreeMap<String, LiveApplyRegistration>>>,
     next_order: AtomicU64,
 }
 
@@ -55,6 +79,7 @@ impl ConfigEditorService {
             patch_path,
             io_lock: Mutex::new(()),
             entries: Mutex::new(BTreeMap::new()),
+            live_apply: Arc::new(Mutex::new(BTreeMap::new())),
             next_order: AtomicU64::new(0),
         }
     }
@@ -76,6 +101,33 @@ impl ConfigEditorService {
         schema: Option<Value>,
         volatile_paths: &[&str],
     ) {
+        let status = if schema.is_some() { "schema" } else { "absent" }.to_string();
+        self.record_entry_with_metadata(
+            id,
+            name,
+            config,
+            schema,
+            ConfigEntryMetadata {
+                native: None,
+                status,
+                package_dir: None,
+                volatile_paths: volatile_paths
+                    .iter()
+                    .map(|path| (*path).to_string())
+                    .collect(),
+            },
+        );
+    }
+
+    /// Record Loader-owned status, native Config graph, and package directory.
+    pub fn record_entry_with_metadata(
+        &self,
+        id: String,
+        name: Option<String>,
+        config: Value,
+        schema: Option<Value>,
+        metadata: ConfigEntryMetadata,
+    ) {
         let order = self.next_order.fetch_add(1, Ordering::Relaxed);
         self.entries
             .lock()
@@ -87,10 +139,42 @@ impl ConfigEditorService {
                     name,
                     config,
                     schema,
-                    volatile_paths: volatile_paths
-                        .iter()
-                        .map(|path| (*path).to_string())
-                        .collect(),
+                    native: metadata.native,
+                    status: metadata.status,
+                    package_dir: metadata.package_dir,
+                    tree: None,
+                    volatile_paths: metadata.volatile_paths,
+                    order,
+                },
+            );
+    }
+
+    /// Record a disabled, tree, or unsupported Loader declaration without mounting it.
+    pub fn record_declared_entry(
+        &self,
+        id: String,
+        name: Option<String>,
+        config: Value,
+        status: String,
+        tree: Option<String>,
+        package_dir: Option<String>,
+    ) {
+        let order = self.next_order.fetch_add(1, Ordering::Relaxed);
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.clone(),
+                ConfigEntry {
+                    id,
+                    name,
+                    config,
+                    schema: None,
+                    native: None,
+                    status,
+                    package_dir,
+                    tree,
+                    volatile_paths: Vec::new(),
                     order,
                 },
             );
@@ -116,6 +200,40 @@ impl ConfigEditorService {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
+    }
+
+    /// Register the live-apply owner for one mounted entry.
+    pub fn register_live_apply(&self, id: &str, handler: Arc<dyn ConfigLiveApply>) -> Disposer {
+        let token = Arc::new(());
+        self.live_apply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id.to_string(),
+                LiveApplyRegistration {
+                    handler,
+                    token: Arc::clone(&token),
+                },
+            );
+        let live_apply = self.live_apply.clone();
+        let id = id.to_string();
+        Disposer::new(move || {
+            let mut registrations = live_apply.lock().unwrap_or_else(|e| e.into_inner());
+            if registrations
+                .get(&id)
+                .is_some_and(|registration| Arc::ptr_eq(&registration.token, &token))
+            {
+                registrations.remove(&id);
+            }
+        })
+    }
+
+    /// Whether this entry has a real mounted live-apply owner.
+    pub fn has_live_apply(&self, id: &str) -> bool {
+        self.live_apply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
     }
 
     /// Read the current user-authored config object for one entry.
@@ -147,7 +265,13 @@ impl ConfigEditorService {
         config: Map<String, Value>,
     ) -> anyhow::Result<bool> {
         let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before_existed = self.patch_path.exists();
         let mut seq = self.read_raw_sequence_unlocked()?;
+        let before_seq = seq.clone();
+        let previous_config = self
+            .entry(id)
+            .map(|entry| entry.config)
+            .unwrap_or(Value::Null);
         let yaml_config = serde_yaml_ng::to_value(Value::Object(config.clone()))?;
         let changed = if let Some(idx) = Self::find_last_override_idx(&seq, id, expected_name)
             && let Some(map) = seq[idx].as_mapping_mut()
@@ -179,7 +303,33 @@ impl ConfigEditorService {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_mut(id)
             {
-                entry.config = Value::Object(config);
+                entry.config = Value::Object(config.clone());
+            }
+            let handler = self
+                .live_apply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(id)
+                .map(|registration| Arc::clone(&registration.handler));
+            if let Some(handler) = handler {
+                let next = Value::Object(config);
+                if let Err(error) = handler.apply(&next) {
+                    if before_existed {
+                        let _ = self.write_raw_sequence_atomic_unlocked(&before_seq);
+                    } else {
+                        let _ = std::fs::remove_file(&self.patch_path);
+                    }
+                    if let Some(entry) = self
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(id)
+                    {
+                        entry.config = previous_config.clone();
+                    }
+                    let _ = handler.apply(&previous_config);
+                    return Err(error);
+                }
             }
         }
         Ok(changed)
@@ -453,5 +603,100 @@ pub fn patch_entry(id: &str, name: &str, disabled: bool) -> EntryOptions {
         group: false,
         config: Value::Null,
         children: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TestLiveApply {
+        value: Mutex<Value>,
+        fail: AtomicBool,
+    }
+
+    impl ConfigLiveApply for TestLiveApply {
+        fn apply(&self, config: &Value) -> anyhow::Result<()> {
+            if self.fail.load(Ordering::Acquire) {
+                anyhow::bail!("fixture live-apply failure");
+            }
+            *self.value.lock().unwrap_or_else(|e| e.into_inner()) = config.clone();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn live_apply_commits_and_rolls_back_patch_and_provider() {
+        let dir =
+            std::env::temp_dir().join(format!("dsh-settings-live-{}", dsh_util::random_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let editor = ConfigEditorService::new(dir.join("cordis.patch.yml"));
+        editor.record_entry(
+            "fixture".into(),
+            Some("@fixture/plugin".into()),
+            json!({ "value": "before" }),
+            Some(json!({ "type": "object" })),
+            &["value"],
+        );
+        let state = Arc::new(TestLiveApply {
+            value: Mutex::new(json!({ "value": "before" })),
+            fail: AtomicBool::new(false),
+        });
+        let _registration = editor.register_live_apply("fixture", state.clone());
+        assert!(editor.has_live_apply("fixture"));
+
+        assert!(
+            editor
+                .replace_entry_config(
+                    "fixture",
+                    Some("@fixture/plugin"),
+                    json!({ "value": "after" }).as_object().unwrap().clone()
+                )
+                .unwrap()
+        );
+        assert_eq!(*state.value.lock().unwrap(), json!({ "value": "after" }));
+        assert_eq!(
+            editor.user_config("fixture", Some("@fixture/plugin"))["value"],
+            "after"
+        );
+
+        state.fail.store(true, Ordering::Release);
+        let error = editor
+            .replace_entry_config(
+                "fixture",
+                Some("@fixture/plugin"),
+                json!({ "value": "bad" }).as_object().unwrap().clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture live-apply failure"));
+        assert_eq!(*state.value.lock().unwrap(), json!({ "value": "after" }));
+        assert_eq!(
+            editor.user_config("fixture", Some("@fixture/plugin"))["value"],
+            "after"
+        );
+        assert_eq!(
+            editor.entry("fixture").unwrap().config,
+            json!({ "value": "after" })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_live_apply_disposer_does_not_remove_replacement() {
+        let editor =
+            ConfigEditorService::new(std::env::temp_dir().join("unused-settings-live.yml"));
+        let first = Arc::new(TestLiveApply {
+            value: Mutex::new(Value::Null),
+            fail: AtomicBool::new(false),
+        });
+        let second = Arc::new(TestLiveApply {
+            value: Mutex::new(Value::Null),
+            fail: AtomicBool::new(false),
+        });
+        let old = editor.register_live_apply("fixture", first);
+        let _new = editor.register_live_apply("fixture", second);
+        old.dispose();
+        assert!(editor.has_live_apply("fixture"));
     }
 }

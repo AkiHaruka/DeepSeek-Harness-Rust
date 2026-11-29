@@ -5,6 +5,7 @@
 
 pub mod export;
 pub mod extract;
+pub mod render;
 pub mod service;
 pub mod tools;
 pub mod types;

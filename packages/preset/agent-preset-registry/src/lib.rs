@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use dsh_agent::{Agent, AgentRegistry, ModelSelection};
-use dsh_boot::{EntryOptions, PluginRegistry};
+use dsh_boot::{ConfigEditorService, ConfigLiveApply, EntryOptions, PluginRegistry};
 use dsh_commands::{CommandDefinition, CommandResult, CommandsService};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_scope::{ScopeHandle, ScopeKey, create_scope};
@@ -216,6 +216,19 @@ impl AgentPresetRegistry {
             .unwrap_or_else(|| self.default_id.read().clone())
     }
 
+    /// Apply a persisted config without rebuilding the registry or mounted preset scopes.
+    pub fn reload_config(&self, config: &Value) -> anyhow::Result<()> {
+        let config: AgentPresetRegistryConfig = serde_json::from_value(config.clone())?;
+        if let Some(id) = &config.selected_default
+            && !self.definitions.read().contains_key(id)
+        {
+            anyhow::bail!("unknown agent preset {id:?}");
+        }
+        *self.default_id.write() = config.default;
+        *self.selected_default.write() = config.selected_default;
+        Ok(())
+    }
+
     pub fn set_selected_default(&self, preset_id: Option<String>) -> anyhow::Result<()> {
         if let Some(ref id) = preset_id
             && !self.definitions.read().contains_key(id)
@@ -350,7 +363,11 @@ impl AgentPresetRegistry {
     }
 
     /// Switch preset while a session is blank (`agent-preset/selected`).
-    pub fn select_for_session(&self, session: &Arc<Session>, preset_id: &str) -> anyhow::Result<()> {
+    pub fn select_for_session(
+        &self,
+        session: &Arc<Session>,
+        preset_id: &str,
+    ) -> anyhow::Result<()> {
         if !self.definitions.read().contains_key(preset_id) {
             anyhow::bail!("unknown agent preset {preset_id:?}");
         }
@@ -625,6 +642,14 @@ pub fn builtin_preset_definitions() -> Vec<PresetDefinition> {
 
 pub struct AgentPresetRegistryPlugin;
 
+struct PresetLiveApply(Arc<AgentPresetRegistry>);
+
+impl ConfigLiveApply for PresetLiveApply {
+    fn apply(&self, config: &Value) -> anyhow::Result<()> {
+        self.0.reload_config(config)
+    }
+}
+
 impl Plugin for AgentPresetRegistryPlugin {
     fn name(&self) -> &'static str {
         "agent-preset-registry"
@@ -640,6 +665,14 @@ impl Plugin for AgentPresetRegistryPlugin {
         }))
     }
 
+    fn config_native(&self) -> Option<Value> {
+        self.config_schema()
+    }
+
+    fn package_dir(&self) -> Option<&'static str> {
+        Some(env!("CARGO_MANIFEST_DIR"))
+    }
+
     fn config_volatile_paths(&self) -> &'static [&'static str] {
         &["selectedDefault"]
     }
@@ -652,6 +685,14 @@ impl Plugin for AgentPresetRegistryPlugin {
                 serde_json::from_value(config)?
             };
             let reg = AgentPresetRegistry::new(ctx, cfg);
+            if let Some(editor) = ctx.get::<ConfigEditorService>() {
+                let registry = Arc::clone(&reg);
+                let disposer = editor.register_live_apply(
+                    "agent-preset-registry",
+                    Arc::new(PresetLiveApply(registry)),
+                );
+                ctx.fiber().add_disposer(disposer);
+            }
             // Eagerly mount configured built-in presets when a PluginRegistry is already attached.
             if ctx.get::<PluginRegistry>().is_some() {
                 for def in builtin_preset_definitions() {
@@ -731,7 +772,9 @@ impl Plugin for CommandPresetPlugin {
                                 return CommandResult::ok(list.join("\n"));
                             }
                             match reg.select_for_session(inv.agent.session(), arg) {
-                                Ok(()) => CommandResult::ok(format!("Selected agent preset {arg:?}.")),
+                                Ok(()) => {
+                                    CommandResult::ok(format!("Selected agent preset {arg:?}."))
+                                }
                                 Err(e) => CommandResult::err(e.to_string()),
                             }
                         })
@@ -846,10 +889,34 @@ mod tests {
 
         let alpha_ctx = reg.context_for_preset(Some("alpha"));
         let beta_ctx = reg.context_for_preset(Some("beta"));
-        assert!(alpha_ctx.get::<ToolsService>().unwrap().get("alpha_tool").is_some());
-        assert!(alpha_ctx.get::<ToolsService>().unwrap().get("beta_tool").is_none());
-        assert!(beta_ctx.get::<ToolsService>().unwrap().get("beta_tool").is_some());
-        assert!(beta_ctx.get::<ToolsService>().unwrap().get("alpha_tool").is_none());
+        assert!(
+            alpha_ctx
+                .get::<ToolsService>()
+                .unwrap()
+                .get("alpha_tool")
+                .is_some()
+        );
+        assert!(
+            alpha_ctx
+                .get::<ToolsService>()
+                .unwrap()
+                .get("beta_tool")
+                .is_none()
+        );
+        assert!(
+            beta_ctx
+                .get::<ToolsService>()
+                .unwrap()
+                .get("beta_tool")
+                .is_some()
+        );
+        assert!(
+            beta_ctx
+                .get::<ToolsService>()
+                .unwrap()
+                .get("alpha_tool")
+                .is_none()
+        );
 
         assert_eq!(
             beta_ctx
@@ -884,5 +951,20 @@ mod tests {
         assert!(reg.select_for_session(&sess, "alpha").is_err());
 
         let _ = CancellationToken::new();
+    }
+
+    #[test]
+    fn reload_config_updates_defaults_without_rebuilding_presets() {
+        let ctx = Context::root();
+        let registry = AgentPresetRegistry::new(&ctx, AgentPresetRegistryConfig::default());
+        registry
+            .reload_config(&json!({ "default": "standard", "selectedDefault": "standard" }))
+            .unwrap();
+        assert_eq!(registry.effective_default_id(), "standard");
+        let error = registry
+            .reload_config(&json!({ "default": "standard", "selectedDefault": "missing" }))
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown agent preset"));
+        assert_eq!(registry.effective_default_id(), "standard");
     }
 }

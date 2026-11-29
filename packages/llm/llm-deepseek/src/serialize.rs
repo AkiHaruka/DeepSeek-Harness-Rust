@@ -164,18 +164,22 @@ fn input_blocks(blocks: &[ContentBlock], images: &PreparedImages) -> Result<Vec<
                         "INVALID_REQUEST",
                     )
                 })?;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                let source = if let Some(file_id) = images.file_ids.get(&image_ref.attachment_id) {
+                    json!({ "type": "file", "file_id": file_id })
+                } else {
+                    json!({
+                        "type": "base64",
+                        "media_type": image.image_ref.media_type,
+                        "data": base64::engine::general_purpose::STANDARD.encode(&image.data),
+                    })
+                };
                 wire.push(json!({
                     "type": "text",
                     "text": request_image_handle_text(&image.image_ref, image.image_ref.width, image.image_ref.height),
                 }));
                 wire.push(json!({
                     "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": image.image_ref.media_type,
-                        "data": encoded,
-                    },
+                    "source": source,
                 }));
             }
             other => {
@@ -524,6 +528,7 @@ mod tests {
         PreparedImages {
             messages,
             images: Default::default(),
+            file_ids: Default::default(),
         }
     }
 

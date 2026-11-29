@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use dsh_boot::{ConfigEditorService, ConfigLiveApply};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_session::{Session, SessionEvent, SessionEventData, SessionHeader, SessionStore};
 use dsh_session_projection::{ProjectionDefinition, SessionProjectionRegistry};
@@ -116,9 +117,8 @@ pub struct WorkingDirectoryService {
 
 impl WorkingDirectoryService {
     pub fn new(ctx: &Context, fallback_root: Option<PathBuf>) -> Arc<Self> {
-        let root = fallback_root.unwrap_or_else(|| {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        });
+        let root = fallback_root
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let svc = Arc::new(Self {
             fallback_root: RwLock::new(root),
         });
@@ -365,9 +365,7 @@ impl SandboxPolicyService {
         });
         let mode = explicit_override
             .or(projected_mode)
-            .or_else(|| {
-                session.and_then(|s| self.session_overrides.read().get(s.id()).copied())
-            })
+            .or_else(|| session.and_then(|s| self.session_overrides.read().get(s.id()).copied()))
             .unwrap_or_else(|| *self.default_mode.read());
         let workspace_root = session
             .and_then(|s| s.header().cwd.as_deref())
@@ -436,24 +434,24 @@ pub fn check_write_access(
             reason: "current sandbox mode is read-only".into(),
         }),
         SandboxMode::WorkspaceWrite => {
-            let resolved_target = resolve_with_deepest_existing_ancestor(target).map_err(|e| {
-                SandboxDeniedError {
+            let resolved_target =
+                resolve_with_deepest_existing_ancestor(target).map_err(|e| SandboxDeniedError {
                     operation: "write",
                     path: target.to_path_buf(),
                     reason: format!("cannot resolve path: {e}"),
-                }
-            })?;
+                })?;
 
             // If the target itself already exists as a symlink, canonicalize it too so
             // symlink-in-workspace -> /outside/file is caught before truncating/writing.
             if let Ok(meta) = std::fs::symlink_metadata(target)
                 && meta.file_type().is_symlink()
             {
-                let link_target = std::fs::canonicalize(target).map_err(|e| SandboxDeniedError {
-                    operation: "write",
-                    path: target.to_path_buf(),
-                    reason: format!("cannot resolve symlink target: {e}"),
-                })?;
+                let link_target =
+                    std::fs::canonicalize(target).map_err(|e| SandboxDeniedError {
+                        operation: "write",
+                        path: target.to_path_buf(),
+                        reason: format!("cannot resolve symlink target: {e}"),
+                    })?;
                 if !is_under_any_allowed_root(&link_target, policy) {
                     return Err(SandboxDeniedError {
                         operation: "write",
@@ -722,7 +720,9 @@ impl UserApprovalService {
         source: Option<&str>,
     ) -> anyhow::Result<()> {
         if let Some(s) = session {
-            self.session_overrides.write().insert(s.id().clone(), policy);
+            self.session_overrides
+                .write()
+                .insert(s.id().clone(), policy);
             s.append(
                 SessionEventData::ApprovalPolicy {
                     policy: policy.as_str().to_string(),
@@ -902,7 +902,7 @@ pub struct PermissionPresetDefinition {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionPresetsConfig {
     #[serde(default)]
@@ -915,6 +915,7 @@ pub struct PermissionPresetsService {
     ctx: Context,
     presets: RwLock<Vec<PermissionPresetDefinition>>,
     default_preset: RwLock<Option<String>>,
+    raw_config: RwLock<Value>,
 }
 
 impl PermissionPresetsService {
@@ -923,6 +924,7 @@ impl PermissionPresetsService {
             let _ = proj.register(Arc::new(PermissionPresetProjection));
         }
 
+        let raw_config = serde_json::to_value(&config).unwrap_or(Value::Null);
         let mut list = default_permission_presets();
         for custom in config.presets {
             if let Some(slot) = list.iter_mut().find(|p| p.name == custom.name) {
@@ -936,9 +938,46 @@ impl PermissionPresetsService {
             ctx: ctx.clone(),
             presets: RwLock::new(list),
             default_preset: RwLock::new(config.default_preset),
+            raw_config: RwLock::new(raw_config),
         });
         ctx.provide_named("permissionPresets", Arc::clone(&svc));
         svc
+    }
+
+    /// Apply a persisted config and roll back in-memory state if policy application fails.
+    pub fn reload_config(&self, config: &Value) -> anyhow::Result<()> {
+        let config = parse_permission_presets_config(config.clone())?;
+        let raw = serde_json::to_value(&config).unwrap_or(Value::Null);
+        let mut list = default_permission_presets();
+        for custom in config.presets {
+            if let Some(slot) = list.iter_mut().find(|preset| preset.name == custom.name) {
+                *slot = custom;
+            } else {
+                list.push(custom);
+            }
+        }
+        if let Some(default) = &config.default_preset
+            && !list.iter().any(|preset| &preset.name == default)
+        {
+            anyhow::bail!("unknown permission preset {default:?}");
+        }
+        let previous_presets = self.presets.read().clone();
+        let previous_default = self.default_preset.read().clone();
+        let previous_raw = self.raw_config.read().clone();
+        *self.presets.write() = list;
+        *self.default_preset.write() = config.default_preset.clone();
+        *self.raw_config.write() = raw.clone();
+        self.ctx.provide_named("permission", Arc::new(raw));
+        if let Some(default) = config.default_preset
+            && let Err(error) = self.apply_preset(None, &default)
+        {
+            *self.presets.write() = previous_presets;
+            *self.default_preset.write() = previous_default;
+            *self.raw_config.write() = previous_raw.clone();
+            self.ctx.provide_named("permission", Arc::new(previous_raw));
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<PermissionPresetDefinition> {
@@ -1095,12 +1134,13 @@ impl Plugin for SandboxPolicyPlugin {
                     "sandbox:policy",
                     dsh_system_prompt::context_orders::SANDBOX_POLICY,
                     move |session_id| {
-                    let session = ctx_c
-                        .get::<SessionStore>()
-                        .and_then(|store| store.get(session_id));
-                    let policy = svc_c.resolve(session.as_deref(), None);
-                    Some(SandboxPolicyService::render_policy_context(&policy))
-                });
+                        let session = ctx_c
+                            .get::<SessionStore>()
+                            .and_then(|store| store.get(session_id));
+                        let policy = svc_c.resolve(session.as_deref(), None);
+                        Some(SandboxPolicyService::render_policy_context(&policy))
+                    },
+                );
             }
             Ok(())
         })
@@ -1122,6 +1162,59 @@ impl Plugin for UserApprovalPlugin {
             UserApprovalService::new(ctx, cfg);
             Ok(())
         })
+    }
+}
+
+fn parse_permission_presets_config(config: Value) -> anyhow::Result<PermissionPresetsConfig> {
+    if config.is_null() {
+        return Ok(PermissionPresetsConfig::default());
+    }
+    let mut parsed: PermissionPresetsConfig = match serde_json::from_value(config.clone()) {
+        Ok(parsed) => parsed,
+        Err(_error) if config.get("presets").and_then(Value::as_object).is_some() => {
+            PermissionPresetsConfig {
+                default_preset: config
+                    .get("defaultPreset")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                presets: Vec::new(),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if parsed.presets.is_empty()
+        && let Some(object) = config.get("presets").and_then(Value::as_object)
+    {
+        for (name, value) in object {
+            let mode = value
+                .get("mode")
+                .or_else(|| value.get("sandbox"))
+                .and_then(Value::as_str)
+                .unwrap_or("workspace-write");
+            let approval = value
+                .get("approval")
+                .and_then(Value::as_str)
+                .unwrap_or("ask");
+            parsed.presets.push(PermissionPresetDefinition {
+                name: name.clone(),
+                mode: SandboxMode::parse_str(mode)?,
+                approval: ApprovalPolicy::parse_str(approval)?,
+                description: value
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+    }
+    Ok(parsed)
+}
+
+struct PermissionLiveApply(Arc<PermissionPresetsService>);
+
+impl ConfigLiveApply for PermissionLiveApply {
+    fn apply(&self, config: &Value) -> anyhow::Result<()> {
+        self.0.reload_config(config)
     }
 }
 
@@ -1151,49 +1244,30 @@ impl Plugin for PermissionPresetsPlugin {
         }))
     }
 
+    fn config_native(&self) -> Option<Value> {
+        self.config_schema()
+    }
+
+    fn package_dir(&self) -> Option<&'static str> {
+        Some(env!("CARGO_MANIFEST_DIR"))
+    }
+
     fn config_volatile_paths(&self) -> &'static [&'static str] {
         &["defaultPreset", "presets"]
     }
     fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             ctx.provide_named("permission", Arc::new(config.clone()));
-            let cfg: PermissionPresetsConfig = if config.is_null() {
-                PermissionPresetsConfig::default()
-            } else {
-                let mut parsed: PermissionPresetsConfig =
-                    serde_json::from_value(config.clone()).unwrap_or_default();
-                if parsed.presets.is_empty()
-                    && let Some(obj) = config.get("presets").and_then(|v| v.as_object())
-                {
-                    for (name, val) in obj {
-                        let mode_str = val
-                            .get("mode")
-                            .or_else(|| val.get("sandbox"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("workspace-write");
-                        let app_str = val
-                            .get("approval")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("ask");
-                        if let (Ok(mode), Ok(approval)) =
-                            (SandboxMode::parse_str(mode_str), ApprovalPolicy::parse_str(app_str))
-                        {
-                            parsed.presets.push(PermissionPresetDefinition {
-                                name: name.clone(),
-                                mode,
-                                approval,
-                                description: val
-                                    .get("description")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            });
-                        }
-                    }
-                }
-                parsed
-            };
+            let cfg = parse_permission_presets_config(config.clone())?;
             let svc = PermissionPresetsService::new(ctx, cfg);
+            if let Some(editor) = ctx.get::<ConfigEditorService>() {
+                let service = Arc::clone(&svc);
+                let disposer = editor.register_live_apply(
+                    "permission-presets",
+                    Arc::new(PermissionLiveApply(service)),
+                );
+                ctx.fiber().add_disposer(disposer);
+            }
             if let Some(default_name) = svc.default_preset_name() {
                 let _ = svc.apply_preset(None, &default_name);
             }
@@ -1394,5 +1468,29 @@ mod tests {
             proj.state_of(&session, PROJECTION_PERMISSION_PRESET),
             Some(Value::String("bypassPermissions".into()))
         );
+    }
+
+    #[test]
+    fn reload_config_updates_permission_policy_and_rejects_unknown_default() {
+        let ctx = Context::root();
+        let policy = SandboxPolicyService::new(&ctx, SandboxPolicyConfig::default()).unwrap();
+        let approval = UserApprovalService::new(
+            &ctx,
+            UserApprovalConfig {
+                policy: ApprovalPolicy::Ask,
+            },
+        );
+        let presets = PermissionPresetsService::new(&ctx, PermissionPresetsConfig::default());
+        presets
+            .reload_config(&json!({ "defaultPreset": "read-only", "presets": [] }))
+            .unwrap();
+        assert_eq!(presets.default_preset_name().as_deref(), Some("read-only"));
+        assert_eq!(policy.resolve(None, None).mode, SandboxMode::ReadOnly);
+        let error = presets
+            .reload_config(&json!({ "defaultPreset": "missing", "presets": [] }))
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown permission preset"));
+        assert_eq!(presets.default_preset_name().as_deref(), Some("read-only"));
+        assert_eq!(approval.resolve_policy(None), ApprovalPolicy::Ask);
     }
 }

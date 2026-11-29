@@ -16,18 +16,21 @@ use dsh_cordis::{BoxFuture, Context, EventOptions, Plugin, ScopeId};
 use dsh_llm::{
     AssistantStreamAccumulator, BlockAssembler, ContentBlock, FinishReason, GenerateOptions,
     LlmCallConfig, LlmCallControls, LlmError, LlmFailure, LlmRuntime, MessageSource,
-    RequestMessage, ResolvedRetryPolicy, StreamChunk, UserMessage, create_developer_message,
-    create_system_message, create_user_message,
+    RequestMessage, StreamChunk, UserMessage, create_developer_message, create_system_message,
+    create_user_message,
 };
 use dsh_session::{
     AgentCancelCause, EpochHeader, InboxTargetKind, OpenTurnCloseCause, RequestContext,
     RequestHeaderReason, Session, SessionEventData, SurfaceOp, ToolCallRecovery, TurnEndReason,
 };
+
+mod retry;
 use dsh_system_prompt::{AssembleContext, PromptAssembly, SystemPromptService, ToolProviderResult};
 use dsh_tools::{ToolExecution, ToolsService};
 use dsh_util::{LlmAttemptId, SessionId, ToolCallId, now_millis};
 use futures::StreamExt;
 use parking_lot::Mutex;
+pub use retry::{LlmRetryPlugin, LlmRetryProjection};
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -265,7 +268,10 @@ impl ReactLoopAgent {
 
             let tools_svc = scoped_ctx.get::<ToolsService>();
             let executor = dsh_tools::get_tool_executor(&scoped_ctx);
-            let visible_tools = tools_svc.as_ref().map(|t| t.schemas()).unwrap_or_default();
+            let visible_tools = tools_svc
+                .as_ref()
+                .map(|tools| tools.schemas_for_session(self.session.id()))
+                .unwrap_or_default();
             let described_tools = executor.describe(&visible_tools);
             let mut step_abort_or_err: Option<TurnEndReason> = None;
             let prompt_assembly: Option<PromptAssembly> =
@@ -728,6 +734,18 @@ impl ReactLoopAgent {
                         if action == RequestErrorAction::Retry && !cancel.is_cancelled() {
                             continue;
                         }
+                        if cancel.is_cancelled() {
+                            let cause = self
+                                .state
+                                .lock()
+                                .cancel_cause
+                                .clone()
+                                .unwrap_or(AgentCancelCause::User);
+                            step_abort_or_err = Some(TurnEndReason::Aborted {
+                                reason: cause.into(),
+                            });
+                            break;
+                        }
                         self.emit_error(turn, step, err.message);
                         step_abort_or_err = Some(TurnEndReason::Error { error: failure });
                         break;
@@ -892,6 +910,18 @@ impl ReactLoopAgent {
                         .await;
                     if action == RequestErrorAction::Retry && !cancel.is_cancelled() {
                         continue;
+                    }
+                    if cancel.is_cancelled() {
+                        let cause = self
+                            .state
+                            .lock()
+                            .cancel_cause
+                            .clone()
+                            .unwrap_or(AgentCancelCause::User);
+                        step_abort_or_err = Some(TurnEndReason::Aborted {
+                            reason: cause.into(),
+                        });
+                        break;
                     }
                     self.emit_error(turn, step, err.message);
                     step_abort_or_err = Some(TurnEndReason::Error { error: failure });
@@ -1440,8 +1470,12 @@ impl Plugin for AgentLoopPlugin {
                 (ctx.get::<SystemPromptService>(), ctx.get::<ToolsService>())
             {
                 let executor = dsh_tools::get_tool_executor(ctx);
-                let provider = prompt.add_tool_provider(ctx, move |_| {
-                    let schemas = executor.describe(&tools.schemas());
+                let provider = prompt.add_tool_provider(ctx, move |context| {
+                    let schemas = context
+                        .session
+                        .as_ref()
+                        .map(|session| executor.describe(&tools.schemas_for_session(session.id())))
+                        .unwrap_or_else(|| executor.describe(&tools.schemas()));
                     ToolProviderResult {
                         known_names: Some(schemas.iter().map(|tool| tool.name.clone()).collect()),
                         schemas,
@@ -1478,75 +1512,6 @@ impl Plugin for AgentLoopPlugin {
             Ok(())
         })
     }
-}
-
-/// Retry middleware aligned with `@deepseek-ai/dsh-llm-retry`: intercepts
-/// `agent/request-error` for transient failures and sleeps with backoff.
-pub struct LlmRetryPlugin;
-
-impl Plugin for LlmRetryPlugin {
-    fn name(&self) -> &'static str {
-        "llm-retry"
-    }
-
-    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            ctx.on_waterfall::<AgentRequestErrorInput, RequestErrorAction, _>(
-                "agent/request-error",
-                EventOptions::default(),
-                |inp, next| {
-                    Box::pin(async move {
-                        let policy: ResolvedRetryPolicy =
-                            inp.retry_policy.clone().unwrap_or_default();
-                        if inp.attempt > policy.max_retries
-                            || !policy.allows(&inp.failure.code)
-                        {
-                            return next(inp).await;
-                        }
-                        let Some(delay_ms) = retry_delay_ms(
-                            &policy,
-                            inp.attempt,
-                            inp.failure.provider_retry_after_ms,
-                        ) else {
-                            return next(inp).await;
-                        };
-                        tokio::select! {
-                            _ = inp.cancel.cancelled() => RequestErrorAction::Terminal,
-                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => RequestErrorAction::Retry,
-                        }
-                    })
-                },
-            );
-            Ok(())
-        })
-    }
-}
-
-fn retry_delay_ms(
-    policy: &ResolvedRetryPolicy,
-    attempt: u32,
-    provider_delay_ms: Option<u64>,
-) -> Option<u64> {
-    let exponent = attempt.saturating_sub(1).min(10);
-    let local = policy
-        .base_delay_ms
-        .saturating_mul(1u64 << exponent)
-        .min(policy.max_delay_ms);
-    let base = match provider_delay_ms {
-        Some(delay) if delay > policy.max_delay_ms && policy.mode == dsh_llm::RetryMode::Normal => {
-            return None;
-        }
-        Some(delay) => delay.min(policy.max_delay_ms),
-        None => local,
-    };
-    if policy.jitter_ratio <= 0.0 || base == 0 {
-        return Some(base);
-    }
-    let seed =
-        now_millis() ^ (u64::from(attempt) << 32) ^ provider_delay_ms.unwrap_or(0);
-    let fraction = (seed % 1000) as f64 / 1000.0;
-    let jitter = (base as f64 * policy.jitter_ratio * fraction) as u64;
-    Some(base.saturating_add(jitter))
 }
 
 /// Semantic durability checkpoints for model requests, top-level tool dispatch,
@@ -1633,46 +1598,5 @@ impl Plugin for SessionCheckpointPolicyPlugin {
             ctx.fiber().add_disposer(d3);
             Ok(())
         })
-    }
-}
-
-#[cfg(test)]
-mod retry_tests {
-    use super::*;
-    use dsh_llm::RetryMode;
-
-    #[test]
-    fn normal_mode_stops_on_provider_delay_above_cap() {
-        let policy = ResolvedRetryPolicy {
-            jitter_ratio: 0.0,
-            ..ResolvedRetryPolicy::default()
-        };
-        assert_eq!(
-            retry_delay_ms(&policy, 1, Some(policy.max_delay_ms + 1)),
-            None
-        );
-        let always = ResolvedRetryPolicy {
-            mode: RetryMode::Always,
-            ..policy
-        };
-        assert_eq!(
-            retry_delay_ms(&always, 1, Some(always.max_delay_ms + 1)),
-            Some(always.max_delay_ms)
-        );
-    }
-
-    #[test]
-    fn policy_controls_retryable_codes() {
-        let policy = ResolvedRetryPolicy {
-            retryable_codes: vec!["CUSTOM".into()],
-            ..ResolvedRetryPolicy::default()
-        };
-        assert!(policy.allows("CUSTOM"));
-        assert!(!policy.allows("SERVER"));
-        let always = ResolvedRetryPolicy {
-            mode: RetryMode::Always,
-            ..policy
-        };
-        assert!(always.allows("SERVER"));
     }
 }

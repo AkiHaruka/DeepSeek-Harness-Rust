@@ -1,0 +1,31 @@
+[package]
+name = "dsh-cordis-host-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dsh-agent.workspace = true
+dsh-boot.workspace = true
+dsh-cordis.workspace = true
+dsh-commands.workspace = true
+dsh-gateway.workspace = true
+dsh-llm.workspace = true
+dsh-preset.workspace = true
+dsh-sandbox.workspace = true
+dsh-settings.workspace = true
+dsh-system-prompt.workspace = true
+dsh-tools.workspace = true
+dsh-util.workspace = true
+parking_lot.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

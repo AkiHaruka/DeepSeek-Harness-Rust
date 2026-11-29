@@ -32,7 +32,7 @@
 
 ## Workspace Layout
 
-See [Cargo.toml](Cargo.toml) for all 66 workspace members and the [directory map](docs/migration-review/directory-map.md) for the upstream correspondence.
+See [Cargo.toml](Cargo.toml) for all workspace members and the [directory map](docs/migration-review/directory-map.md) for the upstream correspondence.
 
 - `apps/cli/` is the `dsh-cli` package and builds the `dsh` executable.
 - `packages/<subsystem>/<package>/` groups Rust crates by DeepSeek Harness responsibility. Combined and Rust-specific crates live under their owning subsystem.
@@ -86,21 +86,27 @@ These are enforced in code today; changing them is an upstream-alignment regress
 - Record values are tagged mappings: `{ kind: "grant", payload: ... }` or `{ kind: "api-key", key?, env? }`. Unknown kinds/fields, bare payloads, null records, empty api-key values, and invalid environment names are rejected at `CredentialsService::write_record`.
 - Logout/removal deletes the record with `remove_record`; it never writes `Value::Null`.
 - Mutating operations re-read the shared document strictly. Malformed YAML returns an error and leaves the original bytes untouched instead of replacing the file with an empty default document.
-- Writes are atomic and owner-only on POSIX. Reads in `dsh-account` still accept the legacy bare grant payload so an older document can be repaired by its owner.
+- Writes are atomic and owner-only on POSIX, and mutations hold the upstream-compatible `<filename>.lock` cross-process writer lock. Unknown top-level keys are preserved. Reads in `dsh-account` still accept the legacy bare grant payload so an older document can be repaired by its owner.
+
+## Implemented Alignment
+
+These surfaces now have Rust implementations and focused contract tests; keep their consumer-smoke evidence with the code.
+
+- **DeepSeek Files API**: upload/list/retrieve/delete, durable formatVersion 3 upload index, shared in-flight uploads, stale-id single retry, quota cleanup, and inline base64 fallback. The upload index is accepted by the upstream JS consumer; no live DeepSeek service call was made.
+- **Durable LLM retry**: `llm/retry` and `llm/retry-started` are Session v4 events with an `llmRetry` projection, cancellable waits, Normal/Always policy, provider delay cap, and replay coverage.
+- **Settings live-apply**: `ConfigEditor` owns per-entry live handlers with token-safe disposal and rollback; SettingsForms exposes only namespaces with a real owner. Preset, permission, and DeepSeek adapter reloads are wired.
+- **Agent Teams visibility**: `ToolsService::register_when` and `schemas_for_session` drive per-session tool schemas; agent-loop and prompt assembly use the scoped list, while execution still denies disabled teams.
+- **Compaction image recovery**: `compaction/summary-error` is a live-only waterfall; `LlmError/LlmFailure` preserve `offload_images`, and successful offload rebuilds the request without writing an LLM retry event.
+- **Session-query presentation**: search/trace/read use human-readable renderers, cursor-free search, typed `session/title` folding with an untitled fallback, and exact upstream authorization comparisons. All five renderers passed upstream consumer smoke.
 
 ## Known Limitations and Deferred Work
 
 The current tree is intentionally not a complete port. Keep these gaps visible; do not describe the corresponding surface as fully aligned until its contract tests and real-consumer smoke pass.
 
-- **DeepSeek Files API**: upload/list/retrieve/delete, durable upload index, file store, stale-id retry, and inline fallback are not ported; only inline base64 images are implemented.
-- **Durable LLM retry events**: retry decisions run in memory, but `llm/retry` and `llm/retry-started` are not yet persisted/projected.
-- **Settings live-apply**: writes update the profile patch and SettingsForms metadata, but mounted DeepSeek/Preset/Permission instances adopt the new values after restart. The wire currently still reports `applies: "live"`.
-- **Standard JS dynamic plugins**: `dsh-plugin-runtime` is a Luau-only ecosystem. The upstream `cordis-host-runner`, `cordis-inspect`, and client Remote/event protocol are not mounted.
-- **PTC parity**: schema, success/error text, truncation, timeout, subcall limits, and image output still need a source-to-source mapping before implementation.
-- **Session-query presentation**: the five tools and cursor-free search are aligned, but results remain JSON text instead of the upstream human-readable renderer.
-- **Agent Teams visibility**: list/filter/page/owner projection is aligned, but tool registration is still global; disabled teams are rejected at execution time instead of hiding the tools.
-- **Compaction image recovery**: the agent request-error offload path exists; the `compaction/summary-error` recovery path is absent because Rust does not emit that event yet.
-- **Credentials concurrency/preservation**: Rust uses an in-process mutex plus atomic whole-document rewrite. The upstream cross-process writer lock, comment/format preservation, ignored-top-level-key preservation, and hot-reload watcher are not ported.
+- **Standard JS dynamic plugins**: `cordis-host-runner`/`cordis-inspect` implement the Host wire, guards, inject/effect/event/timer, the full generated catalog, a native Schemastery Config projector, status/tree/packageDir, real service adapters, Agent steering, AbortSignal cancellation, and starting-in-flight deduplication. A real upstream client-runner/Web end-to-end smoke and the remaining catalog service adapters are still missing.
+- **PTC runtime flavor and nested errors**: rootCallId propagation, sandbox controls, a real retained-state QuickJS provider, staged scheduling, truncation, dispatch logs, and standalone structured-value image substitution are implemented. The function-body runtime flavor and nested ToolCallError class/value projection remain unimplemented; see report 07.
+- **Live provider e2e**: Files API and live-apply tests use isolated mock servers and temporary state. A real DeepSeek service call has not been run.
+- **Credentials codec limits**: writes split the document with a libyaml span scanner, so comments, formatting, and unknown top-level keys survive. Reads re-read the file per call, which makes external edits visible immediately; a watcher-driven snapshot cache is deliberately not ported.
 - **Repository formatting**: `cargo fmt --check` remains non-gating because the checked-in tree predates the current rustfmt output.
 
 See [06 模型输入输出分布对齐复审](docs/migration-review/06-model-facing-parity-audit.md) for evidence, verification results, and the implementation order.

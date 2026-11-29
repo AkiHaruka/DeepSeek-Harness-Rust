@@ -16,7 +16,9 @@ use dsh_cordis::{Context, Plugin};
 use dsh_util::resolve_dsh_home;
 use serde_json::Value;
 
-pub use config_editor::{ConfigEditorPlugin, ConfigEditorService, ConfigEntry};
+pub use config_editor::{
+    ConfigEditorPlugin, ConfigEditorService, ConfigEntry, ConfigEntryMetadata, ConfigLiveApply,
+};
 pub use js_eval::eval_js_value;
 pub use patch::{EntryOptions, PatchOptions, apply_patches, normalize_js_tags, parse_patch_yaml};
 
@@ -204,6 +206,9 @@ impl PluginRegistry {
         let _ready_guard = LoaderReadyGuard(loader);
 
         let mut mounted = Vec::new();
+        if let Some(editor) = ctx.get::<ConfigEditorService>() {
+            record_declared_entries(entries, ctx, self, &editor)?;
+        }
         let mut pending: Vec<(EntryOptions, Arc<dyn Plugin>)> = Vec::new();
         collect_pending(entries, ctx, self, &mut pending)?;
 
@@ -232,12 +237,26 @@ impl PluginRegistry {
                         .await
                         .with_context(|| format!("mount {id} ({})", plugin.name()))?;
                     if let Some(editor) = ctx.get::<ConfigEditorService>() {
-                        editor.record_entry(
+                        let status = if plugin.config_schema().is_some() {
+                            "schema"
+                        } else {
+                            "absent"
+                        };
+                        editor.record_entry_with_metadata(
                             id.to_string(),
                             entry.name.clone(),
                             cfg,
                             plugin.config_schema(),
-                            plugin.config_volatile_paths(),
+                            crate::ConfigEntryMetadata {
+                                native: plugin.config_native(),
+                                status: status.into(),
+                                package_dir: plugin.package_dir().map(ToString::to_string),
+                                volatile_paths: plugin
+                                    .config_volatile_paths()
+                                    .iter()
+                                    .map(|path| (*path).to_string())
+                                    .collect(),
+                            },
                         );
                     }
                     mounted.push(plugin.name().to_string());
@@ -273,6 +292,64 @@ impl PluginRegistry {
 
         Ok(mounted)
     }
+}
+
+fn record_declared_entries(
+    entries: &[EntryOptions],
+    ctx: &Context,
+    registry: &PluginRegistry,
+    editor: &ConfigEditorService,
+) -> anyhow::Result<()> {
+    for entry in entries {
+        let disabled = entry
+            .disabled
+            .as_ref()
+            .map(|value| eval_js_value(value, ctx))
+            .transpose()?
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let plugin = entry.name.as_deref().and_then(|name| registry.get(name));
+        if entry.group {
+            if let Some(id) = &entry.id {
+                editor.record_declared_entry(
+                    id.clone(),
+                    entry.name.clone(),
+                    entry.config.clone(),
+                    "tree".into(),
+                    Some("group".into()),
+                    plugin
+                        .and_then(|plugin| plugin.package_dir())
+                        .map(ToString::to_string),
+                );
+            }
+            record_declared_entries(&entry.children, ctx, registry, editor)?;
+        } else if disabled {
+            if let Some(id) = &entry.id {
+                editor.record_declared_entry(
+                    id.clone(),
+                    entry.name.clone(),
+                    entry.config.clone(),
+                    "inactive".into(),
+                    None,
+                    plugin
+                        .and_then(|plugin| plugin.package_dir())
+                        .map(ToString::to_string),
+                );
+            }
+        } else if plugin.is_none()
+            && let Some(id) = &entry.id
+        {
+            editor.record_declared_entry(
+                id.clone(),
+                entry.name.clone(),
+                entry.config.clone(),
+                "unsupported".into(),
+                None,
+                None,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn collect_pending(

@@ -9,8 +9,8 @@ use dsh_llm::{
     ToolResultMessage, ToolSchema, UserMessage,
 };
 use dsh_util::{ReasoningEffortId, SessionId, SessionSeq, ToolCallId};
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde_json::{Map, Value, json};
 
 use crate::known_events::{is_known_session_event_type, is_surface_eligible_type};
 
@@ -148,6 +148,49 @@ pub struct ImageOffloadTarget {
     pub image_indexes: Vec<usize>,
 }
 
+fn serialize_delay_ms<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if value.is_finite() && value.fract() == 0.0 {
+        if *value >= 0.0 {
+            serializer.serialize_u64(*value as u64)
+        } else {
+            serializer.serialize_i64(*value as i64)
+        }
+    } else {
+        serializer.serialize_f64(*value)
+    }
+}
+
+/// Durable provider-routed retry scheduled before a cancellable wait.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmRetryEventData {
+    pub retry_id: String,
+    pub turn: u64,
+    pub step: u64,
+    pub provider: String,
+    pub mode: dsh_llm::RetryMode,
+    pub policy_key: String,
+    pub retry: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(serialize_with = "serialize_delay_ms")]
+    pub delay_ms: f64,
+    pub failure: LlmFailure,
+}
+
+/// Durable transition written after a retry wait completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmRetryStartedEventData {
+    pub retry_id: String,
+    pub turn: u64,
+    pub step: u64,
+    pub retry: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionSummaryData {
@@ -281,6 +324,8 @@ pub enum SessionEventData {
         starts_series: Option<bool>,
     },
     RequestContext(RequestContext),
+    LlmRetry(LlmRetryEventData),
+    LlmRetryStarted(LlmRetryStartedEventData),
     SessionEndSeed {
         inherited: Option<bool>,
     },
@@ -433,6 +478,8 @@ impl SessionEvent {
             SessionEventData::ToolResult { .. } => "tool/result",
             SessionEventData::RequestHeader { .. } => "request/header",
             SessionEventData::RequestContext(_) => "request/context",
+            SessionEventData::LlmRetry(_) => "llm/retry",
+            SessionEventData::LlmRetryStarted(_) => "llm/retry-started",
             SessionEventData::SessionEndSeed { .. } => "session/end-seed",
             SessionEventData::AgentInboxSpliced { .. } => "agent/inbox/spliced",
             SessionEventData::ModelSelection(_) => "model/selection",
@@ -636,6 +683,12 @@ impl Serialize for SessionEvent {
             SessionEventData::RequestContext(rc) => {
                 serde_json::to_value(rc).map_err(serde::ser::Error::custom)?
             }
+            SessionEventData::LlmRetry(retry) => {
+                serde_json::to_value(retry).map_err(serde::ser::Error::custom)?
+            }
+            SessionEventData::LlmRetryStarted(retry) => {
+                serde_json::to_value(retry).map_err(serde::ser::Error::custom)?
+            }
             SessionEventData::SessionEndSeed { inherited } => {
                 let mut obj = Map::new();
                 if let Some(i) = inherited {
@@ -776,7 +829,9 @@ impl Serialize for SessionEvent {
                 call_id,
                 files,
             } => json!({ "turn": turn, "callId": call_id, "files": files }),
-            SessionEventData::WorkspaceChanges(v) | SessionEventData::ScheduleChange(v) => v.clone(),
+            SessionEventData::WorkspaceChanges(v) | SessionEventData::ScheduleChange(v) => {
+                v.clone()
+            }
             SessionEventData::SessionTitle { title, extra } => {
                 let mut obj = if extra.is_object() {
                     extra.clone()
@@ -1096,6 +1151,14 @@ fn parse_event_payload(
         "request/context" => {
             let rc: RequestContext = serde_json::from_value(data).map_err(err)?;
             Ok(SessionEventData::RequestContext(rc))
+        }
+        "llm/retry" => {
+            let retry: LlmRetryEventData = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::LlmRetry(retry))
+        }
+        "llm/retry-started" => {
+            let retry: LlmRetryStartedEventData = serde_json::from_value(data).map_err(err)?;
+            Ok(SessionEventData::LlmRetryStarted(retry))
         }
         "session/end-seed" => {
             #[derive(Deserialize)]
@@ -1478,7 +1541,9 @@ pub fn validate_session_event_data(ev: &SessionEvent) -> Result<(), String> {
             }
             if let dsh_llm::MessageSource::Tool(ref ts) = message.source {
                 if ts.call_id != message.tool_call_id {
-                    return Err("tool/result requires toolCallId matching source.callId".to_string());
+                    return Err(
+                        "tool/result requires toolCallId matching source.callId".to_string()
+                    );
                 }
             } else {
                 return Err("tool/result requires tool source".to_string());
@@ -1486,9 +1551,10 @@ pub fn validate_session_event_data(ev: &SessionEvent) -> Result<(), String> {
         }
         SessionEventData::RequestHeader { header, .. } => {
             if let Some(ref tools) = header.tools
-                && tools.is_empty() {
-                    return Err("request/header must omit empty tools".to_string());
-                }
+                && tools.is_empty()
+            {
+                return Err("request/header must omit empty tools".to_string());
+            }
         }
         _ => {}
     }

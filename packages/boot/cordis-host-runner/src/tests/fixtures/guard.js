@@ -1,0 +1,1 @@
+return { apply(ctx) { return ctx.root; } };

@@ -26,11 +26,7 @@ impl Plugin for McpControllerPlugin {
         "api-mcp-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
 
@@ -40,7 +36,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let servers = mgr.list_servers().await;
                         Ok(json!({ "servers": servers }))
                     })
@@ -53,7 +51,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let name = extract_name_param(&params)?;
                         let server = mgr
                             .reconnect_server(&name)
@@ -70,7 +70,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let name = extract_name_param(&params)?;
                         let tools = mgr
                             .load_server_tools(&name)
@@ -87,7 +89,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let name = extract_name_param(&params)?;
                         let _ = mgr
                             .reconnect_server(&name)
@@ -104,7 +108,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let name = extract_name_param(&params)?;
                         let server = mgr
                             .reconnect_server(&name)
@@ -127,7 +133,9 @@ impl Plugin for McpControllerPlugin {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
                         let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
-                            .ok_or_else(|| RpcFailure::new("unavailable", "mcpManager not mounted"))?;
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
                         let mut last = serde_json::to_value(mgr.list_servers().await)
                             .unwrap_or_else(|_| json!([]));
                         if out_tx.send(last.clone()).is_err() {

@@ -8,8 +8,8 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -36,6 +36,16 @@ pub trait Plugin: Send + Sync + 'static {
         None
     }
 
+    /// Native Schemastery-style Config graph retained for exact inspect projection.
+    fn config_native(&self) -> Option<serde_json::Value> {
+        self.config_schema()
+    }
+
+    /// Package directory owned by the Loader entry, when known.
+    fn package_dir(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Config paths that may be edited through the Settings forms surface.
     fn config_volatile_paths(&self) -> &'static [&'static str] {
         &[]
@@ -55,6 +65,8 @@ struct RegisteredService {
     service: Arc<dyn Any + Send + Sync>,
 }
 
+type ServiceWatcher = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared root state across all child `Context`s in one Cordis application tree.
 pub(crate) struct RootState {
     next_reg_id: AtomicU64,
@@ -63,6 +75,7 @@ pub(crate) struct RootState {
     scoped_services_by_type: RwLock<HashMap<(ScopeId, TypeId), RegisteredService>>,
     scoped_services_by_name: RwLock<HashMap<(ScopeId, String), RegisteredService>>,
     pub(crate) events: Arc<EventBus>,
+    service_watchers: RwLock<HashMap<String, Vec<ServiceWatcher>>>,
 }
 
 impl RootState {
@@ -74,6 +87,19 @@ impl RootState {
             scoped_services_by_type: RwLock::new(HashMap::new()),
             scoped_services_by_name: RwLock::new(HashMap::new()),
             events: Arc::new(EventBus::new()),
+            service_watchers: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn notify_service(&self, name: &str) {
+        let callbacks = self
+            .service_watchers
+            .read()
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        for callback in callbacks {
+            callback();
         }
     }
 }
@@ -231,10 +257,7 @@ impl Context {
     ) -> Disposer {
         let name = name.into();
         let reg_id = self.root.next_reg_id.fetch_add(1, Ordering::Relaxed);
-        let entry = RegisteredService {
-            reg_id,
-            service,
-        };
+        let entry = RegisteredService { reg_id, service };
         self.root
             .services_by_type
             .write()
@@ -243,24 +266,56 @@ impl Context {
             .services_by_name
             .write()
             .insert(name.clone(), entry);
+        self.root.notify_service(&name);
 
         let root = Arc::clone(&self.root);
         let disposer = Disposer::new(move || {
             {
                 let mut by_type = root.services_by_type.write();
-                if by_type.get(&TypeId::of::<S>()).is_some_and(|e| e.reg_id == reg_id) {
+                if by_type
+                    .get(&TypeId::of::<S>())
+                    .is_some_and(|e| e.reg_id == reg_id)
+                {
                     by_type.remove(&TypeId::of::<S>());
                 }
             }
             {
                 let mut by_name = root.services_by_name.write();
-                if by_name.get(&name).is_some_and(|e| e.reg_id == reg_id) {
+                let removed = by_name.get(&name).is_some_and(|e| e.reg_id == reg_id);
+                if removed {
                     by_name.remove(&name);
+                }
+                drop(by_name);
+                if removed {
+                    root.notify_service(&name);
                 }
             }
         });
         self.fiber.add_disposer(disposer.clone());
         disposer
+    }
+
+    /// Watch a named service for registration or removal.
+    pub fn watch_service(&self, name: impl Into<String>, callback: ServiceWatcher) -> Disposer {
+        let name = name.into();
+        self.root
+            .service_watchers
+            .write()
+            .entry(name.clone())
+            .or_default()
+            .push(Arc::clone(&callback));
+        let root = Arc::clone(&self.root);
+        Disposer::new(move || {
+            let mut watchers = root.service_watchers.write();
+            if let Some(list) = watchers.get_mut(&name) {
+                if let Some(index) = list.iter().position(|item| Arc::ptr_eq(item, &callback)) {
+                    list.remove(index);
+                }
+                if list.is_empty() {
+                    watchers.remove(&name);
+                }
+            }
+        })
     }
 
     /// Retrieve a typed service walking the scope chain first, then root.
@@ -561,6 +616,9 @@ mod tests {
         assert_eq!(sum.load(Ordering::Relaxed), 7);
 
         ctx.on_serial::<usize, usize, _>("s", |v| Box::pin(async move { (*v == 2).then_some(99) }));
-        assert_eq!(ctx.serial::<usize, usize>("s", Arc::new(2_usize)).await, Some(99));
+        assert_eq!(
+            ctx.serial::<usize, usize>("s", Arc::new(2_usize)).await,
+            Some(99)
+        );
     }
 }

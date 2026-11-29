@@ -25,11 +25,7 @@ impl Plugin for UploadControllerPlugin {
         "api-file-upload-controller"
     }
 
-    fn apply<'a>(
-        &'a self,
-        ctx: &'a Context,
-        _config: Value,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
 
@@ -58,7 +54,9 @@ impl Plugin for UploadControllerPlugin {
                         else {
                             return (
                                 StatusCode::SERVICE_UNAVAILABLE,
-                                axum::Json(json!({ "ok": false, "error": "fileUploads not mounted" })),
+                                axum::Json(
+                                    json!({ "ok": false, "error": "fileUploads not mounted" }),
+                                ),
                             )
                                 .into_response();
                         };
@@ -74,45 +72,52 @@ impl Plugin for UploadControllerPlugin {
                             .unwrap_or("default")
                             .to_string();
 
-                        let (sid_str, bytes, mime, filename) =
-                            if content_type.to_ascii_lowercase().contains("application/json") {
-                                let Ok(val) = serde_json::from_slice::<Value>(&body) else {
-                                    return (
-                                        StatusCode::BAD_REQUEST,
-                                        axum::Json(json!({ "ok": false, "error": "invalid JSON" })),
-                                    )
-                                        .into_response();
-                                };
-                                let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                                let Ok(decoded) = STANDARD.decode(b64) else {
-                                    return (
-                                        StatusCode::BAD_REQUEST,
-                                        axum::Json(json!({ "ok": false, "error": "invalid base64" })),
-                                    )
-                                        .into_response();
-                                };
-                                let sid = val
-                                    .get("sessionId")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(&header_sid)
-                                    .to_string();
-                                let mime = val
-                                    .get("mimeType")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("application/octet-stream")
-                                    .to_string();
-                                let filename = val
-                                    .get("filename")
-                                    .and_then(|v| v.as_str())
-                                    .map(ToString::to_string);
-                                (sid, decoded, mime, filename)
-                            } else {
-                                let filename = headers
-                                    .get("x-file-name")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(ToString::to_string);
-                                (header_sid, body.to_vec(), content_type.to_string(), filename)
+                        let (sid_str, bytes, mime, filename) = if content_type
+                            .to_ascii_lowercase()
+                            .contains("application/json")
+                        {
+                            let Ok(val) = serde_json::from_slice::<Value>(&body) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(json!({ "ok": false, "error": "invalid JSON" })),
+                                )
+                                    .into_response();
                             };
+                            let b64 = val.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                            let Ok(decoded) = STANDARD.decode(b64) else {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(json!({ "ok": false, "error": "invalid base64" })),
+                                )
+                                    .into_response();
+                            };
+                            let sid = val
+                                .get("sessionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&header_sid)
+                                .to_string();
+                            let mime = val
+                                .get("mimeType")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("application/octet-stream")
+                                .to_string();
+                            let filename = val
+                                .get("filename")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string);
+                            (sid, decoded, mime, filename)
+                        } else {
+                            let filename = headers
+                                .get("x-file-name")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToString::to_string);
+                            (
+                                header_sid,
+                                body.to_vec(),
+                                content_type.to_string(),
+                                filename,
+                            )
+                        };
 
                         let sid = SessionId::new(sid_str);
                         match uploads.upload_bytes(&sid, &bytes, Some(&mime), filename.as_deref()) {
@@ -317,19 +322,35 @@ async fn stage_binary_stream(
 
 fn upload_leaf_name(raw: &str) -> String {
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = leaf.chars()
+    let cleaned: String = leaf
+        .chars()
         .filter(|ch| !ch.is_control())
         .map(|ch| if "<>:\"|?*".contains(ch) { '_' } else { ch })
         .collect();
     let cleaned = cleaned.trim().trim_end_matches(['.', ' ']);
-    let stem = cleaned.split('.').next().unwrap_or_default().trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
     let is_device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
-        || stem.strip_prefix("com").or_else(|| stem.strip_prefix("lpt"))
+        || stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"))
             .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
-    let cleaned = if is_device { format!("_{cleaned}") } else { cleaned.to_owned() };
+    let cleaned = if is_device {
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_owned()
+    };
     let bounded = &cleaned[..cleaned.floor_char_boundary(255)];
     let bounded = bounded.trim_end_matches(['.', ' ']);
-    if bounded.is_empty() { "file".to_owned() } else { bounded.to_owned() }
+    if bounded.is_empty() {
+        "file".to_owned()
+    } else {
+        bounded.to_owned()
+    }
 }
 
 fn upload_result(value: Value) -> Response {
@@ -337,7 +358,9 @@ fn upload_result(value: Value) -> Response {
 }
 
 fn upload_error(code: &str, message: &str) -> Response {
-    upload_result(json!({ "ok": false, "error": { "code": code, "message": message, "details": {} } }))
+    upload_result(
+        json!({ "ok": false, "error": { "code": code, "message": message, "details": {} } }),
+    )
 }
 
 #[cfg(test)]
@@ -354,31 +377,69 @@ mod tests {
         let ctx = Context::root();
         let sessions = SessionStore::new(ctx.clone());
         let sid = SessionId::new("receiving");
-        sessions.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+        sessions
+            .create(sid.clone(), SessionHeaderMeta::default())
+            .unwrap();
         let store = AttachmentStore::new(&ctx, Some(temp.path().join("attachments")));
         let uploads = FileUploadService::new(&ctx, store);
-        let server = start_webserver(&ctx, WebServerConfig { port: 0, ..Default::default() }).await.unwrap();
-        UploadControllerPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let server = start_webserver(
+            &ctx,
+            WebServerConfig {
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        UploadControllerPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
         let endpoint = format!("{}{BINARY_UPLOAD_PATH}", server.base_url());
-        let rejected = http.post(&endpoint)
+        let rejected = http
+            .post(&endpoint)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .query(&[("sessionId", sid.as_str())])
             .body("test")
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-        let auth = http.post(format!("{}/connect", server.base_url()))
+        let auth = http
+            .post(format!("{}/connect", server.base_url()))
             .json(&json!({ "token": server.launch_token() }))
-            .send().await.unwrap().json::<Value>().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
         let token = auth["token"].as_str().unwrap();
-        let wrong_type = http.post(&endpoint).bearer_auth(token).body("test").send().await.unwrap();
+        let wrong_type = http
+            .post(&endpoint)
+            .bearer_auth(token)
+            .body("test")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-        let response = http.post(&endpoint).bearer_auth(token)
-            .header(header::CONTENT_TYPE, "application/octet-stream; charset=binary")
-            .query(&[("sessionId", sid.as_str()), ("name", "C:\\client\\example & final.bin")])
+        let response = http
+            .post(&endpoint)
+            .bearer_auth(token)
+            .header(
+                header::CONTENT_TYPE,
+                "application/octet-stream; charset=binary",
+            )
+            .query(&[
+                ("sessionId", sid.as_str()),
+                ("name", "C:\\client\\example & final.bin"),
+            ])
             .body("abcd")
-            .send().await.unwrap();
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let file: Value = response.json().await.unwrap();
@@ -386,20 +447,37 @@ mod tests {
         assert_eq!(file["value"]["file"]["bytes"], 4);
         let receipt = json!({ "type": "file", "receiptId": file["value"]["receiptId"] });
         let receipt = std::slice::from_ref(&receipt);
-        assert!(uploads.admit_prompt_parts(&SessionId::new("other"), receipt).is_err());
-        assert!(matches!(uploads.admit_prompt_parts(&sid, receipt).unwrap()[0], ContentBlock::File { .. }));
+        assert!(
+            uploads
+                .admit_prompt_parts(&SessionId::new("other"), receipt)
+                .is_err()
+        );
+        assert!(matches!(
+            uploads.admit_prompt_parts(&sid, receipt).unwrap()[0],
+            ContentBlock::File { .. }
+        ));
 
         let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX3sAAAAASUVORK5CYII=").unwrap();
-        let image: Value = http.post(&endpoint).bearer_auth(token)
+        let image: Value = http
+            .post(&endpoint)
+            .bearer_auth(token)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .query(&[("sessionId", sid.as_str()), ("mediaType", "image/png")])
             .body(png)
-            .send().await.unwrap().json().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(image["value"]["image"]["width"], 1);
         assert_eq!(image["value"]["image"]["height"], 1);
         assert!(image["value"]["image"].get("path").is_none());
         let receipt = json!({ "type": "file", "receiptId": image["value"]["receiptId"] });
-        assert!(matches!(uploads.admit_prompt_parts(&sid, &[receipt]).unwrap()[0], ContentBlock::Image { .. }));
+        assert!(matches!(
+            uploads.admit_prompt_parts(&sid, &[receipt]).unwrap()[0],
+            ContentBlock::Image { .. }
+        ));
 
         // Alias RPC `fileUploads/upload` works identically to `fileUpload/upload`.
         let alias_rpc: Value = http
@@ -450,11 +528,24 @@ mod tests {
         let ctx = Context::root();
         let sessions = SessionStore::new(ctx.clone());
         let sid = SessionId::new("stream-large");
-        sessions.create(sid.clone(), SessionHeaderMeta::default()).unwrap();
+        sessions
+            .create(sid.clone(), SessionHeaderMeta::default())
+            .unwrap();
         let store = AttachmentStore::new(&ctx, Some(attach_root.clone()));
         let uploads = FileUploadService::new(&ctx, store);
-        let server = start_webserver(&ctx, WebServerConfig { port: 0, ..Default::default() }).await.unwrap();
-        UploadControllerPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let server = start_webserver(
+            &ctx,
+            WebServerConfig {
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        UploadControllerPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
         let http = reqwest::Client::new();
         let endpoint = format!("{}{BINARY_UPLOAD_PATH}", server.base_url());
         let auth = http
@@ -496,7 +587,10 @@ mod tests {
         // 2. Mid-stream client abort leaves zero `.tmp-*` blobs behind.
         let abort_stream = futures::stream::iter(vec![
             Ok::<Vec<u8>, std::io::Error>(vec![0x11; 64 * 1024]),
-            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "aborted")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "aborted",
+            )),
         ]);
         let _ = http
             .post(&endpoint)
@@ -528,17 +622,21 @@ mod tests {
 
         // 4. Oversized >50 MiB image rejected before committing and cleans up `.tmp-*`.
         let over_cap = DEFAULT_MAX_IMAGE_BYTES + 1024;
-        let over_stream = futures::stream::unfold((true, over_cap), |(first, remaining)| async move {
-            if remaining == 0 {
-                return None;
-            }
-            let take = remaining.min(1024 * 1024);
-            let mut buf = vec![0xAA; take];
-            if first && take >= 8 {
-                buf[..8].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-            }
-            Some((Ok::<Vec<u8>, std::io::Error>(buf), (false, remaining - take)))
-        });
+        let over_stream =
+            futures::stream::unfold((true, over_cap), |(first, remaining)| async move {
+                if remaining == 0 {
+                    return None;
+                }
+                let take = remaining.min(1024 * 1024);
+                let mut buf = vec![0xAA; take];
+                if first && take >= 8 {
+                    buf[..8].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+                }
+                Some((
+                    Ok::<Vec<u8>, std::io::Error>(buf),
+                    (false, remaining - take),
+                ))
+            });
         let over_img: Value = http
             .post(&endpoint)
             .bearer_auth(token)

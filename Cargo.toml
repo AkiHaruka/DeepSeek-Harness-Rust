@@ -24,6 +24,8 @@ members = [
     "packages/core/agent",
     "packages/core/agent-loop",
     "packages/boot/app-boot",
+    "packages/boot/cordis-host-runner",
+    "packages/boot/cordis-inspect",
     "packages/bundle/headless",
     "packages/sandbox/sandbox",
     "packages/fs/fs",
@@ -101,6 +103,8 @@ dsh-system-prompt = { path = "packages/core/system-prompt" }
 dsh-agent = { path = "packages/core/agent" }
 dsh-agent-loop = { path = "packages/core/agent-loop" }
 dsh-boot = { path = "packages/boot/app-boot" }
+dsh-cordis-host-runner = { path = "packages/boot/cordis-host-runner" }
+dsh-cordis-inspect = { path = "packages/boot/cordis-inspect" }
 dsh-headless = { path = "packages/bundle/headless" }
 dsh-sandbox = { path = "packages/sandbox/sandbox" }
 dsh-fs = { path = "packages/fs/fs" }
