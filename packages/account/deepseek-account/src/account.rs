@@ -16,8 +16,23 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub const ACCOUNT_TOKEN_HEADER: &str = "x-dsh-auth-token";
-const GRANT_RECORD_KEY: &str = "deepseek-account-platform:default";
-const DEVICE_RECORD_KEY: &str = "deepseek-account-platform:device";
+// Record keys use the harness' `<scope>/<id>` grammar
+// (`@deepseek-ai/dsh-credentials-local` rejects a key without the slash as a
+// malformed credential key at boot), so the separator is a slash, not a colon.
+const GRANT_RECORD_KEY: &str = "deepseek-account-platform/default";
+const DEVICE_RECORD_KEY: &str = "deepseek-account-platform/device";
+
+/// A credential record is a tagged mapping — `{ kind: grant, payload: {...} }` —
+/// and the harness rejects anything else at boot. Records written by older
+/// builds carried the payload bare, so reads accept both shapes while every
+/// write emits the tagged one.
+fn record_payload(value: &Value) -> &Value {
+    value.get("payload").unwrap_or(value)
+}
+
+fn tagged_grant(payload: Value) -> Value {
+    json!({ "kind": "grant", "payload": payload })
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,17 +212,22 @@ impl DeepSeekAccountService {
         let loaded_grant = creds
             .as_ref()
             .and_then(|c| c.read_record(GRANT_RECORD_KEY))
-            .and_then(|v| serde_json::from_value::<StoredAccountGrant>(v).ok())
+            .and_then(|v| serde_json::from_value::<StoredAccountGrant>(record_payload(&v).clone()).ok())
             .filter(|g| g.version == 1 && !g.token.trim().is_empty());
 
         let device_id = creds
             .as_ref()
             .and_then(|c| c.read_record(DEVICE_RECORD_KEY))
-            .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(ToString::to_string))
+            .and_then(|v| {
+                record_payload(&v)
+                    .get("id")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+            })
             .unwrap_or_else(|| {
                 let id = uuid::Uuid::new_v4().to_string();
                 if let Some(ref c) = creds {
-                    let _ = c.write_record(DEVICE_RECORD_KEY, json!({ "id": id }));
+                    let _ = c.write_record(DEVICE_RECORD_KEY, tagged_grant(json!({ "id": id })));
                 }
                 id
             });
@@ -257,7 +277,7 @@ impl DeepSeekAccountService {
             issuer: issuer.unwrap_or_else(|| self.platform_origin.clone()),
         };
         if let Some(creds) = self.ctx.get::<CredentialsService>() {
-            creds.write_record(GRANT_RECORD_KEY, serde_json::to_value(&grant)?)?;
+            creds.write_record(GRANT_RECORD_KEY, tagged_grant(serde_json::to_value(&grant)?))?;
         }
         {
             let mut st = self.state.write();
@@ -335,7 +355,7 @@ impl DeepSeekAccountService {
             std::mem::take(&mut st.active_revocations)
         };
         if let Some(creds) = self.ctx.get::<CredentialsService>() {
-            let _ = creds.write_record(GRANT_RECORD_KEY, Value::Null);
+            let _ = creds.remove_record(GRANT_RECORD_KEY);
         }
         for tok in revocations {
             tok.cancel();
@@ -674,5 +694,34 @@ impl Plugin for DeepSeekAccountPlugin {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The harness reads `records` strictly: each entry must be a tagged
+    /// mapping with a `kind`, so a bare payload (what older builds wrote)
+    /// would fail boot. Writes must emit the tagged shape while reads keep
+    /// tolerating the legacy one.
+    #[test]
+    fn records_use_the_harness_tagged_shape() {
+        let payload = json!({ "version": 1, "token": "tok", "issuer": "https://example.test" });
+        let record = tagged_grant(payload.clone());
+        assert_eq!(record["kind"], json!("grant"));
+        assert_eq!(record["payload"], payload);
+        assert_eq!(record_payload(&record), &payload);
+        assert_eq!(record_payload(&payload), &payload, "legacy bare payload must still read");
+    }
+
+    #[test]
+    fn record_keys_use_the_scope_slash_id_grammar() {
+        for key in [GRANT_RECORD_KEY, DEVICE_RECORD_KEY] {
+            assert!(
+                key.split('/').count() == 2 && !key.contains(':'),
+                "{key} must be `<scope>/<id>`"
+            );
+        }
     }
 }

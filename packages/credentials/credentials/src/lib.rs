@@ -12,13 +12,35 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// The only document layout the JS harness (`@deepseek-ai/dsh-credentials-local`)
+/// accepts. It rejects any root without `version` — even one already shaped as
+/// `refs`/`records` — as the pre-release flat layout and fails harness boot, so
+/// every write here must stamp it. Field order matters: `version` serializes first.
+const DOCUMENT_VERSION: u32 = 1;
+
+fn document_version() -> u32 {
+    DOCUMENT_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CredentialsFile {
+    #[serde(default = "document_version")]
+    version: u32,
     #[serde(default)]
     refs: BTreeMap<String, String>,
     #[serde(default)]
     records: BTreeMap<String, Value>,
+}
+
+impl Default for CredentialsFile {
+    fn default() -> Self {
+        Self {
+            version: DOCUMENT_VERSION,
+            refs: BTreeMap::new(),
+            records: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,7 +87,12 @@ impl CredentialsService {
     }
 
     fn write_file(&self, doc: &CredentialsFile) -> anyhow::Result<()> {
-        let yaml = serde_yaml_ng::to_string(doc)?;
+        // A read of a document written by an older build (or by hand) may carry
+        // version 0 or a foreign value; the harness only reads version 1, so
+        // stamp it here rather than trusting whatever came off disk.
+        let mut out = doc.clone();
+        out.version = DOCUMENT_VERSION;
+        let yaml = serde_yaml_ng::to_string(&out)?;
         atomic_write_bytes(&self.file_path, yaml.as_bytes())?;
         #[cfg(unix)]
         {
@@ -167,6 +194,18 @@ impl CredentialsService {
         let mut doc = self.read_file();
         doc.records.insert(key.to_string(), value);
         self.write_file(&doc)
+    }
+
+    /// Drop a record outright. Clearing a record must not leave `null` behind:
+    /// the harness reads `records` strictly and rejects a non-mapping value.
+    pub fn remove_record(&self, key: &str) -> anyhow::Result<bool> {
+        let _guard = self.lock.lock();
+        let mut doc = self.read_file();
+        let existed = doc.records.remove(key).is_some();
+        if existed {
+            self.write_file(&doc)?;
+        }
+        Ok(existed)
     }
 
     /// Expand `${credential:VAR_NAME}` placeholders in a string.
@@ -305,5 +344,30 @@ mod tests {
         assert!(info.configured);
         let serialized = serde_json::to_string(&info).unwrap();
         assert!(!serialized.contains("from-yaml"));
+    }
+
+    #[test]
+    fn write_stamps_the_document_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        // A document written by an older build carries no `version`; the harness
+        // refuses to boot on that shape, so the next write must stamp it.
+        std::fs::write(&path, "refs:\n  LEGACY_KEY: keep-me\n").unwrap();
+        let creds = CredentialsService::new(
+            &ctx,
+            Some(path.clone()),
+            Some(dir.path().to_path_buf()),
+        );
+        creds.set_ref("SECOND_KEY", "value").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("version: 1\n"),
+            "document must serialize `version: 1` first, got:\n{text}"
+        );
+        assert!(
+            text.contains("LEGACY_KEY: keep-me"),
+            "an unrelated ref was dropped:\n{text}"
+        );
     }
 }
