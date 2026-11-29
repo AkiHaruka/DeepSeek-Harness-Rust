@@ -1,0 +1,11 @@
+align(pi-ai): persist a replay envelope and enforce the image budgets
+
+- replay.rs builds and validates the v2 envelope, keeps durable content when no state
+  exists, and degrades with a warning when the state is invalid or mismatched
+- image_policy.rs applies the catalog byte, count, pixel and per-side limits, honours
+  distinct width/height caps, and lets requestImageMaxDimension override both
+- both modules follow the upstream file split instead of growing lib.rs
+
+Partial by design: replay keeps response identity and block kinds but not native
+signatures, and an image overflow computes the offload count without yet replacing the
+oldest images.

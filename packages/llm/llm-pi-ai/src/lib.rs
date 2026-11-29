@@ -6,6 +6,9 @@
 //!   aligned with `@deepseek-ai/dsh-llm-pi-ai`.
 // Catalog directory inheritance remains unported in this change.
 
+mod image_policy;
+mod replay;
+
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,7 +26,8 @@ use dsh_llm::error::{
 };
 use dsh_llm::{
     ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmModelContext,
-    LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, Message, RequestMessage,
+    LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, Message, MessageSource,
+    ReplayEnvelope, RequestMessage,
     ResolvedRetryPolicy, StreamChunk, SystemPromptUpdate, TokenUsage, ToolUpdate,
 };
 use dsh_util::ToolCallId;
@@ -78,6 +82,8 @@ pub struct PiAiModelProfile {
     pub system_prompt_update: Option<SystemPromptUpdate>,
     #[serde(default)]
     pub tool_update: Option<ToolUpdate>,
+    #[serde(default, rename = "inputLimits")]
+    pub input_limits: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +115,20 @@ pub struct PiAiProviderProfile {
     pub default_max_tokens: Option<u32>,
     #[serde(default)]
     pub max_image_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_request_image_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_request_images: Option<usize>,
+    #[serde(default)]
+    pub image_offload_count_quantum: Option<usize>,
+    #[serde(default)]
+    pub request_image_budget_count: Option<usize>,
+    #[serde(default)]
+    pub request_image_pixel_budget: Option<usize>,
+    #[serde(default)]
+    pub request_image_max_dimension: Option<usize>,
+    #[serde(default)]
+    pub request_image_max_bytes: Option<usize>,
     #[serde(default)]
     pub retry_policy: Option<ResolvedRetryPolicy>,
 }
@@ -379,7 +399,7 @@ impl PiAiRouteAdapter {
     fn inline_image_base64(
         &self,
         att: &Value,
-        remaining_budget: &mut usize,
+        budget: &mut image_policy::ImageRequestBudget,
     ) -> Option<(String, String)> {
         let store = self.ctx.get::<AttachmentStore>()?;
         let att_id = att
@@ -392,12 +412,29 @@ impl PiAiRouteAdapter {
             .unwrap_or("image/png")
             .to_string();
         let bytes = store.read_blob(att_id).ok()?;
+        let raw_bytes = bytes.len();
         let b64 = STANDARD.encode(bytes);
-        if b64.len() > *remaining_budget {
+        let width = att.get("width").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let height = att.get("height").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if !budget.retain(width, height, raw_bytes, b64.len()) {
+            tracing::debug!(offload_images = budget.offload_images(), "pi-ai image request budget exceeded");
             return None;
         }
-        *remaining_budget -= b64.len();
         Some((media_type, b64))
+    }
+
+    fn validate_replay(&self, assistant: &dsh_llm::AssistantMessage) {
+        let MessageSource::Model(source) = &assistant.source else { return; };
+        let Some(raw) = &source.replay_state else { return; };
+        let result = serde_json::from_value::<ReplayEnvelope>(raw.clone())
+            .map_err(|error| LlmError::new(
+                format!("invalid pi-ai replay state: expected a replay envelope ({error})"),
+                replay::INVALID_REPLAY_STATE_CODE,
+            ))
+            .and_then(|envelope| replay::validate_for_message(&envelope, &source.provider, &source.model, &assistant.content));
+        if let Err(error) = result {
+            tracing::warn!(provider = %source.provider, model = %source.model, reason = %error, "pi-ai replay state is unavailable; using durable assistant content");
+        }
     }
 
     fn build_request_body(&self, opts: &GenerateOptions) -> Value {
@@ -412,10 +449,26 @@ impl PiAiRouteAdapter {
             .as_ref()
             .map(|effort| effort.as_str())
             .and_then(|effort| resolve_reasoning_effort(model, effort));
-        let mut image_budget = self
-            .profile
-            .max_image_bytes
-            .unwrap_or(DEFAULT_MAX_IMAGE_BYTES);
+        let policy = image_policy::ImagePolicy {
+            max_request_image_bytes: self.profile.max_request_image_bytes.unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGE_BYTES),
+            max_request_images: self.profile.max_request_images.unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGES),
+            image_offload_count_quantum: self.profile.image_offload_count_quantum.unwrap_or(image_policy::DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM),
+            request_image_budget_count: self.profile.request_image_budget_count.unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
+            request_image_pixel_budget: self.profile.request_image_pixel_budget.unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
+            request_image_max_dimension: self.profile.request_image_max_dimension,
+            catalog_max_width: None,
+            catalog_max_height: None,
+            request_image_max_bytes: self.profile.request_image_max_bytes,
+        }
+        .with_model_limits(model.and_then(|model| model.input_limits.as_ref()));
+        let catalog_max_bytes = model
+            .and_then(|model| model.input_limits.as_ref())
+            .and_then(|limits| limits.get("images"))
+            .and_then(|images| images.get("resize"))
+            .and_then(|resize| resize.get("maxBytes"))
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok());
+        let mut image_budget = image_policy::ImageRequestBudget::new(policy, catalog_max_bytes);
 
         match self.resolved_protocol() {
             ProtocolKind::OpenAiChatCompletions => {
@@ -557,7 +610,7 @@ impl PiAiRouteAdapter {
     fn serialize_openai_chat_message(
         &self,
         rm: &RequestMessage,
-        img_budget: &mut usize,
+        img_budget: &mut image_policy::ImageRequestBudget,
     ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::System(s)) => {
@@ -574,6 +627,7 @@ impl PiAiRouteAdapter {
                 })]
             }
             RequestMessage::Durable(Message::Assistant(a)) => {
+                self.validate_replay(a);
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut tool_calls = Vec::new();
@@ -623,7 +677,7 @@ impl PiAiRouteAdapter {
         }
     }
 
-    fn openai_user_parts(&self, content: &[ContentBlock], img_budget: &mut usize) -> Value {
+    fn openai_user_parts(&self, content: &[ContentBlock], img_budget: &mut image_policy::ImageRequestBudget) -> Value {
         let mut parts = Vec::new();
         for b in content {
             match b {
@@ -657,7 +711,7 @@ impl PiAiRouteAdapter {
     fn serialize_openai_responses_items(
         &self,
         rm: &RequestMessage,
-        img_budget: &mut usize,
+        img_budget: &mut image_policy::ImageRequestBudget,
     ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::Tool(tr)) => {
@@ -668,6 +722,7 @@ impl PiAiRouteAdapter {
                 })]
             }
             RequestMessage::Durable(Message::Assistant(a)) => {
+                self.validate_replay(a);
                 let mut items = Vec::new();
                 let mut text = String::new();
                 for b in &a.content {
@@ -725,7 +780,7 @@ impl PiAiRouteAdapter {
     fn serialize_anthropic_messages(
         &self,
         rm: &RequestMessage,
-        img_budget: &mut usize,
+        img_budget: &mut image_policy::ImageRequestBudget,
     ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::System(_)) => Vec::new(),
@@ -743,6 +798,7 @@ impl PiAiRouteAdapter {
                 }],
             })],
             RequestMessage::Durable(Message::Assistant(a)) => {
+                self.validate_replay(a);
                 let mut blocks = Vec::new();
                 for b in &a.content {
                     match b {
@@ -875,6 +931,12 @@ impl LlmAdapter for PiAiRouteAdapter {
                     "UNSUPPORTED_OPTION",
                 ));
             }
+            let has_image = options.messages.iter().any(|message| {
+                message.content().iter().any(|block| matches!(block, ContentBlock::Image { .. }))
+            });
+            let input_modalities = self.profile.models.iter().find(|model| model.id == options.model)
+                .and_then(|model| model.input_modalities.as_deref());
+            image_policy::validate_capability(has_image, input_modalities, self.ctx.get::<AttachmentStore>().is_some())?;
             let api_key = self.resolve_api_key()?;
             let headers = self
                 .prepare_headers(&options.model, api_key.as_deref())
@@ -928,13 +990,22 @@ impl LlmAdapter for PiAiRouteAdapter {
             let byte_stream = resp.bytes_stream().map(|r| {
                 r.map_err(|e| LlmError::new(format!("pi-ai stream read error: {e}"), "TRANSPORT"))
             });
-            Ok(spawn_sse_translator(protocol, byte_stream, cancel, idle_ms))
+            Ok(spawn_sse_translator(
+                protocol,
+                self.provider_id.clone(),
+                options.model.clone(),
+                byte_stream,
+                cancel,
+                idle_ms,
+            ))
         })
     }
 }
 
 fn spawn_sse_translator<S>(
     protocol: ProtocolKind,
+    provider: String,
+    requested_model: String,
     mut byte_stream: S,
     cancel: tokio_util::sync::CancellationToken,
     idle_ms: u64,
@@ -952,6 +1023,9 @@ where
         let mut text_block_idx = 0usize;
         let mut reasoning_block_idx = 0usize;
         let mut finish_reason: Option<FinishReason> = None;
+        let mut response_id: Option<String> = None;
+        let mut response_model: Option<String> = None;
+        let mut replay_blocks = BTreeMap::new();
         let mut saw_terminal_event = false;
 
         'stream: loop {
@@ -1004,6 +1078,13 @@ where
                 let Ok(val) = serde_json::from_str::<Value>(&data_str) else {
                     continue;
                 };
+                let response = val.get("response").or_else(|| val.get("message")).unwrap_or(&val);
+                if let Some(id) = response.get("id").and_then(Value::as_str) {
+                    response_id = Some(id.to_string());
+                }
+                if let Some(model) = response.get("model").and_then(Value::as_str) {
+                    response_model = Some(model.to_string());
+                }
 
                 match protocol {
                     ProtocolKind::OpenAiChatCompletions => {
@@ -1041,6 +1122,7 @@ where
                                         reasoning_started = true;
                                         reasoning_block_idx = next_block_idx;
                                         next_block_idx += 1;
+                                        replay_blocks.insert(reasoning_block_idx, json!({"type":"reasoning"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: reasoning_block_idx,
                                             block_type: ContentBlockType::Reasoning,
@@ -1058,6 +1140,7 @@ where
                                         text_started = true;
                                         text_block_idx = next_block_idx;
                                         next_block_idx += 1;
+                                        replay_blocks.insert(text_block_idx, json!({"type":"text"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: text_block_idx,
                                             block_type: ContentBlockType::Text,
@@ -1078,6 +1161,7 @@ where
                                         let entry = tool_calls.entry(tc_idx).or_insert_with(|| {
                                             let bidx = next_block_idx;
                                             next_block_idx += 1;
+                                            replay_blocks.insert(bidx, json!({"type":"tool-call"}));
                                             let id = tc
                                                 .get("id")
                                                 .and_then(|v| v.as_str())
@@ -1142,6 +1226,7 @@ where
                                         text_started = true;
                                         text_block_idx = next_block_idx;
                                         next_block_idx += 1;
+                                        replay_blocks.insert(text_block_idx, json!({"type":"text"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: text_block_idx,
                                             block_type: ContentBlockType::Text,
@@ -1159,6 +1244,7 @@ where
                                         reasoning_started = true;
                                         reasoning_block_idx = next_block_idx;
                                         next_block_idx += 1;
+                                        replay_blocks.insert(reasoning_block_idx, json!({"type":"reasoning"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: reasoning_block_idx,
                                             block_type: ContentBlockType::Reasoning,
@@ -1182,6 +1268,7 @@ where
                                         as usize;
                                     let bidx = next_block_idx;
                                     next_block_idx += 1;
+                                    replay_blocks.insert(bidx, json!({"type":"tool-call"}));
                                     let cid = item
                                         .get("call_id")
                                         .and_then(|v| v.as_str())
@@ -1285,12 +1372,14 @@ where
                                 let cb = val.get("content_block").unwrap_or(&Value::Null);
                                 match cb.get("type").and_then(|v| v.as_str()) {
                                     Some("thinking") => {
+                                        replay_blocks.insert(idx, json!({"type":"reasoning"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: idx,
                                             block_type: ContentBlockType::Reasoning,
                                         }));
                                     }
                                     Some("tool_use") => {
+                                        replay_blocks.insert(idx, json!({"type":"tool-call"}));
                                         let cid = cb
                                             .get("id")
                                             .and_then(|v| v.as_str())
@@ -1317,6 +1406,7 @@ where
                                         }));
                                     }
                                     _ => {
+                                        replay_blocks.insert(idx, json!({"type":"text"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: idx,
                                             block_type: ContentBlockType::Text,
@@ -1412,16 +1502,23 @@ where
             return;
         }
 
-        let _ = tx.send(Ok(StreamChunk::Finish {
-            reason: finish_reason.unwrap_or({
-                if tool_calls.is_empty() {
-                    FinishReason::Stop
-                } else {
-                    FinishReason::ToolCalls
-                }
-            }),
-            replay_state: None,
-        }));
+        let reason = finish_reason.unwrap_or({
+            if tool_calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls }
+        });
+        let replay_state = replay::finish_state(
+                match protocol {
+                    ProtocolKind::OpenAiChatCompletions => "openai-completions",
+                    ProtocolKind::OpenAiResponses => "openai-responses",
+                    ProtocolKind::AnthropicMessages => "anthropic-messages",
+                },
+                &provider,
+                &requested_model,
+                response_model.as_deref(),
+                response_id.as_deref(),
+                &reason,
+                replay_blocks.into_values().collect(),
+            );
+        let _ = tx.send(Ok(StreamChunk::Finish { reason, replay_state: Some(replay_state) }));
     });
 
     Box::pin(tokio_stream_from_rx(rx))
@@ -1723,6 +1820,8 @@ mod tests {
             let chunks = futures::stream::iter([Ok::<_, LlmError>(bytes::Bytes::from(sse))]);
             let result = spawn_sse_translator(
                 protocol,
+                "provider".into(),
+                "model".into(),
                 chunks,
                 CancellationToken::new(),
                 DEFAULT_STREAM_IDLE_TIMEOUT_MS,
@@ -1938,10 +2037,10 @@ mod tests {
             .unwrap();
 
         let llm = ctx.get::<LlmRuntime>().unwrap();
-        for (prov, model, expected) in [
-            ("openai", "gpt-4o", "hi openai"),
-            ("openai-resp", "o3", "hi responses"),
-            ("anthropic", "claude-sonnet", "hi anthropic"),
+        for (prov, model, expected, api) in [
+            ("openai", "gpt-4o", "hi openai", "openai-completions"),
+            ("openai-resp", "o3", "hi responses", "openai-responses"),
+            ("anthropic", "claude-sonnet", "hi anthropic", "anthropic-messages"),
         ] {
             let mut stream = llm
                 .stream(GenerateOptions {
@@ -1966,12 +2065,20 @@ mod tests {
                 .unwrap();
 
             let mut acc = String::new();
+            let mut replay = None;
             while let Some(chunk) = stream.next().await {
-                if let StreamChunk::TextDelta { text, .. } = chunk.unwrap() {
-                    acc.push_str(&text);
+                match chunk.unwrap() {
+                    StreamChunk::TextDelta { text, .. } => acc.push_str(&text),
+                    StreamChunk::Finish { replay_state, .. } => replay = replay_state,
+                    _ => {}
                 }
             }
             assert_eq!(acc, expected);
+            let replay = replay.expect("successful protocol stream writes replay metadata");
+            assert_eq!(replay.response["api"], api);
+            assert_eq!(replay.response["provider"], prov);
+            assert_eq!(replay.response["model"], model);
+            assert_eq!(replay.blocks.unwrap(), vec![json!({"type":"text"})]);
         }
     }
 
