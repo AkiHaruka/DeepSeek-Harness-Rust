@@ -1,7 +1,7 @@
 //! Scoped tool registry and guarded execution pipeline (`ctx.tools`),
 //! aligned with `@deepseek-ai/dsh-tools`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -169,6 +169,47 @@ pub enum PreToolDecision {
     Allow,
     Deny { reason: String },
     Cancel,
+    Ask { reason: Option<String>, display_reason: Option<BTreeMap<String, String>> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApprovalOutcome {
+    Allow,
+    Rejected,
+    Cancelled,
+    Unavailable,
+}
+
+pub trait ToolApprovalPort: Send + Sync + 'static {
+    fn request<'a>(
+        &'a self,
+        ctx: &'a Context,
+        session_id: &'a SessionId,
+        tool_name: &'a str,
+        call_id: Option<&'a ToolCallId>,
+        reason: Option<&'a str>,
+        display_reason: Option<&'a BTreeMap<String, String>>,
+    ) -> BoxFuture<'a, Result<ToolApprovalOutcome, String>>;
+}
+
+pub struct ToolApprovalPortRegistration(pub Arc<dyn ToolApprovalPort>);
+
+pub fn register_tool_approval(ctx: &Context, port: Arc<dyn ToolApprovalPort>) {
+    ctx.provide_named("toolApproval", Arc::new(ToolApprovalPortRegistration(port)));
+}
+
+fn approval_error(call_id: ToolCallId, code: &str, message: String) -> ToolExecutionResult {
+    ToolExecutionResult {
+        call_id,
+        content: vec![ContentBlock::Text { text: message.clone() }],
+        is_error: true,
+        meta: Some(serde_json::json!({ "name": "ApprovalError", "code": code })),
+        value: None,
+        error: Some(ToolFailure {
+            message,
+            info: Some(ToolErrorInfo { name: "ApprovalError".into(), code: code.into(), reason: None }),
+        }),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +415,43 @@ impl ToolsService {
                 exec.call_id.clone(),
                 "Tool call cancelled",
             )),
+            PreToolDecision::Ask { reason, display_reason } => {
+                let port = scoped_ctx.get_named("toolApproval")
+                    .and_then(|service| service.downcast::<ToolApprovalPortRegistration>().ok());
+                if let Some(port) = port {
+                    match port.0.request(
+                        &scoped_ctx,
+                        &exec.session_id,
+                        &exec.name,
+                        Some(&exec.call_id),
+                        reason.as_deref(),
+                        display_reason.as_ref(),
+                    ).await.unwrap_or(ToolApprovalOutcome::Unavailable) {
+                        ToolApprovalOutcome::Allow => None,
+                        ToolApprovalOutcome::Rejected => Some(approval_error(
+                            exec.call_id.clone(),
+                            "APPROVAL_REJECTED",
+                            format!("the user rejected tool {:?}", exec.name),
+                        )),
+                        ToolApprovalOutcome::Cancelled => Some(approval_error(
+                            exec.call_id.clone(),
+                            "APPROVAL_CANCELLED",
+                            format!("approval for tool {:?} was cancelled", exec.name),
+                        )),
+                        ToolApprovalOutcome::Unavailable => Some(approval_error(
+                            exec.call_id.clone(),
+                            "APPROVAL_UNAVAILABLE",
+                            format!("tool {:?} requires approval (not yet supported)", exec.name),
+                        )),
+                    }
+                } else {
+                    Some(approval_error(
+                        exec.call_id.clone(),
+                        "APPROVAL_UNAVAILABLE",
+                        format!("tool {:?} requires approval (not yet supported)", exec.name),
+                    ))
+                }
+            }
         };
         let tool = self.get(&exec.name);
         PreparedTool {
@@ -731,6 +809,74 @@ mod tests {
             model_provider: None,
             model_name: None,
         }
+    }
+
+    struct FixedApproval(ToolApprovalOutcome);
+
+    impl ToolApprovalPort for FixedApproval {
+        fn request<'a>(
+            &'a self,
+            _ctx: &'a Context,
+            _session_id: &'a SessionId,
+            _tool_name: &'a str,
+            _call_id: Option<&'a ToolCallId>,
+            _reason: Option<&'a str>,
+            _display_reason: Option<&'a BTreeMap<String, String>>,
+        ) -> BoxFuture<'a, Result<ToolApprovalOutcome, String>> {
+            Box::pin(async move { Ok(self.0) })
+        }
+    }
+
+    fn ask_decision() -> PreToolDecision {
+        PreToolDecision::Ask { reason: None, display_reason: None }
+    }
+
+    #[tokio::test]
+    async fn ask_allow_continues_tool_execution() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        tools.register(Arc::new(EchoTool));
+        register_tool_approval(&ctx, Arc::new(FixedApproval(ToolApprovalOutcome::Allow)));
+        let _ask = ctx.on_waterfall::<ToolExecution, PreToolDecision, _>(
+            "tools/pre-execute", EventOptions::default(), |_, _| Box::pin(async { ask_decision() }),
+        );
+
+        let result = tools.execute_one(make_exec("echo", "approved")).await;
+        assert!(!result.is_error);
+        assert!(matches!(&result.content[0], ContentBlock::Text { text } if text == "approved"));
+    }
+
+    #[tokio::test]
+    async fn ask_rejected_returns_structured_approval_error() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        tools.register(Arc::new(EchoTool));
+        register_tool_approval(&ctx, Arc::new(FixedApproval(ToolApprovalOutcome::Rejected)));
+        let _ask = ctx.on_waterfall::<ToolExecution, PreToolDecision, _>(
+            "tools/pre-execute", EventOptions::default(), |_, _| Box::pin(async { ask_decision() }),
+        );
+
+        let result = tools.execute_one(make_exec("echo", "denied")).await;
+        assert!(result.is_error);
+        let info = result.error.as_ref().and_then(|error| error.info.as_ref()).unwrap();
+        assert_eq!(info.name, "ApprovalError");
+        assert_eq!(info.code, "APPROVAL_REJECTED");
+    }
+
+    #[tokio::test]
+    async fn ask_without_approval_port_returns_unavailable_error() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        tools.register(Arc::new(EchoTool));
+        let _ask = ctx.on_waterfall::<ToolExecution, PreToolDecision, _>(
+            "tools/pre-execute", EventOptions::default(), |_, _| Box::pin(async { ask_decision() }),
+        );
+
+        let result = tools.execute_one(make_exec("echo", "denied")).await;
+        assert!(result.is_error);
+        let info = result.error.as_ref().and_then(|error| error.info.as_ref()).unwrap();
+        assert_eq!(info.name, "ApprovalError");
+        assert_eq!(info.code, "APPROVAL_UNAVAILABLE");
     }
 
     #[tokio::test]

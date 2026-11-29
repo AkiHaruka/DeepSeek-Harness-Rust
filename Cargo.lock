@@ -1317,6 +1317,7 @@ dependencies = [
  "dsh-session",
  "dsh-session-projection",
  "dsh-system-prompt",
+ "dsh-tools",
  "dsh-util",
  "landlock",
  "parking_lot",
