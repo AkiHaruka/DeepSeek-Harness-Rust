@@ -251,7 +251,8 @@ impl Inner {
                 && matches!(settle.name.as_str(), "read_image" | "cua");
             let mut substituted = direct_image;
             if direct_image {
-                program_value = Some(json!({ "__dshPtcImage": true, "attachment": image_blocks[0] }));
+                program_value =
+                    Some(json!({ "__dshPtcImage": true, "attachment": image_blocks[0] }));
             } else if !result.is_error && !image_blocks.is_empty() {
                 let refs = image_blocks
                     .iter()
@@ -263,7 +264,9 @@ impl Inner {
                     })
                     .collect::<HashMap<_, _>>();
                 let mut matched = HashSet::new();
-                let candidate = program_value.clone().or_else(|| serde_json::from_str::<Value>(&txt).ok());
+                let candidate = program_value
+                    .clone()
+                    .or_else(|| serde_json::from_str::<Value>(&txt).ok());
                 if let Some(value) = candidate {
                     let value = substitute_image_entries(&value, &refs, &mut matched);
                     if refs.len() == matched.len() {
@@ -322,11 +325,21 @@ impl Inner {
                     None,
                 );
             }
-            if result.is_error { Err(txt) } else if let Some(value) = program_value { Ok(value) } else { Ok(Value::String(txt)) }
+            if result.is_error {
+                Err(txt)
+            } else if let Some(value) = program_value {
+                Ok(value)
+            } else {
+                Ok(Value::String(txt))
+            }
         } else if result.is_error {
             Err(extract_text_content(&result.content, "\n", true))
         } else {
-            Ok(Value::String(extract_text_content(&result.content, "\n", true)))
+            Ok(Value::String(extract_text_content(
+                &result.content,
+                "\n",
+                true,
+            )))
         };
         {
             let mut state = self.state.lock();

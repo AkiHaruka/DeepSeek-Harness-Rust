@@ -624,7 +624,7 @@ async fn run_quickjs_context(
                         const raw = await globalThis.__dsh_call_tool(name, JSON.stringify(args ?? {}));
                         const res = JSON.parse(raw);
                         if (!res.ok) {
-                            throw new Error(res.error || ('tool ' + name + ' failed'));
+                            throw new globalThis.ToolCallError(res.error || ('tool ' + name + ' failed'), name);
                         }
                         const value = res.value;
                         if (typeof value === 'string') return value;
@@ -1259,7 +1259,10 @@ impl ToolExecutor for PtcToolExecutor {
     }
 
     fn describe(&self, visible_tools: &[ToolSchema]) -> Vec<ToolSchema> {
-        let mut out = vec![Self::run_code_schema(self.runtime.program_format() == PtcProgramFormat::FunctionBody, self.runtime.sandbox_mode().is_some())];
+        let mut out = vec![Self::run_code_schema(
+            self.runtime.program_format() == PtcProgramFormat::FunctionBody,
+            self.runtime.sandbox_mode().is_some(),
+        )];
         for tool in visible_tools {
             if self
                 .cfg
@@ -1287,7 +1290,11 @@ impl ToolExecutor for PtcToolExecutor {
             .collect::<Vec<_>>();
         vec![
             ("tools:ptc-only".into(), 80, PTC_ONLY_INSTRUCTION.into()),
-            ("tools:sdk".into(), 85, render_tools_sdk(&sdk_tools)),
+            (
+                "tools:sdk".into(),
+                85,
+                render_tools_sdk(&sdk_tools, self.runtime.program_format()),
+            ),
         ]
     }
 
@@ -1678,6 +1685,67 @@ mod tests {
         let ctx = Context::root();
         let runtime = PtcRuntimeService::new(&ctx, PtcRuntimeConfig::default());
         runtime.reset().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_nested_tool_rejects_with_tool_call_error() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        struct Failing;
+        impl ToolDefinition for Failing {
+            fn schema(&self) -> ToolSchema {
+                ToolSchema {
+                    defer_loading: None,
+                    name: "explode".into(),
+                    description: "always fails".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                exec: &'a ToolExecution,
+            ) -> BoxFuture<'a, ToolExecutionResult> {
+                Box::pin(
+                    async move { ToolExecutionResult::err_text(exec.call_id.clone(), "kaboom") },
+                )
+            }
+        }
+        tools.register(Arc::new(Failing));
+        PtcRuntimePlugin
+            .apply(&ctx, json!({ "programFormat": "function-body" }))
+            .await
+            .unwrap();
+        let runtime = ctx.get::<PtcRuntimeService>().unwrap();
+        let out = runtime
+            .execute_program(
+                "try { await tools.explode({}); } catch (error) { inspect(error.name, '|', error.toolName, '|', error.message); }",
+                CancellationToken::new(),
+                Arc::new(move |name: String, args: Value| {
+                    let tools = tools.clone();
+                    Box::pin(async move {
+                        let exec = ToolExecution {
+                            call_id: ToolCallId::new("sub-1"),
+                            name,
+                            raw_arguments: serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
+                            arguments: args,
+                            session_id: SessionId::new("ptc-error"),
+                            scope: None,
+                            cancel: CancellationToken::new(),
+                            model_provider: None,
+                            model_name: None,
+                        };
+                        let result = tools.execute_one(exec).await;
+                        if result.is_error {
+                            Err(extract_text_content(&result.content, "\n", true))
+                        } else {
+                            Ok(extract_text_content(&result.content, "\n", true).into())
+                        }
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.inspected, vec!["ToolCallError | explode | kaboom"]);
     }
 
     #[tokio::test]

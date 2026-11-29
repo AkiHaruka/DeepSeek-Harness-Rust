@@ -1,6 +1,6 @@
 # PTC Full Alignment Map
 
-Status: **partial overall — task-30 rootCallId persistence and sandbox controls are implemented with tests and upstream consumer smoke. Remaining partial rows are the function-body runtime flavor and the nested ToolCallError class/value projection.**
+Status: **aligned on the surfaces this map covers: schema/flavor text, success and error rendering, truncation, timeout, subcalls, staged scheduling, dispatch logs, rootCallId, sandbox controls, retained state, image substitution, the `tools:sdk` section, and the nested `ToolCallError` projection all have source comparison, keyless tests, and upstream evidence. Evidence limits are listed at the end of this document.**
 
 Scope: Rust HEAD `7ca677b`; upstream TypeScript baseline `4b399c39a6d1479cd84ca591b4d7c88e24d38a96`.
 
@@ -49,6 +49,7 @@ Function-body runtime substitutes:
 
 - Description program phrase: `the BODY of an async function (erasable syntax only; top-level `await` and `return` work)`.
 - `code` description: `The program: the body of an async TypeScript function.`
+- `tools:sdk` section phrase: `the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped)`.
 
 ## 3. Exact success contract
 
@@ -202,6 +203,9 @@ Rust must add:
 - Upstream rootCallId smoke: `createRunCodeTransport` persists `rootCallId` on both dispatch-start and settled dispatch events with canonical `root:ptc:1`.
 - Upstream sandbox-schema smoke: confined runtime schema exposes the exact escalation enum, justification text, and description guidance.
 - Upstream sandbox-escalation smoke: `validateEscalationArgs` and `approveEscalation` accept the Rust argument/approval fixture.
+- Rust `tools:sdk` tests: the function-body and script phrases differ exactly as upstream; declarations emit `ToolArgsMap`, `ToolOutputMap`, `ToolName`, `ToolCallError`, and the mapped `declare const tools`; tools are lexicographically ordered; `read_image` returns `Image` and `cua` returns `Image | unknown`; the bash example appears only for a compatible `bash` schema.
+- Rust nested-error test: a failing tool binding rejects with `ToolCallError` carrying `toolName`, and a program that catches it observes `ToolCallError | explode | kaboom`.
+- Evidence limit: the installed desktop build is `0.2.2-rc.5`, whose `renderToolsSdk` still emits the earlier `return`/`console.log` phrasing. Rust matches the declared baseline source `4b399c39a6`, so the section text is source-derived rather than diffed against that older installed build.
 - Markdown relative-link check: `findViolations` returned `[]` for this document.
 
-Task-25 and task-30 rows now have source comparison, keyless tests, and upstream consumer smoke. The overall PTC surface remains **partial** for the function-body runtime flavor and the nested ToolCallError class/value projection.
+Every row above now carries source comparison, keyless tests, and the evidence listed in this section. The one recorded evidence limit is the installed-build mismatch noted for the `tools:sdk` text.
