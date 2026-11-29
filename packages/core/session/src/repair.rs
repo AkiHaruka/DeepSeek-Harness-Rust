@@ -4,9 +4,8 @@
 use dsh_llm::{create_tool_result_message, ContentBlock};
 use dsh_util::{MessageId, SessionSeq, ToolCallId};
 use indexmap::IndexMap;
-use serde_json::json;
 
-use crate::types::{SessionEvent, SessionEventData, SurfaceOp, TurnEndReason};
+use crate::types::{SessionEvent, SessionEventData, SurfaceOp, ToolResultError, TurnEndReason};
 
 pub const TOOL_NOT_STARTED: &str = "TOOL_NOT_STARTED";
 pub const TOOL_OUTCOME_UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN";
@@ -136,9 +135,17 @@ impl ToolCallRecovery {
                 seq
             ));
             let err_obj = if started {
-                json!({ "name": "ToolOutcomeUnknownError", "code": TOOL_OUTCOME_UNKNOWN })
+                ToolResultError {
+                    name: "ToolOutcomeUnknownError".into(),
+                    code: TOOL_OUTCOME_UNKNOWN.into(),
+                    reason: None,
+                }
             } else {
-                json!({ "name": "ToolNotStartedError", "code": TOOL_NOT_STARTED })
+                ToolResultError {
+                    name: "ToolNotStartedError".into(),
+                    code: TOOL_NOT_STARTED.into(),
+                    reason: None,
+                }
             };
             out.push(SessionEvent {
                 payload: SessionEventData::ToolResult {

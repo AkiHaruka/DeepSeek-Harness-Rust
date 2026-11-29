@@ -315,7 +315,7 @@ pub enum SessionEventData {
         turn: u64,
         step: u64,
         message: ToolResultMessage,
-        error: Option<Value>,
+        error: Option<ToolResultError>,
         meta: Option<Value>,
     },
     RequestHeader {
@@ -450,6 +450,18 @@ pub enum SessionEventData {
         event_type: String,
         data: Value,
     },
+}
+
+/// Failure identity carried by `tool/result` outside model content.
+/// Upstream declares exactly `{ name, code, reason? }` and allows it only when the
+/// result message has `isError: true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResultError {
+    pub name: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -662,7 +674,7 @@ impl Serialize for SessionEvent {
             } => {
                 let mut obj = json!({ "turn": turn, "step": step, "message": message });
                 if let Some(e) = error {
-                    obj["error"] = e.clone();
+                    obj["error"] = serde_json::to_value(e).unwrap_or(Value::Null);
                 }
                 if let Some(m) = meta {
                     obj["meta"] = m.clone();
@@ -1120,7 +1132,7 @@ fn parse_event_payload(
                 turn: u64,
                 step: u64,
                 message: ToolResultMessage,
-                error: Option<Value>,
+                error: Option<ToolResultError>,
                 meta: Option<Value>,
             }
             let d: D = serde_json::from_value(data).map_err(err)?;

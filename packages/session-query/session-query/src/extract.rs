@@ -48,12 +48,8 @@ pub fn extract_session_event_text(event: &SessionEvent) -> String {
         SessionEventData::ToolResult { message, error, .. } => {
             let mut parts = vec![blocks_text(&message.content)];
             if let Some(err) = error {
-                if let Some(name) = err.get("name").and_then(|v| v.as_str()) {
-                    parts.push(name.to_string());
-                }
-                if let Some(code) = err.get("code").and_then(|v| v.as_str()) {
-                    parts.push(code.to_string());
-                }
+                parts.push(err.name.clone());
+                parts.push(err.code.clone());
             }
             join_non_empty(parts)
         }

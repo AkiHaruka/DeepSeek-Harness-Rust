@@ -273,7 +273,7 @@ impl Plugin for HeadlessRunnerPlugin {
                                     "result": result_text,
                                 });
                                 if let Some(err) = error {
-                                    obj["error"] = err.clone();
+                                    obj["error"] = serde_json::to_value(err).unwrap_or(serde_json::Value::Null);
                                 }
                                 println!(
                                     "{}",
