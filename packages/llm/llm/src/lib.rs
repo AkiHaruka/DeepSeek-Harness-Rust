@@ -4,6 +4,7 @@
 pub mod assembler;
 pub mod assistant_stream;
 pub mod content;
+pub mod error;
 pub mod message;
 pub mod runtime;
 pub mod types;

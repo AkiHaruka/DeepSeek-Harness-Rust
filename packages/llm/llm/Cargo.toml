@@ -11,6 +11,7 @@ dsh-cordis.workspace = true
 dsh-util.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
