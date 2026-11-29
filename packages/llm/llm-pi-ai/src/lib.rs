@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use dsh_attachment::AttachmentStore;
 use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
 use dsh_credentials::CredentialsService;
@@ -24,10 +24,10 @@ use dsh_llm::{
 use dsh_util::ToolCallId;
 use futures::{Stream, StreamExt};
 use parking_lot::RwLock;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
@@ -66,6 +66,10 @@ pub struct PiAiModelProfile {
     #[serde(default, rename = "input", alias = "inputModalities")]
     pub input_modalities: Option<Vec<String>>,
     #[serde(default)]
+    pub reasoning_efforts: Option<HashMap<String, Option<String>>>,
+    #[serde(default)]
+    pub compat: Option<Value>,
+    #[serde(default)]
     pub system_prompt_update: Option<SystemPromptUpdate>,
     #[serde(default)]
     pub tool_update: Option<ToolUpdate>,
@@ -100,6 +104,8 @@ pub struct PiAiProviderProfile {
     pub default_max_tokens: Option<u32>,
     #[serde(default)]
     pub max_image_bytes: Option<usize>,
+    #[serde(default)]
+    pub retry_policy: Option<ResolvedRetryPolicy>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,12 +143,32 @@ fn insert_optional_max_tokens(body: &mut Value, field: &str, max_tokens: Option<
     }
 }
 
+fn resolve_reasoning_effort<'a>(
+    model: Option<&'a PiAiModelProfile>,
+    effort: &'a str,
+) -> Option<&'a str> {
+    match model.and_then(|model| model.reasoning_efforts.as_ref()) {
+        Some(efforts) => efforts.get(effort).and_then(Option::as_deref),
+        None if effort != "off" => Some(effort),
+        None => None,
+    }
+}
+
 fn builtin_route_defaults(provider_id: &str) -> Option<(ProtocolKind, &'static str)> {
     match provider_id.trim().to_ascii_lowercase().as_str() {
-        "openrouter" => Some((ProtocolKind::OpenAiChatCompletions, "https://openrouter.ai/api/v1")),
-        "openai" => Some((ProtocolKind::OpenAiChatCompletions, "https://api.openai.com/v1")),
+        "openrouter" => Some((
+            ProtocolKind::OpenAiChatCompletions,
+            "https://openrouter.ai/api/v1",
+        )),
+        "openai" => Some((
+            ProtocolKind::OpenAiChatCompletions,
+            "https://api.openai.com/v1",
+        )),
         "anthropic" => Some((ProtocolKind::AnthropicMessages, "https://api.anthropic.com")),
-        "deepseek" => Some((ProtocolKind::AnthropicMessages, "https://api.deepseek.com/anthropic")),
+        "deepseek" => Some((
+            ProtocolKind::AnthropicMessages,
+            "https://api.deepseek.com/anthropic",
+        )),
         _ => None,
     }
 }
@@ -223,7 +249,11 @@ impl PiAiRouteAdapter {
         Ok(None)
     }
 
-    async fn prepare_headers(&self, model: &str, api_key: Option<&str>) -> Result<HeaderMap, LlmError> {
+    async fn prepare_headers(
+        &self,
+        model: &str,
+        api_key: Option<&str>,
+    ) -> Result<HeaderMap, LlmError> {
         let protocol = self.resolved_protocol();
         let mut raw = BTreeMap::new();
         for (k, v) in &self.profile.headers {
@@ -232,7 +262,8 @@ impl PiAiRouteAdapter {
         if let Some(key) = api_key {
             match protocol {
                 ProtocolKind::AnthropicMessages => {
-                    raw.entry("x-api-key".into()).or_insert_with(|| key.to_string());
+                    raw.entry("x-api-key".into())
+                        .or_insert_with(|| key.to_string());
                 }
                 ProtocolKind::OpenAiChatCompletions | ProtocolKind::OpenAiResponses => {
                     raw.entry("authorization".into())
@@ -256,8 +287,10 @@ impl PiAiRouteAdapter {
 
         let mut hdrs = HeaderMap::new();
         for (k, v) in wf.headers {
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
-            {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(&v),
+            ) {
                 hdrs.insert(hn, hv);
             }
         }
@@ -307,7 +340,11 @@ impl PiAiRouteAdapter {
         Ok(endpoint)
     }
 
-    fn inline_image_base64(&self, att: &Value, remaining_budget: &mut usize) -> Option<(String, String)> {
+    fn inline_image_base64(
+        &self,
+        att: &Value,
+        remaining_budget: &mut usize,
+    ) -> Option<(String, String)> {
         let store = self.ctx.get::<AttachmentStore>()?;
         let att_id = att
             .get("attachmentId")
@@ -328,10 +365,17 @@ impl PiAiRouteAdapter {
     }
 
     fn build_request_body(&self, opts: &GenerateOptions) -> Value {
-        let max_tokens = resolve_request_max_tokens(
-            opts.max_tokens,
-            self.profile.models.iter().find(|model| model.id == opts.model),
-        );
+        let model = self
+            .profile
+            .models
+            .iter()
+            .find(|model| model.id == opts.model);
+        let max_tokens = resolve_request_max_tokens(opts.max_tokens, model);
+        let reasoning_effort = opts
+            .reasoning_effort
+            .as_ref()
+            .map(|effort| effort.as_str())
+            .and_then(|effort| resolve_reasoning_effort(model, effort));
         let mut image_budget = self
             .profile
             .max_image_bytes
@@ -361,10 +405,8 @@ impl PiAiRouteAdapter {
                 if let Some(ref stop) = opts.stop {
                     body["stop"] = json!(stop);
                 }
-                if let Some(ref eff) = opts.reasoning_effort
-                    && eff.as_str() != "off"
-                {
-                    body["reasoning_effort"] = json!(eff.as_str());
+                if let Some(effort) = reasoning_effort {
+                    body["reasoning_effort"] = json!(effort);
                 }
                 if let Some(ref tools) = opts.tools
                     && !tools.is_empty()
@@ -390,7 +432,8 @@ impl PiAiRouteAdapter {
             ProtocolKind::OpenAiResponses => {
                 let mut input_items = Vec::new();
                 for rm in &opts.messages {
-                    input_items.extend(self.serialize_openai_responses_items(rm, &mut image_budget));
+                    input_items
+                        .extend(self.serialize_openai_responses_items(rm, &mut image_budget));
                 }
                 let mut body = json!({
                     "model": opts.model,
@@ -406,10 +449,8 @@ impl PiAiRouteAdapter {
                 if let Some(t) = opts.temperature {
                     body["temperature"] = json!(t);
                 }
-                if let Some(ref eff) = opts.reasoning_effort
-                    && eff.as_str() != "off"
-                {
-                    body["reasoning"] = json!({ "effort": eff.as_str() });
+                if let Some(effort) = reasoning_effort {
+                    body["reasoning"] = json!({ "effort": effort });
                 }
                 if let Some(ref tools) = opts.tools
                     && !tools.is_empty()
@@ -473,7 +514,11 @@ impl PiAiRouteAdapter {
         }
     }
 
-    fn serialize_openai_chat_message(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+    fn serialize_openai_chat_message(
+        &self,
+        rm: &RequestMessage,
+        img_budget: &mut usize,
+    ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::System(s)) => {
                 vec![json!({ "role": "system", "content": extract_text(&s.content) })]
@@ -551,7 +596,9 @@ impl PiAiRouteAdapter {
                 } => {
                     if *offloaded == Some(true) {
                         parts.push(json!({ "type": "text", "text": "[image omitted]" }));
-                    } else if let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget) {
+                    } else if let Some((mime, b64)) =
+                        self.inline_image_base64(attachment, img_budget)
+                    {
                         parts.push(json!({
                             "type": "image_url",
                             "image_url": { "url": format!("data:{mime};base64,{b64}") }
@@ -561,15 +608,17 @@ impl PiAiRouteAdapter {
                 _ => {}
             }
         }
-        if parts.len() == 1
-            && parts[0].get("type").and_then(|v| v.as_str()) == Some("text")
-        {
+        if parts.len() == 1 && parts[0].get("type").and_then(|v| v.as_str()) == Some("text") {
             return parts[0].get("text").cloned().unwrap_or(json!(""));
         }
         Value::Array(parts)
     }
 
-    fn serialize_openai_responses_items(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+    fn serialize_openai_responses_items(
+        &self,
+        rm: &RequestMessage,
+        img_budget: &mut usize,
+    ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::Tool(tr)) => {
                 vec![json!({
@@ -598,11 +647,14 @@ impl PiAiRouteAdapter {
                     }
                 }
                 if !text.is_empty() {
-                    items.insert(0, json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{ "type": "output_text", "text": text }],
-                    }));
+                    items.insert(
+                        0,
+                        json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": text }],
+                        }),
+                    );
                 }
                 items
             }
@@ -630,7 +682,11 @@ impl PiAiRouteAdapter {
         }
     }
 
-    fn serialize_anthropic_messages(&self, rm: &RequestMessage, img_budget: &mut usize) -> Vec<Value> {
+    fn serialize_anthropic_messages(
+        &self,
+        rm: &RequestMessage,
+        img_budget: &mut usize,
+    ) -> Vec<Value> {
         match rm {
             RequestMessage::Durable(Message::System(_)) => Vec::new(),
             RequestMessage::Durable(Message::Developer(d)) => vec![json!({
@@ -722,7 +778,7 @@ impl LlmAdapter for PiAiRouteAdapter {
     }
 
     fn retry_policy(&self) -> Option<ResolvedRetryPolicy> {
-        Some(ResolvedRetryPolicy::default())
+        Some(self.profile.retry_policy.clone().unwrap_or_default())
     }
 
     fn list_models<'a>(&'a self) -> BoxFuture<'a, Result<Vec<LlmModelInfo>, LlmError>> {
@@ -757,9 +813,7 @@ impl LlmAdapter for PiAiRouteAdapter {
             Ok(LlmResolvedModelInfo {
                 provider: self.provider_id.clone(),
                 id: model_id.clone(),
-                name: found
-                    .and_then(|m| m.name.clone())
-                    .unwrap_or(model_id),
+                name: found.and_then(|m| m.name.clone()).unwrap_or(model_id),
                 context: Some(LlmModelContext {
                     context_window: found
                         .and_then(|m| m.context_window)
@@ -904,9 +958,17 @@ where
                         {
                             let _ = tx.send(Ok(StreamChunk::Usage {
                                 usage: TokenUsage {
-                                    input_tokens: usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                    output_tokens: usage.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                    total_tokens: usage.get("total_tokens").and_then(|v| v.as_u64()),
+                                    input_tokens: usage
+                                        .get("prompt_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0),
+                                    output_tokens: usage
+                                        .get("completion_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0),
+                                    total_tokens: usage
+                                        .get("total_tokens")
+                                        .and_then(|v| v.as_u64()),
                                     cache_read_tokens: None,
                                     cache_write_tokens: None,
                                     reasoning_tokens: None,
@@ -917,7 +979,8 @@ where
                             && let Some(c0) = choices.first()
                         {
                             if let Some(delta) = c0.get("delta") {
-                                if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                                if let Some(r) =
+                                    delta.get("reasoning_content").and_then(|v| v.as_str())
                                     && !r.is_empty()
                                 {
                                     if !reasoning_started {
@@ -951,13 +1014,21 @@ where
                                         text: t.to_string(),
                                     }));
                                 }
-                                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                                if let Some(tcs) =
+                                    delta.get("tool_calls").and_then(|v| v.as_array())
+                                {
                                     for tc in tcs {
-                                        let tc_idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                        let tc_idx =
+                                            tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0)
+                                                as usize;
                                         let entry = tool_calls.entry(tc_idx).or_insert_with(|| {
                                             let bidx = next_block_idx;
                                             next_block_idx += 1;
-                                            let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
+                                            let id = tc
+                                                .get("id")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("call_0")
+                                                .to_string();
                                             let _ = tx.send(Ok(StreamChunk::BlockStart {
                                                 index: bidx,
                                                 block_type: ContentBlockType::ToolCall,
@@ -967,7 +1038,11 @@ where
                                         if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                                             entry.0 = id.to_string();
                                         }
-                                        if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) {
+                                        if let Some(name) = tc
+                                            .get("function")
+                                            .and_then(|f| f.get("name"))
+                                            .and_then(|v| v.as_str())
+                                        {
                                             entry.1 = name.to_string();
                                         }
                                         let delta_args = tc
@@ -979,7 +1054,11 @@ where
                                             let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
                                                 index: bidx,
                                                 id: ToolCallId::new(entry.0.clone()),
-                                                name: if entry.1.is_empty() { None } else { Some(entry.1.clone()) },
+                                                name: if entry.1.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(entry.1.clone())
+                                                },
                                                 arguments_delta: delta_args.to_string(),
                                             }));
                                         }
@@ -1037,14 +1116,30 @@ where
                             }
                             "response.output_item.added" => {
                                 if let Some(item) = val.get("item")
-                                    && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                                    && item.get("type").and_then(|v| v.as_str())
+                                        == Some("function_call")
                                 {
-                                    let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                    let out_idx = val
+                                        .get("output_index")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0)
+                                        as usize;
                                     let bidx = next_block_idx;
                                     next_block_idx += 1;
-                                    let cid = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
-                                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    tool_calls.insert(out_idx, (cid.clone(), name.clone(), bidx.to_string()));
+                                    let cid = item
+                                        .get("call_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("call_0")
+                                        .to_string();
+                                    let name = item
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    tool_calls.insert(
+                                        out_idx,
+                                        (cid.clone(), name.clone(), bidx.to_string()),
+                                    );
                                     let _ = tx.send(Ok(StreamChunk::BlockStart {
                                         index: bidx,
                                         block_type: ContentBlockType::ToolCall,
@@ -1058,7 +1153,10 @@ where
                                 }
                             }
                             "response.function_call_arguments.delta" => {
-                                let out_idx = val.get("output_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let out_idx =
+                                    val.get("output_index")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0) as usize;
                                 let d = val.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                                 if let Some((cid, name, bidx_s)) = tool_calls.get(&out_idx)
                                     && let Ok(bidx) = bidx_s.parse::<usize>()
@@ -1075,9 +1173,17 @@ where
                                 if let Some(u) = val.get("response").and_then(|r| r.get("usage")) {
                                     let _ = tx.send(Ok(StreamChunk::Usage {
                                         usage: TokenUsage {
-                                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                            total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()),
+                                            input_tokens: u
+                                                .get("input_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            output_tokens: u
+                                                .get("output_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            total_tokens: u
+                                                .get("total_tokens")
+                                                .and_then(|v| v.as_u64()),
                                             cache_read_tokens: None,
                                             cache_write_tokens: None,
                                             reasoning_tokens: None,
@@ -1100,7 +1206,8 @@ where
                             .unwrap_or("");
                         match ev_type {
                             "content_block_start" => {
-                                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let idx =
+                                    val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                                 let cb = val.get("content_block").unwrap_or(&Value::Null);
                                 match cb.get("type").and_then(|v| v.as_str()) {
                                     Some("thinking") => {
@@ -1110,9 +1217,20 @@ where
                                         }));
                                     }
                                     Some("tool_use") => {
-                                        let cid = cb.get("id").and_then(|v| v.as_str()).unwrap_or("call_0").to_string();
-                                        let name = cb.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        tool_calls.insert(idx, (cid.clone(), name.clone(), idx.to_string()));
+                                        let cid = cb
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("call_0")
+                                            .to_string();
+                                        let name = cb
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        tool_calls.insert(
+                                            idx,
+                                            (cid.clone(), name.clone(), idx.to_string()),
+                                        );
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: idx,
                                             block_type: ContentBlockType::ToolCall,
@@ -1133,7 +1251,8 @@ where
                                 }
                             }
                             "content_block_delta" => {
-                                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let idx =
+                                    val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                                 let d = val.get("delta").unwrap_or(&Value::Null);
                                 match d.get("type").and_then(|v| v.as_str()) {
                                     Some("text_delta") => {
@@ -1145,7 +1264,8 @@ where
                                         }
                                     }
                                     Some("thinking_delta") => {
-                                        if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
+                                        if let Some(t) = d.get("thinking").and_then(|v| v.as_str())
+                                        {
                                             let _ = tx.send(Ok(StreamChunk::ReasoningDelta {
                                                 index: idx,
                                                 text: t.to_string(),
@@ -1153,7 +1273,8 @@ where
                                         }
                                     }
                                     Some("input_json_delta") => {
-                                        if let Some(pj) = d.get("partial_json").and_then(|v| v.as_str())
+                                        if let Some(pj) =
+                                            d.get("partial_json").and_then(|v| v.as_str())
                                             && let Some((cid, name, _)) = tool_calls.get(&idx)
                                         {
                                             let _ = tx.send(Ok(StreamChunk::ToolCallDelta {
@@ -1171,8 +1292,14 @@ where
                                 if let Some(u) = val.get("usage") {
                                     let _ = tx.send(Ok(StreamChunk::Usage {
                                         usage: TokenUsage {
-                                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                            input_tokens: u
+                                                .get("input_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
+                                            output_tokens: u
+                                                .get("output_tokens")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0),
                                             total_tokens: None,
                                             cache_read_tokens: None,
                                             cache_write_tokens: None,
@@ -1304,8 +1431,9 @@ where
 mod tests {
     use super::*;
     use axum::routing::post;
-    use axum::{body::Body, response::IntoResponse, Router};
+    use axum::{Router, body::Body, response::IntoResponse};
     use dsh_llm::RequestUserInput;
+    use dsh_util::ReasoningEffortId;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 
@@ -1317,6 +1445,71 @@ mod tests {
         assert_eq!(
             model.input_modalities.unwrap(),
             vec!["text".to_string(), "image".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_retry_policy_uses_configured_mode() {
+        let ctx = Context::root();
+        let adapter = PiAiRouteAdapter {
+            ctx,
+            provider_id: "test".into(),
+            profile: serde_json::from_value(json!({
+                "retryPolicy": {"mode": "always"}
+            }))
+            .unwrap(),
+            client: Client::new(),
+        };
+
+        assert_eq!(
+            adapter.retry_policy().unwrap().mode,
+            dsh_llm::RetryMode::Always
+        );
+    }
+
+    #[test]
+    fn model_reasoning_efforts_map_wire_values_and_suppress_null_efforts() {
+        let ctx = Context::root();
+        let adapter = PiAiRouteAdapter {
+            ctx,
+            provider_id: "test".into(),
+            profile: serde_json::from_value(json!({
+                "protocol": "openai-completions",
+                "models": [{
+                    "id": "m",
+                    "reasoningEfforts": {"off": null, "high": "high"},
+                    "compat": {"supportsDeveloperRole": true}
+                }]
+            }))
+            .unwrap(),
+            client: Client::new(),
+        };
+
+        let build_body = |effort: &str| {
+            adapter.build_request_body(&GenerateOptions {
+                provider: "test".into(),
+                model: "m".into(),
+                reasoning_effort: Some(ReasoningEffortId::new(effort)),
+                messages: Vec::new(),
+                system: None,
+                tools: None,
+                tool_history: None,
+                temperature: None,
+                max_tokens: None,
+                stop: None,
+                cancel: CancellationToken::new(),
+                session_id: None,
+                purpose: None,
+            })
+        };
+
+        let high = build_body("high");
+        assert_eq!(high["reasoning_effort"], json!("high"));
+        let off = build_body("off");
+        assert!(off.get("reasoning_effort").is_none());
+        assert_eq!(
+            adapter.profile.models[0].compat,
+            Some(json!({"supportsDeveloperRole": true}))
         );
     }
 
@@ -1346,8 +1539,7 @@ mod tests {
         );
         assert_eq!(declared_body, json!({"max_tokens":4096}));
 
-        let undeclared_model: PiAiModelProfile =
-            serde_json::from_value(json!({"id":"m"})).unwrap();
+        let undeclared_model: PiAiModelProfile = serde_json::from_value(json!({"id":"m"})).unwrap();
         let mut undeclared_body = json!({});
         insert_optional_max_tokens(
             &mut undeclared_body,
@@ -1367,7 +1559,10 @@ mod tests {
             "max_tokens",
             resolve_request_max_tokens(
                 None,
-                route_with_default.models.iter().find(|model| model.id == "m"),
+                route_with_default
+                    .models
+                    .iter()
+                    .find(|model| model.id == "m"),
             ),
         );
         assert_eq!(route_default_body, json!({}));
@@ -1518,7 +1713,10 @@ mod tests {
             .await
             .unwrap();
         let llm = ctx.get::<LlmRuntime>().unwrap();
-        let resolved = llm.resolve_model("openrouter", "inclusionai/ling-3.0-flash").await.unwrap();
+        let resolved = llm
+            .resolve_model("openrouter", "inclusionai/ling-3.0-flash")
+            .await
+            .unwrap();
         assert_eq!(resolved.context.unwrap().context_window, 1_000_000);
     }
 }
