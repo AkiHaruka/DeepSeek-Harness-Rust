@@ -38,7 +38,27 @@ pub trait ProjectionDefinition: Send + Sync + 'static {
     fn view(&self, state: &Value) -> Option<Value> {
         Some(state.clone())
     }
+
+    /// Validate a client-facing view before returning or publishing it.
+    /// Definitions without a wire schema keep the historical pass-through behavior.
+    fn validate_view(&self, _view: &Value) -> Result<(), String> {
+        Ok(())
+    }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionViewError {
+    pub key: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for ProjectionViewError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "session projection {:?} view is invalid: {}", self.key, self.message)
+    }
+}
+
+impl std::error::Error for ProjectionViewError {}
 
 #[derive(Clone, Debug)]
 struct CachedCell {
@@ -219,10 +239,23 @@ impl SessionProjectionRegistry {
         Some(cell.state)
     }
 
-    pub fn view_of(&self, session: &Session, key: &str) -> Option<Value> {
-        let def = { self.units.read().get(key).map(|unit| Arc::clone(&unit.def)) }?;
+    pub fn view_of(
+        &self,
+        session: &Session,
+        key: &str,
+    ) -> Result<Option<Value>, ProjectionViewError> {
+        let Some(def) = self.units.read().get(key).map(|unit| Arc::clone(&unit.def)) else {
+            return Ok(None);
+        };
         let cell = self.ensure_cell(session, &def);
-        cell.last_view
+        let Some(view) = cell.last_view else {
+            return Ok(None);
+        };
+        def.validate_view(&view).map_err(|message| ProjectionViewError {
+            key: def.key(),
+            message,
+        })?;
+        Ok(Some(view))
     }
 
     /// Take a consistent snapshot across selected projection keys (or all when `keys` is None).
@@ -386,12 +419,19 @@ impl SessionProjectionRegistry {
                     let view_changed = new_view != cell.last_view;
                     cell.last_view = new_view.clone();
                     if view_changed && let Some(val) = new_view {
-                        notifications.push(ProjectionChangeNotification {
-                            session_id: session.id().clone(),
-                            key: key.to_string(),
-                            value: val,
-                            seq: ev.seq.as_u64(),
-                        });
+                        match def.validate_view(&val) {
+                            Ok(()) => notifications.push(ProjectionChangeNotification {
+                                session_id: session.id().clone(),
+                                key: key.to_string(),
+                                value: val,
+                                seq: ev.seq.as_u64(),
+                            }),
+                            // Upstream index.ts parses before publishing event changes; an
+                            // invalid key is recorded and skipped so other keys can publish.
+                            Err(message) => eprintln!(
+                                "session projection {key:?} view validation failed; skipping event publication: {message}"
+                            ),
+                        }
                     }
                 }
                 cell.as_of_seq = ev_next_seq;
@@ -447,6 +487,7 @@ impl Plugin for SessionProjectionPlugin {
 mod tests {
     use super::*;
     use dsh_session::{SessionEventData, SessionHeaderMeta, SessionPlugin};
+    use serde::Deserialize;
     use serde_json::json;
 
     struct CountTurnsProj;
@@ -486,6 +527,91 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    #[derive(Deserialize)]
+    struct StrictView {
+        enabled: bool,
+    }
+
+    struct StrictViewProj;
+
+    impl ProjectionDefinition for StrictViewProj {
+        fn key(&self) -> &'static str {
+            "strictView"
+        }
+
+        fn init(&self, _header: &SessionHeader, _inherited: u64) -> Value {
+            json!({ "enabled": true })
+        }
+
+        fn apply(&self, _state: &Value, event: &SessionEvent) -> Option<Value> {
+            matches!(event.payload, SessionEventData::TurnStart { .. })
+                .then(|| json!("not an object"))
+        }
+
+        fn validate_view(&self, view: &Value) -> Result<(), String> {
+            let parsed: StrictView = serde_json::from_value(view.clone())
+                .map_err(|error| error.to_string())?;
+            let _ = parsed.enabled;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn view_of_validates_schema_and_preserves_unvalidated_views() {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let registry = ctx.get::<SessionProjectionRegistry>().unwrap();
+        let _strict = registry.register(Arc::new(StrictViewProj)).unwrap();
+        let _unvalidated = registry.register(Arc::new(CountTurnsProj)).unwrap();
+        let session = ctx
+            .get::<SessionStore>()
+            .unwrap()
+            .create(SessionId::new("projection-view-validation"), SessionHeaderMeta::default())
+            .unwrap();
+
+        assert_eq!(
+            registry.view_of(&session, "strictView").unwrap(),
+            Some(json!({ "enabled": true }))
+        );
+        session
+            .append(SessionEventData::TurnStart { turn: 3 }, None, None)
+            .unwrap();
+        let error = registry.view_of(&session, "strictView").unwrap_err();
+        assert_eq!(error.key, "strictView");
+        assert!(error.message.contains("invalid type"));
+        assert_eq!(registry.view_of(&session, "turnCount").unwrap(), Some(json!(3)));
+        assert_eq!(registry.view_of(&session, "notRegistered").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_event_view_is_logged_and_skipped_for_listeners() {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let registry = ctx.get::<SessionProjectionRegistry>().unwrap();
+        let _registration = registry.register(Arc::new(StrictViewProj)).unwrap();
+        let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let received_by_listener = Arc::clone(&received);
+        let _listener = registry.on_event_changed(Arc::new(move |_, changes, _| {
+            received_by_listener
+                .lock()
+                .extend(changes.iter().map(|change| change.key.clone()));
+        }));
+        let session = ctx
+            .get::<SessionStore>()
+            .unwrap()
+            .create(SessionId::new("projection-invalid-event-view"), SessionHeaderMeta::default())
+            .unwrap();
+
+        session
+            .append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+
+        assert!(received.lock().is_empty());
+        assert!(registry.view_of(&session, "strictView").is_err());
     }
 
     #[tokio::test]
@@ -554,7 +680,7 @@ mod tests {
         assert_eq!(first_handle.state_of(&sess), Some(json!(7)));
         assert_eq!(second_handle.state_of(&sess), Some(json!(7)));
         assert_eq!(reg.state_of(&sess, "turnCount"), None);
-        assert_eq!(reg.view_of(&sess, "turnCount"), None);
+        assert_eq!(reg.view_of(&sess, "turnCount").unwrap(), None);
         assert!(reg.checkpoints_for(sess.id()).iter().any(|cp| cp.key == "turnCount"));
     }
 
