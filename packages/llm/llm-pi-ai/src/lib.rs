@@ -4,6 +4,7 @@
 //! - OpenAI Responses API (`/responses`)
 //! - Anthropic Messages API (`/messages`)
 //!   aligned with `@deepseek-ai/dsh-llm-pi-ai`.
+// Catalog directory inheritance remains unported in this change.
 
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
@@ -16,6 +17,10 @@ use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
 use dsh_credentials::CredentialsService;
 use dsh_llm::runtime::StreamResult;
 use dsh_llm::types::ContentBlockType;
+use dsh_llm::error::{
+    CONTEXT_WINDOW_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE, is_context_window_exceeded_error,
+    is_quota_exceeded_error,
+};
 use dsh_llm::{
     ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmModelContext,
     LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, Message, RequestMessage,
@@ -897,12 +902,18 @@ impl LlmAdapter for PiAiRouteAdapter {
             if !status.is_success() {
                 let code = status.as_u16();
                 let txt = resp.text().await.unwrap_or_default();
-                let err_code = match code {
-                    401 | 403 => "AUTH",
-                    429 => "RATE_LIMIT",
-                    400 | 413 => "INVALID_REQUEST",
-                    500..=599 => "SERVER",
-                    _ => "PROVIDER_ERROR",
+                let err_code = if is_quota_exceeded_error(&txt) {
+                    QUOTA_EXCEEDED_CODE
+                } else if is_context_window_exceeded_error(&txt) {
+                    CONTEXT_WINDOW_EXCEEDED_CODE
+                } else {
+                    match code {
+                        401 | 403 => "AUTH",
+                        429 => "RATE_LIMIT",
+                        400 | 413 => "INVALID_REQUEST",
+                        500..=599 => "SERVER",
+                        _ => "PROVIDER_ERROR",
+                    }
                 };
                 return Err(LlmError {
                     code: err_code.to_string(),
@@ -1759,6 +1770,86 @@ mod tests {
             };
             assert_eq!(err.code, "UNSUPPORTED_OPTION");
             assert_eq!(err.message, "llm-pi-ai does not support GenerateOptions.stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_quota_and_context_errors_map_to_canonical_codes() {
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(|| async {
+                    (axum::http::StatusCode::TOO_MANY_REQUESTS, "insufficient_quota")
+                }),
+            )
+            .route(
+                "/responses",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "maximum allowed context length exceeded",
+                    )
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "providers": {
+                        "quota": {
+                            "protocol": "openai-completions",
+                            "baseURL": base,
+                            "apiKey": "test-key",
+                            "models": [{ "id": "m" }]
+                        },
+                        "context": {
+                            "protocol": "openai-responses",
+                            "baseURL": base,
+                            "apiKey": "test-key",
+                            "models": [{ "id": "m" }]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        for (provider, expected_code) in [
+            ("quota", QUOTA_EXCEEDED_CODE),
+            ("context", CONTEXT_WINDOW_EXCEEDED_CODE),
+        ] {
+            let result = llm
+                .stream(GenerateOptions {
+                    provider: provider.into(),
+                    model: "m".into(),
+                    reasoning_effort: None,
+                    messages: Vec::new(),
+                    system: None,
+                    tools: None,
+                    tool_history: None,
+                    temperature: None,
+                    max_tokens: None,
+                    stop: None,
+                    cancel: CancellationToken::new(),
+                    session_id: None,
+                    purpose: None,
+                })
+                .await;
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("error response unexpectedly started a stream"),
+            };
+            assert_eq!(error.code, expected_code);
         }
     }
 
