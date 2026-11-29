@@ -389,6 +389,25 @@ fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
     }
 }
 
+
+    /// Upstream keeps plugin records out of the durable vocabulary and admits them
+    /// only through the `plugin:` prefix (or `ignorable: true`). An unprefixed
+    /// plugin-ish type must be refused so a Rust-written log stays readable by the
+    /// JS host.
+    #[test]
+    fn unprefixed_plugin_records_are_refused_like_upstream() {
+        let raw = r#"{"type":"worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
+        let error = serde_json::from_str::<crate::types::SessionEvent>(raw).unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported session event type"),
+            "unexpected error: {error}"
+        );
+
+        let prefixed = r#"{"type":"plugin:worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
+        let event = serde_json::from_str::<crate::types::SessionEvent>(prefixed).unwrap();
+        assert_eq!(event.event_type(), "plugin:worktree/created");
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
