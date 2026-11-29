@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer};
@@ -11,6 +11,7 @@ use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::transport::{McpClient, McpRemoteTool};
@@ -235,7 +236,18 @@ impl McpManagerService {
                 return Err(error);
             }
         };
-        let infos = remote_tool_infos(name, &remote_tools);
+        let infos = match remote_tool_infos(name, &remote_tools) {
+            Ok(infos) => infos,
+            Err(error) => {
+                client.close().await;
+                let mut guard = self.servers.lock().await;
+                if let Some(runtime) = guard.get_mut(name) {
+                    runtime.status = "error".to_string();
+                    runtime.error = Some(error.to_string());
+                }
+                return Err(error);
+            }
+        };
         let raw_instructions = client.instructions().await;
         let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
             instructions: attributed_instructions(name, &raw_instructions),
@@ -363,10 +375,22 @@ impl McpManagerService {
             }
         };
 
+        if let Err(error) = validate_remote_tools(name, &remote_tools) {
+            if created_client {
+                client.close().await;
+            }
+            let mut guard = self.servers.lock().await;
+            if let Some(rt) = guard.get_mut(name) {
+                rt.status = "error".to_string();
+                rt.error = Some(error.to_string());
+            }
+            return Err(error);
+        }
+
         let mut infos = Vec::new();
         let mut new_disposers = Vec::new();
         for rt_tool in remote_tools {
-            let registered_name = format!("mcp__{name}__{}", rt_tool.name);
+            let registered_name = public_tool_name(name, &rt_tool.name);
             let input_schema = rt_tool
                 .input_schema
                 .clone()
@@ -634,19 +658,54 @@ pub(super) fn superseded_instructions(server: &str) -> String {
     format!("The earlier instructions supplied by MCP server {server} no longer apply.")
 }
 
-fn remote_tool_infos(server: &str, tools: &[McpRemoteTool]) -> Vec<McpToolInfo> {
-    tools
+fn public_tool_name(server_name: &str, raw_name: &str) -> String {
+    let joined = format!("mcp__{server_name}__{raw_name}");
+    let normalized: String = joined
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if normalized == joined && normalized.len() <= 64 {
+        return normalized;
+    }
+
+    let hash = format!("{:x}", Sha256::digest(format!("{server_name}\0{raw_name}")));
+    let prefix = normalized.get(..51).unwrap_or(&normalized);
+    format!("{prefix}_{}", &hash[..12])
+}
+
+fn validate_remote_tools(server: &str, tools: &[McpRemoteTool]) -> anyhow::Result<()> {
+    let mut public_names = HashSet::new();
+    for tool in tools {
+        if !public_names.insert(public_tool_name(server, &tool.name)) {
+            anyhow::bail!(
+                "mcp-client({server}): server listed tool \"{}\" more than once — invalid tool list",
+                tool.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remote_tool_infos(server: &str, tools: &[McpRemoteTool]) -> anyhow::Result<Vec<McpToolInfo>> {
+    validate_remote_tools(server, tools)?;
+    Ok(tools
         .iter()
         .map(|tool| McpToolInfo {
             name: tool.name.clone(),
-            registered_name: format!("mcp__{server}__{}", tool.name),
+            registered_name: public_tool_name(server, &tool.name),
             description: tool.description.clone().unwrap_or_default(),
             input_schema: tool
                 .input_schema
                 .clone()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
         })
-        .collect()
+        .collect())
 }
 
 pub(super) fn attributed_instructions(server: &str, raw: &str) -> String {
@@ -966,5 +1025,48 @@ impl ToolDefinition for ReadMcpResourceTool {
                 Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::{McpRemoteTool, public_tool_name, remote_tool_infos};
+
+    fn remote_tool(name: &str) -> McpRemoteTool {
+        McpRemoteTool {
+            name: name.to_string(),
+            description: None,
+            input_schema: None,
+        }
+    }
+
+    #[test]
+    fn public_tool_name_preserves_clean_names_and_hashes_lossy_names() {
+        assert_eq!(public_tool_name("server", "lookup"), "mcp__server__lookup");
+
+        let invalid = public_tool_name("server", "a.b/c");
+        assert!(invalid.starts_with("mcp__server__a_b_c_"));
+        assert_eq!(invalid.len(), "mcp__server__a_b_c_".len() + 12);
+        assert!(invalid[19..].chars().all(|character| character.is_ascii_hexdigit()));
+
+        let long_raw_name = "x".repeat(100);
+        let truncated = public_tool_name("server", &long_raw_name);
+        assert_eq!(truncated.len(), 64);
+        assert_eq!(&truncated[..51], &format!("mcp__server__{}", "x".repeat(38)));
+        assert!(truncated[52..].chars().all(|character| character.is_ascii_hexdigit()));
+
+        let other_identity = public_tool_name("server", "a?b/c");
+        assert_ne!(invalid, other_identity);
+    }
+
+    #[test]
+    fn remote_tool_infos_rejects_duplicate_public_names() {
+        let error = remote_tool_infos("server", &[remote_tool("duplicate"), remote_tool("duplicate")])
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "mcp-client(server): server listed tool \"duplicate\" more than once — invalid tool list"
+        );
     }
 }
