@@ -39,9 +39,9 @@ pub const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 #[serde(rename_all = "kebab-case")]
 pub enum ProtocolKind {
     #[serde(
-        rename = "openai-chat-completions",
+        rename = "openai-completions",
+        alias = "openai-chat-completions",
         alias = "open-ai-chat-completions",
-        alias = "openai-completions",
         alias = "openai"
     )]
     OpenAiChatCompletions,
@@ -63,7 +63,7 @@ pub struct PiAiModelProfile {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, rename = "input", alias = "inputModalities")]
     pub input_modalities: Option<Vec<String>>,
     #[serde(default)]
     pub system_prompt_update: Option<SystemPromptUpdate>,
@@ -122,6 +122,19 @@ struct PiAiRouteAdapter {
     provider_id: String,
     profile: PiAiProviderProfile,
     client: Client,
+}
+
+fn resolve_request_max_tokens(
+    requested: Option<u32>,
+    model: Option<&PiAiModelProfile>,
+) -> Option<u32> {
+    requested.or_else(|| model.and_then(|model| model.max_tokens))
+}
+
+fn insert_optional_max_tokens(body: &mut Value, field: &str, max_tokens: Option<u32>) {
+    if let Some(max_tokens) = max_tokens {
+        body[field] = json!(max_tokens);
+    }
 }
 
 fn builtin_route_defaults(provider_id: &str) -> Option<(ProtocolKind, &'static str)> {
@@ -315,10 +328,10 @@ impl PiAiRouteAdapter {
     }
 
     fn build_request_body(&self, opts: &GenerateOptions) -> Value {
-        let max_tokens = opts
-            .max_tokens
-            .or(self.profile.default_max_tokens)
-            .unwrap_or(DEFAULT_MAX_TOKENS);
+        let max_tokens = resolve_request_max_tokens(
+            opts.max_tokens,
+            self.profile.models.iter().find(|model| model.id == opts.model),
+        );
         let mut image_budget = self
             .profile
             .max_image_bytes
@@ -339,9 +352,9 @@ impl PiAiRouteAdapter {
                     "model": opts.model,
                     "messages": msgs,
                     "stream": true,
-                    "max_tokens": max_tokens,
                     "stream_options": { "include_usage": true },
                 });
+                insert_optional_max_tokens(&mut body, "max_tokens", max_tokens);
                 if let Some(t) = opts.temperature {
                     body["temperature"] = json!(t);
                 }
@@ -383,8 +396,8 @@ impl PiAiRouteAdapter {
                     "model": opts.model,
                     "input": input_items,
                     "stream": true,
-                    "max_output_tokens": max_tokens,
                 });
+                insert_optional_max_tokens(&mut body, "max_output_tokens", max_tokens);
                 if let Some(ref sys) = opts.system
                     && !sys.trim().is_empty()
                 {
@@ -426,8 +439,8 @@ impl PiAiRouteAdapter {
                     "model": opts.model,
                     "messages": msgs,
                     "stream": true,
-                    "max_tokens": max_tokens,
                 });
+                insert_optional_max_tokens(&mut body, "max_tokens", max_tokens);
                 if let Some(ref sys) = opts.system
                     && !sys.trim().is_empty()
                 {
@@ -753,12 +766,7 @@ impl LlmAdapter for PiAiRouteAdapter {
                         .or(self.profile.default_context_window)
                         .unwrap_or(DEFAULT_CONTEXT_WINDOW),
                 }),
-                default_max_tokens: Some(
-                    found
-                        .and_then(|m| m.max_tokens)
-                        .or(self.profile.default_max_tokens)
-                        .unwrap_or(DEFAULT_MAX_TOKENS),
-                ),
+                default_max_tokens: found.and_then(|m| m.max_tokens),
                 system_prompt_update: found.and_then(|m| m.system_prompt_update),
                 tool_update: found.and_then(|m| m.tool_update),
             })
@@ -1300,6 +1308,70 @@ mod tests {
     use dsh_llm::RequestUserInput;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn model_profile_deserializes_upstream_input_modalities_key() {
+        let model: PiAiModelProfile =
+            serde_json::from_value(json!({"id":"m","input":["text","image"]})).unwrap();
+
+        assert_eq!(
+            model.input_modalities.unwrap(),
+            vec!["text".to_string(), "image".to_string()]
+        );
+    }
+
+    #[test]
+    fn openai_completions_is_the_protocol_name_and_accepts_legacy_alias() {
+        assert_eq!(
+            serde_json::to_value(ProtocolKind::OpenAiChatCompletions).unwrap(),
+            json!("openai-completions")
+        );
+        for name in ["openai-completions", "openai-chat-completions"] {
+            assert_eq!(
+                serde_json::from_value::<ProtocolKind>(json!(name)).unwrap(),
+                ProtocolKind::OpenAiChatCompletions
+            );
+        }
+    }
+
+    #[test]
+    fn request_max_tokens_uses_only_explicit_model_or_request_value() {
+        let declared_model: PiAiModelProfile =
+            serde_json::from_value(json!({"id":"m","maxTokens":4096})).unwrap();
+        let mut declared_body = json!({});
+        insert_optional_max_tokens(
+            &mut declared_body,
+            "max_tokens",
+            resolve_request_max_tokens(None, Some(&declared_model)),
+        );
+        assert_eq!(declared_body, json!({"max_tokens":4096}));
+
+        let undeclared_model: PiAiModelProfile =
+            serde_json::from_value(json!({"id":"m"})).unwrap();
+        let mut undeclared_body = json!({});
+        insert_optional_max_tokens(
+            &mut undeclared_body,
+            "max_tokens",
+            resolve_request_max_tokens(None, Some(&undeclared_model)),
+        );
+        assert_eq!(undeclared_body, json!({}));
+
+        let route_with_default = PiAiProviderProfile {
+            default_max_tokens: Some(8192),
+            models: vec![undeclared_model.clone()],
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        let mut route_default_body = json!({});
+        insert_optional_max_tokens(
+            &mut route_default_body,
+            "max_tokens",
+            resolve_request_max_tokens(
+                None,
+                route_with_default.models.iter().find(|model| model.id == "m"),
+            ),
+        );
+        assert_eq!(route_default_body, json!({}));
+    }
 
     #[tokio::test]
     async fn streams_openai_chat_completions_responses_and_anthropic_protocols() {
