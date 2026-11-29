@@ -18,10 +18,11 @@
 | align(pi-ai): …model key, protocol name, and token cap | `input` 键、`openai-completions` 主名、token 上限语义 |
 | 更早：session-projection 共享 cell、PTC 调用管理器、MCP 命名与内容投影等 | 见 git log |
 
-## 运行中（未回收）
+## 最后一条（已合入）
 
-- `q-piai-replay2` @ `wt-pi-ai-replay`：replay envelope 持久化 + 图像预算（可新建 `replay.rs`/`image_policy.rs`）。
-  回收后必须**在该 worktree 跑全量 workspace 门禁**再合并。
+- `q-piai-replay2` @ `wt-pi-ai-replay`：新增 `replay.rs`（v2 envelope 生成/校验/降级）与 `image_policy.rs`
+  （目录字节/数量/像素/单边限制、`requestImageMaxDimension` 覆盖），已合并并跑过全量门禁。
+  **仍属部分对齐**：replay 未恢复上游 native signature 字段；图像超额只计算卸载数量，未实现“替换最旧图像”。
 
 ## 未开工（按优先级）
 
