@@ -27,6 +27,20 @@ pub struct ToolExecution {
     pub model_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+#[allow(non_snake_case)]
+pub struct ToolExecutionContext {
+    pub callId: Option<ToolCallId>,
+    pub rootCallId: Option<ToolCallId>,
+    pub token: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<Value>,
+    pub agent: Option<Value>,
+    pub toolSet: Option<Value>,
+    pub parent: Option<String>,
+    pub signal: Option<CancellationToken>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolExecutionBatch {
     pub calls: Vec<ToolExecution>,
@@ -39,6 +53,50 @@ pub struct ToolExecutionResult {
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
     pub meta: Option<Value>,
+    pub value: Option<Value>,
+    pub error: Option<ToolFailure>,
+}
+
+impl Default for ToolExecution {
+    fn default() -> Self {
+        Self {
+            call_id: ToolCallId::new(""),
+            name: String::new(),
+            raw_arguments: String::new(),
+            arguments: Value::Null,
+            session_id: SessionId::new(""),
+            scope: None,
+            cancel: CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
+        }
+    }
+}
+
+impl Default for ToolExecutionResult {
+    fn default() -> Self {
+        Self {
+            call_id: ToolCallId::new(""),
+            content: Vec::new(),
+            is_error: false,
+            meta: None,
+            value: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolFailure {
+    pub message: String,
+    pub info: Option<ToolErrorInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolErrorInfo {
+    pub name: String,
+    pub code: String,
+    pub reason: Option<String>,
 }
 
 impl ToolExecutionResult {
@@ -48,6 +106,8 @@ impl ToolExecutionResult {
             content: vec![ContentBlock::Text { text: text.into() }],
             is_error: false,
             meta: None,
+            value: None,
+            error: None,
         }
     }
 
@@ -57,6 +117,8 @@ impl ToolExecutionResult {
             content: vec![ContentBlock::Text { text: text.into() }],
             is_error: false,
             meta: Some(meta),
+            value: None,
+            error: None,
         }
     }
 
@@ -68,11 +130,14 @@ impl ToolExecutionResult {
     }
 
     pub fn err_text(call_id: ToolCallId, text: impl Into<String>) -> Self {
+        let text = text.into();
         Self {
             call_id,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.clone() }],
             is_error: true,
             meta: None,
+            value: None,
+            error: Some(ToolFailure { message: text, info: None }),
         }
     }
 
@@ -81,13 +146,20 @@ impl ToolExecutionResult {
         code: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
+        let code = code.into();
+        let message = message.into();
         Self {
             call_id,
             content: vec![ContentBlock::Text {
-                text: message.into(),
+                text: message.clone(),
             }],
             is_error: true,
-            meta: Some(serde_json::json!({ "code": code.into() })),
+            meta: Some(serde_json::json!({ "code": code })),
+            value: None,
+            error: Some(ToolFailure {
+                message,
+                info: Some(ToolErrorInfo { name: "ToolError".into(), code, reason: None }),
+            }),
         }
     }
 }
@@ -103,6 +175,9 @@ pub enum PreToolDecision {
 pub enum PostToolDecision {
     Accept(ToolExecutionResult),
     Replace(ToolExecutionResult),
+    AcceptContent(Vec<ContentBlock>),
+    AcceptValue(Value),
+    Block { feedback: Vec<ContentBlock>, info: Option<ToolErrorInfo> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +215,7 @@ struct RegisteredTool {
 
 pub struct PreparedTool {
     pub exec: ToolExecution,
+    pub call_context: ToolExecutionContext,
     pub scoped_ctx: Context,
     pub tool: Option<Arc<dyn ToolDefinition>>,
     pub pre_result: Option<ToolExecutionResult>,
@@ -242,6 +318,18 @@ impl ToolsService {
     }
 
     pub async fn prepare(&self, exec: ToolExecution) -> PreparedTool {
+        self.prepare_with_context(exec, ToolExecutionContext::default()).await
+    }
+
+    pub async fn prepare_with_context(
+        &self,
+        exec: ToolExecution,
+        mut call_context: ToolExecutionContext,
+    ) -> PreparedTool {
+        call_context.callId.get_or_insert_with(|| exec.call_id.clone());
+        call_context.name.get_or_insert_with(|| exec.name.clone());
+        call_context.arguments.get_or_insert_with(|| exec.arguments.clone());
+        call_context.signal.get_or_insert_with(|| exec.cancel.clone());
         let visible = self
             .tools
             .read()
@@ -258,6 +346,7 @@ impl ToolsService {
             let name = exec.name.clone();
             return PreparedTool {
                 exec,
+                call_context,
                 scoped_ctx: self.ctx.clone(),
                 tool: None,
                 pre_result: Some(ToolExecutionResult::err_text(
@@ -289,6 +378,7 @@ impl ToolsService {
         let tool = self.get(&exec.name);
         PreparedTool {
             exec,
+            call_context,
             scoped_ctx,
             tool,
             pre_result,
@@ -325,26 +415,76 @@ impl ToolsService {
     pub async fn settle_with_value(
         &self,
         prepared: PreparedTool,
-        raw_result: ToolExecutionResult,
+        mut raw_result: ToolExecutionResult,
     ) -> (ToolExecutionResult, Option<Value>) {
         let tool = prepared.tool.clone();
+        if raw_result.is_error && raw_result.error.is_none() {
+            let message = raw_result.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n");
+            let info = raw_result.meta.as_ref().and_then(|meta| {
+                let code = meta.get("code")?.as_str()?;
+                Some(ToolErrorInfo {
+                    name: meta.get("name").and_then(Value::as_str).unwrap_or("ToolError").to_owned(),
+                    code: code.to_owned(),
+                    reason: meta.get("reason").and_then(Value::as_str).map(str::to_owned),
+                })
+            });
+            raw_result.error = Some(ToolFailure { message, info });
+        } else if !raw_result.is_error && raw_result.value.is_none() && prepared.pre_result.is_none() {
+            raw_result.value = tool.as_ref().and_then(|tool| tool.result_value(&raw_result));
+        }
         let post = prepared
                 .scoped_ctx
                 .waterfall(
                     "tools/post-execute",
-                    (prepared.exec.clone(), raw_result.clone()),
-                    |(_, result)| Box::pin(async move { PostToolDecision::Accept(result) }),
+                    (prepared.exec.clone(), raw_result.clone(), prepared.call_context.clone()),
+                    |(_, result, _)| Box::pin(async move { PostToolDecision::Accept(result) }),
                 )
                 .await;
-        let final_result = match post {
+        let mut final_result = match post {
             PostToolDecision::Accept(result) | PostToolDecision::Replace(result) => result,
+            PostToolDecision::AcceptContent(content) => {
+                let mut result = raw_result;
+                result.content = content;
+                result
+            }
+            PostToolDecision::AcceptValue(value) => {
+                let mut result = raw_result;
+                result.value = Some(value);
+                result
+            }
+            PostToolDecision::Block { feedback, info } => {
+                let message = feedback.iter().map(|block| match block {
+                    ContentBlock::Text { text } => text.clone(),
+                    _ => String::new(),
+                }).collect::<Vec<_>>().join("\n");
+                ToolExecutionResult {
+                    call_id: prepared.exec.call_id.clone(),
+                    content: feedback,
+                    is_error: true,
+                    error: Some(ToolFailure { message, info }),
+                    ..ToolExecutionResult::default()
+                }
+            }
         };
-        let value = if prepared.pre_result.is_none() {
-            tool.as_ref()
-                .and_then(|tool| tool.result_value(&final_result))
-        } else {
-            None
-        };
+        if final_result.is_error && final_result.error.is_none() {
+            let message = final_result.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect::<Vec<_>>().join("\n");
+            let info = final_result.meta.as_ref().and_then(|meta| {
+                let code = meta.get("code")?.as_str()?;
+                Some(ToolErrorInfo {
+                    name: meta.get("name").and_then(Value::as_str).unwrap_or("ToolError").to_owned(),
+                    code: code.to_owned(),
+                    reason: meta.get("reason").and_then(Value::as_str).map(str::to_owned),
+                })
+            });
+            final_result.error = Some(ToolFailure { message, info });
+        }
+        let value = (!final_result.is_error).then(|| final_result.value.clone()).flatten();
         prepared
             .scoped_ctx
             .emit("tools/result", &(prepared.exec, final_result.clone()));
@@ -352,8 +492,16 @@ impl ToolsService {
     }
 
     pub async fn execute_one(&self, exec: ToolExecution) -> ToolExecutionResult {
+        self.execute_one_with_context(exec, ToolExecutionContext::default()).await
+    }
+
+    pub async fn execute_one_with_context(
+        &self,
+        exec: ToolExecution,
+        call_context: ToolExecutionContext,
+    ) -> ToolExecutionResult {
         let call_id = exec.call_id.clone();
-        let prepared = self.prepare(exec).await;
+        let prepared = self.prepare_with_context(exec, call_context).await;
         if prepared.pre_result.is_some() {
             let result = prepared.pre_result.clone().unwrap();
             return self.settle(prepared, result).await;
@@ -370,8 +518,18 @@ impl ToolsService {
         batch: ToolExecutionBatch,
         configured_max_parallel_tool_calls: usize,
     ) -> Vec<ToolExecutionResult> {
-        execute_scheduled_batch(self, batch, configured_max_parallel_tool_calls, |call| async move {
-            self.execute_one(call).await
+        self.execute_batch_with_context(batch, configured_max_parallel_tool_calls, ToolExecutionContext::default()).await
+    }
+
+    pub async fn execute_batch_with_context(
+        &self,
+        batch: ToolExecutionBatch,
+        configured_max_parallel_tool_calls: usize,
+        call_context: ToolExecutionContext,
+    ) -> Vec<ToolExecutionResult> {
+        execute_scheduled_batch(self, batch, configured_max_parallel_tool_calls, |call| {
+            let call_context = call_context.clone();
+            async move { self.execute_one_with_context(call, call_context).await }
         }).await
     }
 }
@@ -585,12 +743,12 @@ mod tests {
         assert!(!res.is_error);
         assert!(matches!(&res.content[0], ContentBlock::Text { text } if text == "hi"));
 
-        let d_post = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>(
+        let d_post = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>(
             "tools/post-execute",
             EventOptions::default(),
-            |(exec, res), next| {
+            |(exec, res, call_context), next| {
                 Box::pin(async move {
-                    let _ = next((exec.clone(), res)).await;
+                    let _ = next((exec.clone(), res, call_context)).await;
                     PostToolDecision::Replace(ToolExecutionResult::ok_text(
                         exec.call_id,
                         "replaced",
@@ -678,7 +836,7 @@ mod tests {
     async fn pre_short_circuit_result_still_passes_through_post() {
         let ctx = Context::root(); let tools = ToolsService::new(ctx.clone()); tools.register(Arc::new(EchoTool));
         let _pre = ctx.on_waterfall::<ToolExecution, PreToolDecision, _>("tools/pre-execute", EventOptions::default(), |_, _| Box::pin(async { PreToolDecision::Deny { reason: "policy".into() } }));
-        let _post = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>("tools/post-execute", EventOptions::default(), |(exec, _), _| Box::pin(async move { PostToolDecision::Replace(ToolExecutionResult::ok_text(exec.call_id, "post replaced")) }));
+        let _post = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>("tools/post-execute", EventOptions::default(), |(exec, _, _), _| Box::pin(async move { PostToolDecision::Replace(ToolExecutionResult::ok_text(exec.call_id, "post replaced")) }));
         let result = tools.execute_one(make_exec("echo", "ignored")).await;
         assert!(!result.is_error);
         assert!(matches!(&result.content[0], ContentBlock::Text { text } if text == "post replaced"));
@@ -707,5 +865,86 @@ mod tests {
         let result = tools.execute_one(exec).await;
         assert!(result.is_error);
         assert!(format!("{:?}", result.content).contains("Unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn post_event_receives_merged_call_context() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        tools.register(Arc::new(EchoTool));
+        let expected_root = ToolCallId::new("root-call");
+        let expected_signal = CancellationToken::new();
+        let listener = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>(
+            "tools/post-execute",
+            EventOptions::default(),
+            move |(exec, result, call_context), _| {
+                assert_eq!(call_context.callId, Some(exec.call_id.clone()));
+                assert_eq!(call_context.name.as_deref(), Some("echo"));
+                assert_eq!(call_context.arguments, Some(exec.arguments.clone()));
+                assert_eq!(call_context.rootCallId.as_ref(), Some(&expected_root));
+                assert_eq!(call_context.token.as_deref(), Some("opaque-token"));
+                assert_eq!(call_context.agent, Some(serde_json::json!({"name": "agent"})));
+                assert_eq!(call_context.toolSet, Some(serde_json::json!({"step": 2})));
+                assert_eq!(call_context.parent.as_deref(), Some("parent-token"));
+                assert!(call_context.signal.as_ref().is_some_and(CancellationToken::is_cancelled));
+                Box::pin(async move { PostToolDecision::Accept(result) })
+            },
+        );
+        let mut call_context = ToolExecutionContext {
+            rootCallId: Some(ToolCallId::new("root-call")),
+            token: Some("opaque-token".into()),
+            agent: Some(serde_json::json!({"name": "agent"})),
+            toolSet: Some(serde_json::json!({"step": 2})),
+            parent: Some("parent-token".into()),
+            ..ToolExecutionContext::default()
+        };
+        expected_signal.cancel();
+        call_context.signal = Some(expected_signal);
+        let _ = tools.execute_one_with_context(make_exec("echo", "ctx"), call_context).await;
+        listener.dispose();
+    }
+
+    #[tokio::test]
+    async fn post_accept_replaces_projections_and_block_builds_failure() {
+        let ctx = Context::root();
+        let tools = ToolsService::new(ctx.clone());
+        tools.register(Arc::new(EchoTool));
+        let replace_content = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>(
+            "tools/post-execute",
+            EventOptions::default(),
+            |(_, _, _), _| Box::pin(async { PostToolDecision::AcceptContent(vec![ContentBlock::Text { text: "content override".into() }]) }),
+        );
+        let content_result = tools.execute_one(make_exec("echo", "ignored")).await;
+        assert!(matches!(&content_result.content[0], ContentBlock::Text { text } if text == "content override"));
+        replace_content.dispose();
+
+        let replace_value = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>(
+            "tools/post-execute",
+            EventOptions::default(),
+            |(_, _, _), _| Box::pin(async { PostToolDecision::AcceptValue(serde_json::json!({"ok": true})) }),
+        );
+        let value_result = tools.execute_one(make_exec("echo", "ignored")).await;
+        assert_eq!(value_result.value, Some(serde_json::json!({"ok": true})));
+        replace_value.dispose();
+
+        let block = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, ToolExecutionContext), PostToolDecision, _>(
+            "tools/post-execute",
+            EventOptions::default(),
+            |(_, _, _), _| Box::pin(async {
+                PostToolDecision::Block {
+                    feedback: vec![ContentBlock::Text { text: "correct this".into() }],
+                    info: Some(ToolErrorInfo { name: "PolicyError".into(), code: "BLOCKED".into(), reason: Some("policy".into()) }),
+                }
+            }),
+        );
+        let blocked = tools.execute_one(make_exec("echo", "ignored")).await;
+        assert!(blocked.is_error);
+        assert_eq!(blocked.error.as_ref().map(|error| error.message.as_str()), Some("correct this"));
+        assert_eq!(blocked.error.as_ref().and_then(|error| error.info.as_ref()).map(|info| info.code.as_str()), Some("BLOCKED"));
+        block.dispose();
+
+        let failed = ToolExecutionResult::err_structured(ToolCallId::new("c2"), "BROKEN", "failed");
+        assert_eq!(failed.error.as_ref().map(|error| error.message.as_str()), Some("failed"));
+        assert_eq!(failed.error.as_ref().and_then(|error| error.info.as_ref()).map(|info| info.code.as_str()), Some("BROKEN"));
     }
 }

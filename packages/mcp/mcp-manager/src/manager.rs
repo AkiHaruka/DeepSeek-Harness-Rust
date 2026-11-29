@@ -1025,6 +1025,7 @@ impl ToolDefinition for McpProxyTool {
                         content,
                         is_error,
                         meta: Some(res),
+                        ..ToolExecutionResult::default()
                     }
                 }
                 Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),

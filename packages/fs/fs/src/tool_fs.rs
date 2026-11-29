@@ -270,6 +270,7 @@ impl ToolDefinition for ReadTool {
                 content: vec![dsh_llm::ContentBlock::Text { text }],
                 is_error: false,
                 meta: Some(meta),
+                ..ToolExecutionResult::default()
             }
         })
     }
@@ -659,6 +660,7 @@ impl ToolDefinition for ReadImageTool {
                 }],
                 is_error: false,
                 meta: None,
+                ..ToolExecutionResult::default()
             }
         })
     }
