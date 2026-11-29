@@ -143,6 +143,37 @@ fn insert_optional_max_tokens(body: &mut Value, field: &str, max_tokens: Option<
     }
 }
 
+fn openai_completions_max_tokens_field(model: Option<&PiAiModelProfile>) -> &'static str {
+    match model
+        .and_then(|model| model.compat.as_ref())
+        .and_then(|compat| compat.get("maxTokensField"))
+        .and_then(Value::as_str)
+    {
+        Some("max_tokens") => "max_tokens",
+        _ => "max_completion_tokens",
+    }
+}
+
+fn map_openai_finish_reason(reason: Option<&str>) -> Result<FinishReason, LlmError> {
+    match reason {
+        None | Some("stop") | Some("end") => Ok(FinishReason::Stop),
+        Some("length") => Ok(FinishReason::MaxTokens),
+        Some("tool_calls") | Some("function_call") => Ok(FinishReason::ToolCalls),
+        Some("content_filter") => Err(LlmError::new(
+            "Provider finish_reason: content_filter",
+            "TRANSPORT",
+        )),
+        Some("network_error") => Err(LlmError::new(
+            "Provider finish_reason: network_error",
+            "TRANSPORT",
+        )),
+        Some(other) => Err(LlmError::new(
+            format!("Provider finish_reason: {other}"),
+            "TRANSPORT",
+        )),
+    }
+}
+
 fn resolve_reasoning_effort<'a>(
     model: Option<&'a PiAiModelProfile>,
     effort: &'a str,
@@ -398,7 +429,11 @@ impl PiAiRouteAdapter {
                     "stream": true,
                     "stream_options": { "include_usage": true },
                 });
-                insert_optional_max_tokens(&mut body, "max_tokens", max_tokens);
+                insert_optional_max_tokens(
+                    &mut body,
+                    openai_completions_max_tokens_field(model),
+                    max_tokens,
+                );
                 if let Some(t) = opts.temperature {
                     body["temperature"] = json!(t);
                 }
@@ -829,6 +864,12 @@ impl LlmAdapter for PiAiRouteAdapter {
 
     fn stream<'a>(&'a self, options: GenerateOptions) -> BoxFuture<'a, StreamResult> {
         Box::pin(async move {
+            if options.stop.is_some() {
+                return Err(LlmError::new(
+                    "llm-pi-ai does not support GenerateOptions.stop",
+                    "UNSUPPORTED_OPTION",
+                ));
+            }
             let api_key = self.resolve_api_key()?;
             let headers = self
                 .prepare_headers(&options.model, api_key.as_deref())
@@ -900,8 +941,9 @@ where
         let mut text_block_idx = 0usize;
         let mut reasoning_block_idx = 0usize;
         let mut finish_reason: Option<FinishReason> = None;
+        let mut saw_terminal_event = false;
 
-        loop {
+        'stream: loop {
             let chunk_res = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = tx.send(Err(LlmError::new("pi-ai stream aborted", "ABORTED")));
@@ -945,7 +987,8 @@ where
                 }
                 let data_str = data_lines.join("\n");
                 if data_str == "[DONE]" {
-                    continue;
+                    saw_terminal_event = true;
+                    break 'stream;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(&data_str) else {
                     continue;
@@ -1065,12 +1108,14 @@ where
                                     }
                                 }
                             }
-                            if let Some(fr) = c0.get("finish_reason").and_then(|v| v.as_str()) {
-                                finish_reason = Some(match fr {
-                                    "tool_calls" => FinishReason::ToolCalls,
-                                    "length" => FinishReason::MaxTokens,
-                                    _ => FinishReason::Stop,
-                                });
+                            if let Some(fr) = c0.get("finish_reason") {
+                                match map_openai_finish_reason(fr.as_str()) {
+                                    Ok(reason) => finish_reason = Some(reason),
+                                    Err(error) => {
+                                        let _ = tx.send(Err(error));
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1170,6 +1215,7 @@ where
                                 }
                             }
                             "response.completed" => {
+                                saw_terminal_event = true;
                                 if let Some(u) = val.get("response").and_then(|r| r.get("usage")) {
                                     let _ = tx.send(Ok(StreamChunk::Usage {
                                         usage: TokenUsage {
@@ -1196,6 +1242,20 @@ where
                                     FinishReason::ToolCalls
                                 });
                             }
+                            "response.incomplete" => {
+                                saw_terminal_event = true;
+                                finish_reason = Some(FinishReason::MaxTokens);
+                            }
+                            "response.failed" => {
+                                let message = val
+                                    .get("response")
+                                    .and_then(|response| response.get("error"))
+                                    .and_then(|error| error.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("OpenAI Responses stream ended without a stop reason");
+                                let _ = tx.send(Err(LlmError::new(message, "TRANSPORT")));
+                                return;
+                            }
                             _ => {}
                         }
                     }
@@ -1205,6 +1265,9 @@ where
                             .or_else(|| val.get("type").and_then(|v| v.as_str()))
                             .unwrap_or("");
                         match ev_type {
+                            "message_stop" => {
+                                saw_terminal_event = true;
+                            }
                             "content_block_start" => {
                                 let idx =
                                     val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1324,6 +1387,18 @@ where
                     }
                 }
             }
+        }
+
+        if !saw_terminal_event {
+            let message = match protocol {
+                ProtocolKind::OpenAiChatCompletions => "Stream ended without finish_reason",
+                ProtocolKind::OpenAiResponses => {
+                    "OpenAI Responses stream ended without a stop reason"
+                }
+                ProtocolKind::AnthropicMessages => "Anthropic stream ended before message_stop",
+            };
+            let _ = tx.send(Err(LlmError::new(message, "TRANSPORT")));
+            return;
         }
 
         let _ = tx.send(Ok(StreamChunk::Finish {
@@ -1568,6 +1643,125 @@ mod tests {
         assert_eq!(route_default_body, json!({}));
     }
 
+    #[test]
+    fn openai_completions_uses_upstream_max_tokens_compat_field() {
+        let default_model: PiAiModelProfile = serde_json::from_value(json!({"id":"m"})).unwrap();
+        let compat_model: PiAiModelProfile = serde_json::from_value(json!({
+            "id":"m",
+            "compat":{"maxTokensField":"max_tokens"}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            openai_completions_max_tokens_field(Some(&default_model)),
+            "max_completion_tokens"
+        );
+        assert_eq!(
+            openai_completions_max_tokens_field(Some(&compat_model)),
+            "max_tokens"
+        );
+        assert_eq!(openai_completions_max_tokens_field(None), "max_completion_tokens");
+    }
+
+    #[test]
+    fn openai_finish_reason_matches_pi_ai_mapping() {
+        assert_eq!(map_openai_finish_reason(Some("stop")).unwrap(), FinishReason::Stop);
+        assert_eq!(map_openai_finish_reason(Some("length")).unwrap(), FinishReason::MaxTokens);
+        assert_eq!(
+            map_openai_finish_reason(Some("tool_calls")).unwrap(),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(
+            map_openai_finish_reason(Some("function_call")).unwrap(),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(map_openai_finish_reason(None).unwrap(), FinishReason::Stop);
+        assert_eq!(
+            map_openai_finish_reason(Some("content_filter"))
+                .unwrap_err()
+                .message,
+            "Provider finish_reason: content_filter"
+        );
+        assert_eq!(
+            map_openai_finish_reason(Some("other"))
+                .unwrap_err()
+                .message,
+            "Provider finish_reason: other"
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_without_protocol_termination_return_transport_errors() {
+        for (protocol, sse, expected_message) in [
+            (
+                ProtocolKind::OpenAiChatCompletions,
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                "Stream ended without finish_reason",
+            ),
+            (
+                ProtocolKind::OpenAiResponses,
+                "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                "OpenAI Responses stream ended without a stop reason",
+            ),
+            (
+                ProtocolKind::AnthropicMessages,
+                "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+                "Anthropic stream ended before message_stop",
+            ),
+        ] {
+            let chunks = futures::stream::iter([Ok::<_, LlmError>(bytes::Bytes::from(sse))]);
+            let result = spawn_sse_translator(
+                protocol,
+                chunks,
+                CancellationToken::new(),
+                DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+            )
+            .collect::<Vec<_>>()
+            .await;
+
+            let error = result.into_iter().find_map(Result::err).unwrap();
+            assert_eq!(error.code, "TRANSPORT");
+            assert_eq!(error.message, expected_message);
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_stop_is_rejected_before_request_for_each_protocol() {
+        for protocol in ["openai-completions", "openai-responses", "anthropic-messages"] {
+            let ctx = Context::root();
+            LlmRuntime::new(ctx.clone());
+            LlmPiAiPlugin
+                .apply(&ctx, json!({"providers":{"p":{"protocol":protocol,"models":[{"id":"m"}]}}}))
+                .await
+                .unwrap();
+            let result = ctx
+                .get::<LlmRuntime>()
+                .unwrap()
+                .stream(GenerateOptions {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    reasoning_effort: None,
+                    messages: Vec::new(),
+                    system: None,
+                    tools: None,
+                    tool_history: None,
+                    temperature: None,
+                    max_tokens: None,
+                    stop: Some(vec!["stop".into()]),
+                    cancel: CancellationToken::new(),
+                    session_id: None,
+                    purpose: None,
+                })
+                .await;
+            let err = match result {
+                Err(error) => error,
+                Ok(_) => panic!("configured stop unexpectedly started a stream"),
+            };
+            assert_eq!(err.code, "UNSUPPORTED_OPTION");
+            assert_eq!(err.message, "llm-pi-ai does not support GenerateOptions.stop");
+        }
+    }
+
     #[tokio::test]
     async fn streams_openai_chat_completions_responses_and_anthropic_protocols() {
         let app = Router::new()
@@ -1605,7 +1799,9 @@ mod tests {
                         "event: content_block_delta\n",
                         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi anthropic\"}}\n\n",
                         "event: message_delta\n",
-                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n"
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
                     );
                     ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], Body::from(sse))
                         .into_response()
