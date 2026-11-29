@@ -755,20 +755,28 @@ impl SystemPromptService {
     }
 
     fn effective_contexts(&self, ctx: &Context, scope: Option<ScopeKey>) -> Vec<ContextEntry> {
-        let mut by_name: HashMap<String, ContextEntry> = HashMap::new();
+        let mut entries = Vec::new();
+        let mut index_by_name = HashMap::new();
         for layer in self.registry.layers.visible_layers(ctx, scope) {
-            for registrations in layer.contexts.read().values() {
-                if let Some(registration) = registrations.last() {
-                    by_name.insert(registration.value.name.clone(), registration.value.clone());
+            let mut registrations: Vec<_> = layer
+                .contexts
+                .read()
+                .values()
+                .filter_map(|registrations| registrations.last())
+                .cloned()
+                .collect();
+            registrations.sort_by_key(|registration| registration.id);
+            for registration in registrations {
+                let entry = registration.value;
+                if let Some(index) = index_by_name.get(&entry.name) {
+                    entries[*index] = entry;
+                } else {
+                    index_by_name.insert(entry.name.clone(), entries.len());
+                    entries.push(entry);
                 }
             }
         }
-        let mut entries: Vec<ContextEntry> = by_name.into_values().collect();
-        entries.sort_by(|left, right| {
-            left.order
-                .cmp(&right.order)
-                .then_with(|| compare_names(&left.name, &right.name))
-        });
+        entries.sort_by_key(|entry| entry.order);
         entries
     }
 
@@ -1423,6 +1431,38 @@ mod tests {
             svc.assemble("deepseek-chat"),
             "You are an AI agent powered by DeepSeek Harness.\n\nCustom persona\n\nSuffix policy"
         );
+    }
+
+    #[test]
+    fn equal_order_contexts_keep_registration_order() {
+        let svc = SystemPromptService::standalone();
+        let ctx = Context::root();
+        svc.add_context(&ctx, "zz-last-registered", 10, |_| Some("last".into()));
+        svc.add_context(&ctx, "aa-first", 10, |_| Some("first".into()));
+
+        let names: Vec<_> = svc
+            .render_context_sections(&SessionId::new("context-order-test"))
+            .into_iter()
+            .map(|section| section.name)
+            .collect();
+
+        assert_eq!(names, vec!["zz-last-registered", "aa-first"]);
+    }
+
+    #[test]
+    fn contexts_with_different_orders_are_sorted_ascending() {
+        let svc = SystemPromptService::standalone();
+        let ctx = Context::root();
+        svc.add_context(&ctx, "later", 20, |_| Some("later".into()));
+        svc.add_context(&ctx, "earlier", 10, |_| Some("earlier".into()));
+
+        let names: Vec<_> = svc
+            .render_context_sections(&SessionId::new("context-order-test"))
+            .into_iter()
+            .map(|section| section.name)
+            .collect();
+
+        assert_eq!(names, vec!["earlier", "later"]);
     }
 
     #[test]
