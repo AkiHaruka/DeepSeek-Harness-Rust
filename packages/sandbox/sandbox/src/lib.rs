@@ -1076,7 +1076,7 @@ impl Plugin for WorkingDirectoryPlugin {
             let wd = WorkingDirectoryService::new(ctx, None);
             if let Some(sp) = ctx.get::<SystemPromptService>() {
                 let ctx_c = ctx.clone();
-                let wd_c = Arc::clone(&wd);
+                let wd_context = Arc::clone(&wd);
                 sp.add_context_with_options(
                     ctx,
                     "working-directory:current",
@@ -1087,13 +1087,98 @@ impl Plugin for WorkingDirectoryPlugin {
                         let session = ctx_c
                             .get::<SessionStore>()
                             .and_then(|store| store.get(session_id));
-                        let cwd = wd_c.resolve_for_session(session.as_deref());
+                        let cwd = wd_context.resolve_for_session(session.as_deref());
                         Some(format!(
                             "Current working directory: {}.",
                             serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default()
                         ))
                     },
                 );
+                let wd_assemble = Arc::clone(&wd);
+                let assemble_disposer = ctx.on_waterfall::<
+                    (dsh_system_prompt::PromptPresentation, dsh_system_prompt::AssembleContext),
+                    Result<dsh_system_prompt::PromptPresentation, String>,
+                    _,
+                >(
+                    "system-prompt/assemble",
+                    dsh_cordis::EventOptions::default(),
+                    move |(presentation, assembly), next| {
+                        let wd = Arc::clone(&wd_assemble);
+                        Box::pin(async move {
+                            if assembly.scope.is_none() {
+                                return next((presentation, assembly)).await;
+                            }
+                            let Some(session) = assembly.session.clone() else {
+                                return next((presentation, assembly)).await;
+                            };
+                            if assembly.signal.as_ref().is_some_and(|signal| signal()) {
+                                return next((presentation, assembly)).await;
+                            }
+                            let original = session
+                                .header()
+                                .cwd
+                                .clone()
+                                .unwrap_or_else(|| wd.fallback_root().to_string_lossy().into_owned());
+                            let current = session
+                                .snapshot_events()
+                                .into_iter()
+                                .rev()
+                                .find_map(|event| match event.payload {
+                                    SessionEventData::WorkingDirectoryChange { cwd } => Some(cwd),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| original.clone());
+                            let valid = std::fs::metadata(&current)
+                                .is_ok_and(|metadata| metadata.is_dir());
+                            if assembly.signal.as_ref().is_some_and(|signal| signal()) {
+                                return next((presentation, assembly)).await;
+                            }
+                            let working_directory = if valid {
+                                current
+                            } else if std::fs::metadata(&original)
+                                .is_ok_and(|metadata| metadata.is_dir())
+                            {
+                                session
+                                    .append(
+                                        SessionEventData::WorkingDirectoryChange {
+                                            cwd: original.clone(),
+                                        },
+                                        None,
+                                        None,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                original.clone()
+                            } else {
+                                return Err(format!(
+                                    "working-directory: directory does not exist: {}; the current working directory {} is also unavailable",
+                                    serde_json::to_string(&original).unwrap_or_default(),
+                                    serde_json::to_string(&current).unwrap_or_default()
+                                ));
+                            };
+                            let mut result = next((presentation, assembly)).await?;
+                            let text = format!(
+                                "Current working directory: {}.",
+                                serde_json::to_string(&working_directory).unwrap_or_default()
+                            );
+                            if let Some(context) = result
+                                .contexts
+                                .iter_mut()
+                                .find(|context| context.name == "working-directory:current")
+                            {
+                                context.text = text;
+                                context.interpolate = false;
+                            } else {
+                                result.contexts.push(dsh_system_prompt::AssembledContext {
+                                    name: "working-directory:current".into(),
+                                    text,
+                                    interpolate: false,
+                                });
+                            }
+                            Ok(result)
+                        })
+                    },
+                );
+                ctx.fiber().add_disposer(assemble_disposer);
             }
             Ok(())
         })
