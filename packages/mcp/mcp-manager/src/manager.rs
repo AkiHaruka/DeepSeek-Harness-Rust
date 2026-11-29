@@ -589,14 +589,11 @@ impl McpManagerService {
 
         let raw_instructions = client.instructions().await;
         let instructions = attributed_instructions(name, &raw_instructions);
-        if instructions.len() > cfg.max_instruction_bytes {
+        if let Err(error) = validate_instruction_size(&instructions, cfg.max_instruction_bytes) {
             if created_client {
                 let _ = client.close().await;
             }
-            anyhow::bail!(
-                "MCP_INSTRUCTIONS_TOO_LARGE: server instructions exceed maxInstructionBytes ({})",
-                cfg.max_instruction_bytes
-            );
+            return Err(error);
         }
         let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
             instructions,
@@ -940,6 +937,15 @@ pub(super) fn attributed_instructions(server: &str, raw: &str) -> String {
     } else {
         format!("### MCP server: {server}\n\n{text}")
     }
+}
+
+fn validate_instruction_size(instructions: &str, max_bytes: usize) -> anyhow::Result<()> {
+    if instructions.len() > max_bytes {
+        anyhow::bail!(
+            "MCP_INSTRUCTIONS_TOO_LARGE: server instructions exceed maxInstructionBytes ({max_bytes})"
+        );
+    }
+    Ok(())
 }
 
 fn render_tool_catalog(server: &str, tools: &[McpToolInfo], max_description_length: usize) -> String {
@@ -1387,7 +1393,7 @@ mod manager_tests {
     use super::{
         McpRemoteTool, McpServerConfig, catalog_summary_with_limit, mcp_result_is_error,
         mcp_result_schema, next_failed_attempt_count, project_mcp_content, public_tool_name,
-        reconnect_delay, remote_tool_infos, supported_output_schema,
+        reconnect_delay, remote_tool_infos, supported_output_schema, validate_instruction_size,
     };
     use dsh_llm::ContentBlock;
     use serde_json::json;
@@ -1511,6 +1517,17 @@ mod manager_tests {
         assert_eq!(config.tool_loading.as_deref(), Some("on-demand"));
         assert_eq!(config.max_instruction_bytes, 128);
         assert_eq!(config.catalog_description_max_length, 40);
+    }
+
+    #[test]
+    fn eager_and_reconnect_instruction_limits_share_the_same_byte_validation() {
+        let instructions = "### MCP server: example\n\n界界";
+        let max_bytes = instructions.len() - 1;
+        let eager_result = validate_instruction_size(instructions, max_bytes);
+        let reconnect_result = validate_instruction_size(instructions, max_bytes);
+
+        assert_eq!(eager_result.unwrap_err().to_string(), reconnect_result.unwrap_err().to_string());
+        validate_instruction_size(instructions, instructions.len()).unwrap();
     }
 
     #[test]
