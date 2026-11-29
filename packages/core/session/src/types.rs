@@ -767,9 +767,8 @@ impl Serialize for SessionEvent {
                 if let Some(sc) = source_command_id {
                     obj["sourceCommandId"] = json!(sc);
                 }
-                if let Some(t) = turn {
-                    obj["turn"] = json!(t);
-                }
+                // Upstream declares `turn: number | null`; the key is always present.
+                obj["turn"] = json!(turn);
                 obj
             }
             SessionEventData::CompactionEnd {

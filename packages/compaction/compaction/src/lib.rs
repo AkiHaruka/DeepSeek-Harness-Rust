@@ -912,10 +912,9 @@ async fn compact_session_with_options(
             compaction_id: compaction_id.clone(),
             source_command_id: source_command_id.map(str::to_string),
             turn: Some(turn),
-            extra: json!({
-                "startSeq": start_seq,
-                "endSeq": end_seq,
-            }),
+            // Upstream declares compaction/start as { compactionId, sourceCommandId?, turn };
+            // the replaced range lives on compaction/summary instead.
+            extra: json!({}),
         },
         None,
         None,

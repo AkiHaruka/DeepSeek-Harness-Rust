@@ -389,49 +389,100 @@ fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
     }
 }
 
-
-    /// Upstream decides the model-visible surface by this exact type set; a
-    /// different set here would admit or drop events the JS host treats otherwise.
-    #[test]
-    fn surface_eligible_types_match_the_upstream_set() {
-        const UPSTREAM_SURFACE: &str = include_str!(
-            "../../../../../deepseek-harness/packages/core/session/src/surface.ts"
-        );
-        for event_type in [
-            "system/message",
-            "developer/message",
-            "user/message",
-            "assistant/message",
-            "tool/result",
-        ] {
-            assert!(
-                UPSTREAM_SURFACE.contains(&format!("\'{event_type}\'")),
-                "upstream surface set no longer declares {event_type}"
-            );
-            assert!(crate::known_events::is_surface_eligible_type(event_type));
-        }
-        for event_type in ["tool/call", "assistant/attempt", "compaction/summary"] {
-            assert!(!crate::known_events::is_surface_eligible_type(event_type));
-        }
-    }
-
-    /// Upstream keeps plugin records out of the durable vocabulary and admits them
-    /// only through the `plugin:` prefix (or `ignorable: true`). An unprefixed
-    /// plugin-ish type must be refused so a Rust-written log stays readable by the
-    /// JS host.
-    #[test]
-    fn unprefixed_plugin_records_are_refused_like_upstream() {
-        let raw = r#"{"type":"worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
-        let error = serde_json::from_str::<crate::types::SessionEvent>(raw).unwrap_err();
+/// Upstream decides the model-visible surface by this exact type set; a
+/// different set here would admit or drop events the JS host treats otherwise.
+#[test]
+fn surface_eligible_types_match_the_upstream_set() {
+    const UPSTREAM_SURFACE: &str =
+        include_str!("../../../../../deepseek-harness/packages/core/session/src/surface.ts");
+    for event_type in [
+        "system/message",
+        "developer/message",
+        "user/message",
+        "assistant/message",
+        "tool/result",
+    ] {
         assert!(
-            error.to_string().contains("unsupported session event type"),
-            "unexpected error: {error}"
+            UPSTREAM_SURFACE.contains(&format!("\'{event_type}\'")),
+            "upstream surface set no longer declares {event_type}"
+        );
+        assert!(crate::known_events::is_surface_eligible_type(event_type));
+    }
+    for event_type in ["tool/call", "assistant/attempt", "compaction/summary"] {
+        assert!(!crate::known_events::is_surface_eligible_type(event_type));
+    }
+}
+
+/// Upstream declares compaction/start as exactly
+/// `{ compactionId, sourceCommandId?, turn: number | null }`. `turn` is always
+/// present; no other data key belongs on this durable event.
+#[test]
+fn compaction_start_matches_the_upstream_data_shape() {
+    const UPSTREAM: &str =
+        include_str!("../../../../../deepseek-harness/packages/compaction/compaction/src/types.ts");
+    assert!(
+            UPSTREAM.contains("'compaction/start': { compactionId: CompactionId; sourceCommandId?: CommandId; turn: number | null }"),
+            "upstream compaction/start declaration changed"
         );
 
-        let prefixed = r#"{"type":"plugin:worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
-        let event = serde_json::from_str::<crate::types::SessionEvent>(prefixed).unwrap();
-        assert_eq!(event.event_type(), "plugin:worktree/created");
+    fn data_of(payload: crate::types::SessionEventData) -> serde_json::Value {
+        let event = crate::types::SessionEvent {
+            payload,
+            seq: dsh_util::SessionSeq(1),
+            time: 0,
+            ignorable: None,
+            surface_op: None,
+            source_event_seqs: None,
+        };
+        serde_json::to_value(&event).unwrap()["data"].clone()
     }
+
+    let open = data_of(crate::types::SessionEventData::CompactionStart {
+        compaction_id: "c1".into(),
+        source_command_id: None,
+        turn: None,
+        extra: serde_json::json!({}),
+    });
+    let mut keys: Vec<&str> = open
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["compactionId", "turn"]);
+    assert!(
+        open["turn"].is_null(),
+        "an absent turn must serialize as null"
+    );
+
+    let tracked = data_of(crate::types::SessionEventData::CompactionStart {
+        compaction_id: "c1".into(),
+        source_command_id: Some("cmd".into()),
+        turn: Some(4),
+        extra: serde_json::json!({}),
+    });
+    assert_eq!(tracked["turn"], 4);
+    assert_eq!(tracked["sourceCommandId"], "cmd");
+}
+
+/// Upstream keeps plugin records out of the durable vocabulary and admits them
+/// only through the `plugin:` prefix (or `ignorable: true`). An unprefixed
+/// plugin-ish type must be refused so a Rust-written log stays readable by the
+/// JS host.
+#[test]
+fn unprefixed_plugin_records_are_refused_like_upstream() {
+    let raw = r#"{"type":"worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
+    let error = serde_json::from_str::<crate::types::SessionEvent>(raw).unwrap_err();
+    assert!(
+        error.to_string().contains("unsupported session event type"),
+        "unexpected error: {error}"
+    );
+
+    let prefixed = r#"{"type":"plugin:worktree/created","seq":1,"time":0,"data":{"path":"/w"}}"#;
+    let event = serde_json::from_str::<crate::types::SessionEvent>(prefixed).unwrap();
+    assert_eq!(event.event_type(), "plugin:worktree/created");
+}
 
 #[cfg(test)]
 mod tests {
