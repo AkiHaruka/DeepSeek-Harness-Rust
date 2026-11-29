@@ -2,6 +2,7 @@
 //! aligned with `@deepseek-ai/dsh-session-projection`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
@@ -47,6 +48,11 @@ struct CachedCell {
     last_view: Option<Value>,
 }
 
+struct RegisteredUnit {
+    def: Arc<dyn ProjectionDefinition>,
+    refs: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectionCheckpoint {
     pub key: String,
@@ -69,12 +75,37 @@ pub struct ProjectionSnapshot {
     pub values: Map<String, Value>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProjectionEventChange {
+    pub key: String,
+    pub val: Value,
+}
+
+pub type ProjectionEventChangeListener =
+    Arc<dyn Fn(&Session, &[ProjectionEventChange], u64) + Send + Sync>;
+
+/// A retained reader remains usable after its registration is released.
+pub struct ProjectionHandle {
+    ctx: Context,
+    def: Arc<dyn ProjectionDefinition>,
+}
+
+impl ProjectionHandle {
+    pub fn state_of(&self, session: &Session) -> Option<Value> {
+        self.ctx
+            .get::<SessionProjectionRegistry>()
+            .map(|registry| registry.ensure_cell(session, &self.def).state)
+    }
+}
+
 /// Shared registry driving all registered `ProjectionDefinition`s over live sessions.
 pub struct SessionProjectionRegistry {
     ctx: Context,
-    units: RwLock<IndexMap<&'static str, Arc<dyn ProjectionDefinition>>>,
+    units: RwLock<IndexMap<&'static str, RegisteredUnit>>,
     /// `(session_id, projection_key) -> cached folded cell`
     cells: RwLock<HashMap<(SessionId, &'static str), CachedCell>>,
+    event_listeners: RwLock<IndexMap<u64, ProjectionEventChangeListener>>,
+    next_listener_id: AtomicU64,
 }
 
 impl SessionProjectionRegistry {
@@ -83,6 +114,8 @@ impl SessionProjectionRegistry {
             ctx: ctx.clone(),
             units: RwLock::new(IndexMap::new()),
             cells: RwLock::new(HashMap::new()),
+            event_listeners: RwLock::new(IndexMap::new()),
+            next_listener_id: AtomicU64::new(1),
         });
         ctx.provide_named("sessionProjections", Arc::clone(&reg));
 
@@ -109,47 +142,85 @@ impl SessionProjectionRegistry {
 
     /// Register one projection unit and eagerly fold any already-open sessions.
     pub fn register(&self, def: Arc<dyn ProjectionDefinition>) -> anyhow::Result<Disposer> {
+        self.register_with_handle(def).map(|(_, disposer)| disposer)
+    }
+
+    /// Register a projection and retain a reader that survives final release.
+    pub fn register_with_handle(
+        &self,
+        def: Arc<dyn ProjectionDefinition>,
+    ) -> anyhow::Result<(ProjectionHandle, Disposer)> {
         let key = def.key();
-        {
+        let shared_def = {
             let mut units = self.units.write();
-            if units.contains_key(key) {
-                anyhow::bail!("session projection {key:?} is already registered");
+            if let Some(unit) = units.get_mut(key) {
+                unit.refs += 1;
+                Arc::clone(&unit.def)
+            } else {
+                units.insert(
+                    key,
+                    RegisteredUnit {
+                        def: Arc::clone(&def),
+                        refs: 1,
+                    },
+                );
+                def
             }
-            units.insert(key, Arc::clone(&def));
-        }
+        };
 
         if let Some(store) = self.ctx.get::<SessionStore>() {
             for session in store.list() {
-                self.ensure_cell(&session, &def);
+                self.ensure_cell(&session, &shared_def);
             }
         }
 
         let ctx = self.ctx.clone();
-        Ok(Disposer::new(move || {
+        let handle = ProjectionHandle {
+            ctx: ctx.clone(),
+            def: shared_def,
+        };
+        let disposer = Disposer::new(move || {
             if let Some(reg) = ctx.get::<SessionProjectionRegistry>() {
-                reg.units.write().shift_remove(key);
-                reg.cells.write().retain(|(_, k), _| *k != key);
+                let mut units = reg.units.write();
+                if let Some(unit) = units.get_mut(key) {
+                    unit.refs -= 1;
+                    if unit.refs == 0 {
+                        units.shift_remove(key);
+                    }
+                }
             }
-        }))
+        });
+        Ok((handle, disposer))
+    }
+
+    pub fn on_event_changed(&self, listener: ProjectionEventChangeListener) -> Disposer {
+        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        self.event_listeners.write().insert(id, listener);
+        let registry = self.ctx.get::<SessionProjectionRegistry>();
+        Disposer::new(move || {
+            if let Some(registry) = registry {
+                registry.event_listeners.write().shift_remove(&id);
+            }
+        })
     }
 
     pub fn summary_keys(&self) -> Vec<&'static str> {
         self.units
             .read()
             .iter()
-            .filter(|(_, def)| def.summary())
+            .filter(|(_, unit)| unit.def.summary())
             .map(|(k, _)| *k)
             .collect()
     }
 
     pub fn state_of(&self, session: &Session, key: &str) -> Option<Value> {
-        let def = { self.units.read().get(key).cloned() }?;
+        let def = { self.units.read().get(key).map(|unit| Arc::clone(&unit.def)) }?;
         let cell = self.ensure_cell(session, &def);
         Some(cell.state)
     }
 
     pub fn view_of(&self, session: &Session, key: &str) -> Option<Value> {
-        let def = { self.units.read().get(key).cloned() }?;
+        let def = { self.units.read().get(key).map(|unit| Arc::clone(&unit.def)) }?;
         let cell = self.ensure_cell(session, &def);
         cell.last_view
     }
@@ -157,7 +228,11 @@ impl SessionProjectionRegistry {
     /// Take a consistent snapshot across selected projection keys (or all when `keys` is None).
     pub fn snapshot(&self, session: &Session, keys: Option<&[&str]>) -> ProjectionSnapshot {
         let units: Vec<Arc<dyn ProjectionDefinition>> =
-            self.units.read().values().cloned().collect();
+            self.units
+                .read()
+                .values()
+                .map(|unit| Arc::clone(&unit.def))
+                .collect();
         let mut values = Map::new();
         let mut min_seq: Option<u64> = None;
 
@@ -186,8 +261,13 @@ impl SessionProjectionRegistry {
 
     /// Seed an offline/cached checkpoint before folding tail events.
     pub fn seed_checkpoint(&self, session_id: &SessionId, cp: ProjectionCheckpoint) {
-        let unit = { self.units.read().get(cp.key.as_str()).cloned() };
-        let Some(def) = unit else {
+        let def = {
+            self.units
+                .read()
+                .get(cp.key.as_str())
+                .map(|unit| Arc::clone(&unit.def))
+        };
+        let Some(def) = def else {
             return;
         };
         if def.state_version() != cp.state_version {
@@ -225,7 +305,11 @@ impl SessionProjectionRegistry {
 
     fn sync_session(&self, session: &Session) {
         let units: Vec<Arc<dyn ProjectionDefinition>> =
-            self.units.read().values().cloned().collect();
+            self.units
+                .read()
+                .values()
+                .map(|unit| Arc::clone(&unit.def))
+                .collect();
         for def in units {
             self.ensure_cell(session, &def);
         }
@@ -267,8 +351,12 @@ impl SessionProjectionRegistry {
     }
 
     fn apply_event(&self, session: &Session, ev: &SessionEvent) {
-        let units: Vec<Arc<dyn ProjectionDefinition>> =
-            self.units.read().values().cloned().collect();
+        let units: Vec<Arc<dyn ProjectionDefinition>> = self
+            .units
+            .read()
+            .values()
+            .map(|unit| Arc::clone(&unit.def))
+            .collect();
         let mut notifications = Vec::new();
         for def in units {
             let key = def.key();
@@ -315,8 +403,23 @@ impl SessionProjectionRegistry {
             }
         }
 
-        for note in notifications {
-            self.ctx.emit("session-projection/changed", &note);
+        for note in &notifications {
+            self.ctx.emit("session-projection/changed", note);
+        }
+
+        if !notifications.is_empty() {
+            let changes: Vec<ProjectionEventChange> = notifications
+                .iter()
+                .map(|note| ProjectionEventChange {
+                    key: note.key.clone(),
+                    val: note.value.clone(),
+                })
+                .collect();
+            let listeners: Vec<ProjectionEventChangeListener> =
+                self.event_listeners.read().values().cloned().collect();
+            for listener in listeners {
+                listener(session, &changes, ev.seq.as_u64());
+            }
         }
     }
 }
@@ -367,6 +470,24 @@ mod tests {
         }
     }
 
+    struct SecondCountTurnsProj;
+    impl ProjectionDefinition for SecondCountTurnsProj {
+        fn key(&self) -> &'static str {
+            "secondTurnCount"
+        }
+
+        fn init(&self, _header: &SessionHeader, _inherited: u64) -> Value {
+            json!(0)
+        }
+
+        fn apply(&self, _state: &Value, event: &SessionEvent) -> Option<Value> {
+            match &event.payload {
+                SessionEventData::TurnStart { turn } => Some(json!(turn)),
+                _ => None,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn projection_folds_live_events_and_snapshots() {
         let ctx = Context::root();
@@ -395,7 +516,80 @@ mod tests {
 
         assert_eq!(reg.state_of(&sess, "turnCount"), Some(json!(1)));
         let snap = reg.snapshot(&sess, None);
+        // ProjectionSnapshot is an internal Rust return value: it has no Serialize implementation
+        // and no external JSON consumer in this workspace, so camelCase renaming is unnecessary.
         assert_eq!(snap.values.get("turnCount"), Some(&json!(1)));
+        assert_eq!(snap.as_of_seq, 2);
         assert_eq!(changes.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_registration_shares_cell_until_final_release() {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+
+        let reg = ctx.get::<SessionProjectionRegistry>().unwrap();
+        let (first_handle, first_disposer) = reg
+            .register_with_handle(Arc::new(CountTurnsProj))
+            .unwrap();
+        let (second_handle, second_disposer) = reg
+            .register_with_handle(Arc::new(CountTurnsProj))
+            .unwrap();
+        let store = ctx.get::<SessionStore>().unwrap();
+        let sess = store
+            .create(SessionId::new("shared-projection"), SessionHeaderMeta::default())
+            .unwrap();
+
+        sess.append(SessionEventData::TurnStart { turn: 7 }, None, None)
+            .unwrap();
+        assert_eq!(first_handle.state_of(&sess), Some(json!(7)));
+        assert_eq!(second_handle.state_of(&sess), Some(json!(7)));
+
+        first_disposer.dispose();
+        assert_eq!(first_handle.state_of(&sess), Some(json!(7)));
+        assert_eq!(reg.state_of(&sess, "turnCount"), Some(json!(7)));
+
+        second_disposer.dispose();
+        assert_eq!(first_handle.state_of(&sess), Some(json!(7)));
+        assert_eq!(second_handle.state_of(&sess), Some(json!(7)));
+        assert_eq!(reg.state_of(&sess, "turnCount"), None);
+        assert_eq!(reg.view_of(&sess, "turnCount"), None);
+        assert!(reg.checkpoints_for(sess.id()).iter().any(|cp| cp.key == "turnCount"));
+    }
+
+    #[tokio::test]
+    async fn event_change_feed_follows_per_key_notifications_once_per_event() {
+        let ctx = Context::root();
+        SessionPlugin.apply(&ctx, Value::Null).await.unwrap();
+        SessionProjectionPlugin.apply(&ctx, Value::Null).await.unwrap();
+
+        let reg = ctx.get::<SessionProjectionRegistry>().unwrap();
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let per_key_order = Arc::clone(&order);
+        ctx.on_emit::<ProjectionChangeNotification, _>(
+            "session-projection/changed",
+            move |notification| per_key_order.lock().push(format!("key:{}", notification.key)),
+        );
+        let event_order = Arc::clone(&order);
+        let _event_disposer = reg.on_event_changed(Arc::new(move |_session, changes, seq| {
+            event_order
+                .lock()
+                .push(format!("event:{}:{}", changes.len(), seq));
+        }));
+
+        let _first = reg.register(Arc::new(CountTurnsProj)).unwrap();
+        let _second = reg.register(Arc::new(SecondCountTurnsProj)).unwrap();
+        let store = ctx.get::<SessionStore>().unwrap();
+        let sess = store
+            .create(SessionId::new("event-feed"), SessionHeaderMeta::default())
+            .unwrap();
+        sess.append(SessionEventData::TurnStart { turn: 1 }, None, None)
+            .unwrap();
+
+        assert_eq!(
+            *order.lock(),
+            vec!["key:turnCount", "key:secondTurnCount", "event:2:0"]
+        );
     }
 }
