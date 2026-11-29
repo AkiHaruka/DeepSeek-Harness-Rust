@@ -1297,7 +1297,7 @@ impl Plugin for SdkJsonRpcPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsh_agent::AgentPlugin;
+    use dsh_agent::{AgentFactory, AgentPlugin, InboxTarget};
     use dsh_agent_loop::{AgentLoopPlugin, LlmRetryPlugin};
     use dsh_interaction::UserQuestionsPlugin;
     use dsh_llm_deepseek::DeepSeekApiKeyPlugin;
@@ -1310,6 +1310,139 @@ mod tests {
     use dsh_session_projection::SessionProjectionPlugin;
     use dsh_system_prompt::SystemPromptPlugin;
     use dsh_tools::ToolsPlugin;
+    use dsh_subagent::SubagentSpawnInProcessPlugin;
+    use dsh_llm::UserMessage;
+    use dsh_session::TurnEndReason;
+    use std::sync::{Mutex, Weak};
+
+    struct ShutdownTestAgent {
+        session: Arc<dsh_session::Session>,
+        kind: &'static str,
+        server: Arc<Mutex<Option<Weak<SdkJsonRpcServer>>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Agent for ShutdownTestAgent {
+        fn id(&self) -> &SessionId {
+            self.session.id()
+        }
+
+        fn session(&self) -> &Arc<dsh_session::Session> {
+            &self.session
+        }
+
+        fn status(&self) -> AgentStatus {
+            AgentStatus::Idle
+        }
+
+        fn send(&self, _message: UserMessage, _target: InboxTarget, _wakeup: bool) {}
+
+        fn cancel_with_options(&self, _cause: AgentCancelCause, _keep_inbox: bool) {
+            if self.kind == "child" {
+                let mut events = self.events.lock().unwrap();
+                if !events.contains(&"drain-child") {
+                    let server = self.server.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+                    assert!(server.sessions.read().is_empty());
+                    events.extend(["sessions-cleared", "drain-child"]);
+                }
+            } else {
+                self.events.lock().unwrap().push("release-root");
+            }
+        }
+
+        fn when_idle<'a>(&'a self) -> dsh_cordis::BoxFuture<'a, Option<TurnEndReason>> {
+            Box::pin(async { None })
+        }
+    }
+
+    struct ShutdownTestAgentFactory {
+        server: Arc<Mutex<Option<Weak<SdkJsonRpcServer>>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl AgentFactory for ShutdownTestAgentFactory {
+        fn create<'a>(
+            &'a self,
+            session: Arc<dsh_session::Session>,
+            _selection: ModelSelection,
+        ) -> dsh_cordis::BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
+            let kind = if session.id().as_str() == "shutdown-root" { "root" } else { "child" };
+            Box::pin(async move {
+                Ok(Arc::new(ShutdownTestAgent {
+                    session,
+                    kind,
+                    server: Arc::clone(&self.server),
+                    events: Arc::clone(&self.events),
+                }) as Arc<dyn Agent>)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_descendants_after_clearing_sessions_before_releasing_root() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let agents = AgentRegistry::new(ctx.clone());
+        let server_ref = Arc::new(Mutex::new(None));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        agents.set_factory(Arc::new(ShutdownTestAgentFactory {
+            server: Arc::clone(&server_ref),
+            events: Arc::clone(&events),
+        }));
+
+        let root_session = store
+            .create(SessionId::new("shutdown-root"), SessionHeaderMeta::default())
+            .unwrap();
+        let root = agents
+            .create(
+                root_session,
+                ModelSelection {
+                    provider: "test".into(),
+                    model: "test".into(),
+                    reasoning_effort: None,
+                },
+            )
+            .await
+            .unwrap();
+        let peer = SdkPeer::new(tokio::io::sink());
+        let server = SdkJsonRpcServer::new(ctx.clone(), SdkServerConfig::default(), peer);
+        *server_ref.lock().unwrap() = Some(Arc::downgrade(&server));
+        server.sessions.write().insert(
+            root.id().clone(),
+            Arc::new(SdkSessionRecord {
+                agent: Arc::clone(&root),
+                last_error: RwLock::new(None),
+                last_projection_json: RwLock::new(None),
+            }),
+        );
+
+        let subagents = SubagentService::new(&ctx);
+        SubagentSpawnInProcessPlugin
+            .apply(&ctx, Value::Null)
+            .await
+            .unwrap();
+        subagents
+            .start_activation(dsh_subagent::SubagentActivationSpec {
+                parent_session_id: root.id().clone(),
+                provider: "spawn".into(),
+                prompt: "test".into(),
+                description: "test child".into(),
+                name: Some("test-child".into()),
+                max_depth: 2,
+                model_override: None,
+                agent_preset: None,
+                delivery: dsh_subagent::SubagentDeliveryTarget::Parent,
+            })
+            .await
+            .unwrap();
+
+        server.shutdown().await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["sessions-cleared", "drain-child", "release-root"]
+        );
+        assert!(server.sessions.read().is_empty());
+    }
 
     #[tokio::test]
     async fn sdk_stdio_roundtrip_with_commands_presets_and_reverse_approval() {

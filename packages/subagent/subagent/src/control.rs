@@ -1623,9 +1623,115 @@ impl Plugin for ToolSubagentControlV2Plugin {
 mod tests {
     use super::*;
     use crate::{SubagentPlugin, SubagentSpawnInProcessPlugin};
-    use dsh_agent::AgentPlugin;
+    use dsh_agent::{Agent, AgentPlugin, AgentStatus, InboxTarget};
+    use dsh_llm::UserMessage;
     use dsh_session::SessionHeaderMeta;
+    use dsh_session::{AgentCancelCause, Session, TurnEndReason};
     use dsh_tools::ToolsPlugin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DrainTestAgent {
+        session: Arc<Session>,
+        cancel_count: Arc<AtomicUsize>,
+    }
+
+    impl Agent for DrainTestAgent {
+        fn id(&self) -> &SessionId {
+            self.session.id()
+        }
+
+        fn session(&self) -> &Arc<Session> {
+            &self.session
+        }
+
+        fn status(&self) -> AgentStatus {
+            AgentStatus::Idle
+        }
+
+        fn send(&self, _message: UserMessage, _target: InboxTarget, _wakeup: bool) {}
+
+        fn cancel_with_options(&self, _cause: AgentCancelCause, _keep_inbox: bool) {
+            self.cancel_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>> {
+            Box::pin(async { None })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_descendants_cleans_each_roots_descendants_once() {
+        let ctx = Context::root();
+        let sessions = SessionStore::new(ctx.clone());
+        let sub = SubagentService::new(&ctx);
+        let tree = sub.tree();
+        let mut roots = Vec::new();
+        let mut descendants = Vec::new();
+
+        for (root_name, child_name) in [("drain-root-a", "drain-child-a"), ("drain-root-b", "drain-child-b")] {
+            let root_session = sessions
+                .create(SessionId::new(root_name), SessionHeaderMeta::default())
+                .unwrap();
+            roots.push(Arc::new(DrainTestAgent {
+                session: root_session,
+                cancel_count: Arc::new(AtomicUsize::new(0)),
+            }) as Arc<dyn Agent>);
+
+            let child_id = SessionId::new(child_name);
+            let child_session = sessions
+                .create(
+                    child_id.clone(),
+                    SessionHeaderMeta {
+                        parent_session: Some(SessionId::new(root_name)),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let cancel_count = Arc::new(AtomicUsize::new(0));
+            let child = Arc::new(DrainTestAgent {
+                session: child_session,
+                cancel_count: Arc::clone(&cancel_count),
+            }) as Arc<dyn Agent>;
+            tree.meta.write().insert(
+                child_id.clone(),
+                ChildMeta {
+                    parent_id: SessionId::new(root_name),
+                    root_id: SessionId::new(root_name),
+                    name: child_name.into(),
+                    path: child_name.into(),
+                    description: String::new(),
+                    provider: "test".into(),
+                    mode: "spawn".into(),
+                    settled: false,
+                    last_reply: None,
+                },
+            );
+            tree.sibling_names.write().insert(
+                (SessionId::new(root_name), child_name.into()),
+                child_id.clone(),
+            );
+            tree.paths
+                .write()
+                .insert((SessionId::new(root_name), child_name.into()), child_id.clone());
+            sub.children.write().insert(child_id, child);
+            descendants.push(cancel_count);
+        }
+
+        sub.drain_descendants(&roots).await;
+        sub.drain_descendants(&roots).await;
+
+        assert_eq!(
+            descendants
+                .iter()
+                .map(|count| count.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            [1, 1]
+        );
+        assert!(sub.children.read().is_empty());
+        assert!(tree.meta.read().is_empty());
+        assert!(tree.sibling_names.read().is_empty());
+        assert!(tree.paths.read().is_empty());
+    }
 
     #[test]
     fn lifecycle_event_fields_and_stop_reasons_match_upstream_contract() {
