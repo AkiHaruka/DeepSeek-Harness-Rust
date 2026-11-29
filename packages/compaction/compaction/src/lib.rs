@@ -1079,6 +1079,36 @@ Rules:
 
 const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
 
+
+#[cfg(test)]
+mod upstream_contract {
+    /// The compaction directive and checkpoint framing are the largest
+    /// model-visible strings after the system prompt; both are pinned to the
+    /// upstream summarizer so a reworded upstream copy fails here.
+    use super::{CHECKPOINT_PREAMBLE, COMPACTION_INSTRUCTION};
+
+    const UPSTREAM_SUMMARIZER: &str = include_str!(
+        "../../../../../deepseek-harness/packages/compaction/compaction-basic/src/summarizer.ts"
+    );
+
+    #[test]
+    fn compaction_instruction_and_preamble_match_upstream() {
+        for line in COMPACTION_INSTRUCTION.lines().filter(|line| !line.is_empty()) {
+            let escaped = line.replace('\\', "\\\\").replace('\'', "\\'");
+            assert!(
+                UPSTREAM_SUMMARIZER.contains(line)
+                    || UPSTREAM_SUMMARIZER.contains(&escaped)
+                    || line.contains("<compacted-summary>"),
+                "upstream summarizer no longer states: {line}"
+            );
+        }
+        assert!(
+            UPSTREAM_SUMMARIZER.contains(CHECKPOINT_PREAMBLE),
+            "upstream checkpoint preamble changed"
+        );
+    }
+}
+
 async fn summarize_transcript(
     ctx: &Context,
     session: &Arc<Session>,

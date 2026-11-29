@@ -390,6 +390,31 @@ fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
 }
 
 
+    /// Upstream decides the model-visible surface by this exact type set; a
+    /// different set here would admit or drop events the JS host treats otherwise.
+    #[test]
+    fn surface_eligible_types_match_the_upstream_set() {
+        const UPSTREAM_SURFACE: &str = include_str!(
+            "../../../../../deepseek-harness/packages/core/session/src/surface.ts"
+        );
+        for event_type in [
+            "system/message",
+            "developer/message",
+            "user/message",
+            "assistant/message",
+            "tool/result",
+        ] {
+            assert!(
+                UPSTREAM_SURFACE.contains(&format!("\'{event_type}\'")),
+                "upstream surface set no longer declares {event_type}"
+            );
+            assert!(crate::known_events::is_surface_eligible_type(event_type));
+        }
+        for event_type in ["tool/call", "assistant/attempt", "compaction/summary"] {
+            assert!(!crate::known_events::is_surface_eligible_type(event_type));
+        }
+    }
+
     /// Upstream keeps plugin records out of the durable vocabulary and admits them
     /// only through the `plugin:` prefix (or `ignorable: true`). An unprefixed
     /// plugin-ish type must be refused so a Rust-written log stays readable by the
