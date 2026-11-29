@@ -814,8 +814,10 @@ mod tests {
                     session: Some(Arc::clone(&sess)),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(active_assembly.render_prompt().contains(&pm.cfg.section));
         assert!(
@@ -883,8 +885,10 @@ mod tests {
                     session: Some(Arc::clone(&sess)),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(inactive_assembly.render_prompt().contains(&pm.cfg.section));
         assert!(
@@ -950,7 +954,7 @@ mod tests {
         (ctx, session, prompt, controller)
     }
 
-    fn plan_assembly(
+    async fn plan_assembly(
         ctx: &Context,
         session: &Arc<dsh_session::Session>,
         prompt: &SystemPromptService,
@@ -962,15 +966,17 @@ mod tests {
                     session: Some(Arc::clone(session)),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap()
     }
 
     #[tokio::test]
     async fn plan_sections_follow_enter_exit_and_reentry() {
         let (ctx, session, prompt, controller) = plan_fixture().await;
-        let initial = plan_assembly(&ctx, &session, &prompt);
+        let initial = plan_assembly(&ctx, &session, &prompt).await;
         for name in ["plan:policy", "plan:status"] {
             assert_eq!(
                 initial
@@ -983,7 +989,7 @@ mod tests {
         }
 
         controller.set_active(session.id(), true).unwrap();
-        let active = plan_assembly(&ctx, &session, &prompt);
+        let active = plan_assembly(&ctx, &session, &prompt).await;
         assert_eq!(
             active
                 .sections
@@ -1004,7 +1010,7 @@ mod tests {
         );
 
         controller.set_active(session.id(), false).unwrap();
-        let inactive = plan_assembly(&ctx, &session, &prompt);
+        let inactive = plan_assembly(&ctx, &session, &prompt).await;
         assert_eq!(
             inactive
                 .sections
@@ -1025,7 +1031,7 @@ mod tests {
         );
 
         controller.set_active(session.id(), true).unwrap();
-        let reentered = plan_assembly(&ctx, &session, &prompt);
+        let reentered = plan_assembly(&ctx, &session, &prompt).await;
         assert_eq!(
             reentered
                 .sections
@@ -1069,7 +1075,7 @@ mod tests {
         let controller = plugin_ctx.get::<PlanModeController>().unwrap();
         controller.set_active(session.id(), true).unwrap();
         let prompt = ctx.get::<SystemPromptService>().unwrap();
-        let assembly = plan_assembly(&ctx, &session, &prompt);
+        let assembly = plan_assembly(&ctx, &session, &prompt).await;
         for update in assembly.system_updates(false).unwrap() {
             session
                 .append(
@@ -1085,7 +1091,7 @@ mod tests {
         }
 
         plugin_ctx.fiber().dispose();
-        let retired = plan_assembly(&ctx, &session, &prompt);
+        let retired = plan_assembly(&ctx, &session, &prompt).await;
         assert_eq!(
             retired
                 .sections

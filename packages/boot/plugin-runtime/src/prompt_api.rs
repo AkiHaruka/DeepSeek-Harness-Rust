@@ -406,6 +406,7 @@ mod tests {
             session: None,
             scope: None,
             model: model.into(),
+            signal: None,
         }
     }
 
@@ -458,8 +459,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dynamic_section_and_tools_provider_execute_and_dispose() {
+    #[tokio::test]
+    async fn dynamic_section_and_tools_provider_execute_and_dispose() {
         let lua = Arc::new(Lua::new());
         let sections = Arc::new(RwLock::new(Vec::new()));
         let providers = Arc::new(RwLock::new(Vec::new()));
@@ -506,7 +507,7 @@ mod tests {
         let prompt = SystemPromptService::standalone();
         let mut disposers = Vec::new();
         commit_prompt_registrations(&prompt, &ctx, &sections, &providers, &mut disposers).unwrap();
-        let assembly = prompt.assemble_for(&ctx, &context("alpha")).unwrap();
+        let assembly = prompt.assemble_for(&ctx, &context("alpha")).await.unwrap();
         assert_eq!(assembly.render_prompt(), "model=alpha");
         assert_eq!(assembly.tools[0].name, "dynamic_tool");
         assert_eq!(assembly.tools[0].description, "from alpha");
@@ -515,7 +516,7 @@ mod tests {
             let dispose: Function = handle.as_table().unwrap().get("Dispose").unwrap();
             dispose.call::<()>(()).unwrap();
         }
-        let assembly = prompt.assemble_for(&ctx, &context("beta")).unwrap();
+        let assembly = prompt.assemble_for(&ctx, &context("beta")).await.unwrap();
         assert_eq!(assembly.render_prompt(), "");
         assert!(assembly.tools.is_empty());
     }

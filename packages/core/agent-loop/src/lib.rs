@@ -25,7 +25,10 @@ use dsh_session::{
 };
 
 mod retry;
-use dsh_system_prompt::{AssembleContext, PromptAssembly, SystemPromptService, ToolProviderResult};
+use dsh_system_prompt::{
+    AssembledContext, AssembleContext, ContextSnapshotSection, PromptAssembly,
+    SystemPromptService, ToolProviderResult,
+};
 use dsh_tools::{ToolExecution, ToolsService};
 use dsh_util::{LlmAttemptId, SessionId, ToolCallId, now_millis};
 use futures::StreamExt;
@@ -274,7 +277,7 @@ impl ReactLoopAgent {
                 .unwrap_or_default();
             let described_tools = executor.describe(&visible_tools);
             let mut step_abort_or_err: Option<TurnEndReason> = None;
-            let prompt_assembly: Option<PromptAssembly> =
+            let mut prompt_assembly: Option<PromptAssembly> =
                 match scoped_ctx.get::<SystemPromptService>() {
                     Some(sp) => match sp.assemble_for(
                         &scoped_ctx,
@@ -282,8 +285,12 @@ impl ReactLoopAgent {
                             session: Some(self.session.clone()),
                             scope: scoped_ctx.scope(),
                             model: selection.model.clone(),
+                            signal: {
+                                let cancel = cancel.clone();
+                                Some(Arc::new(move || cancel.is_cancelled()))
+                            },
                         },
-                    ) {
+                    ).await {
                         Ok(assembly) => Some(assembly),
                         Err(error) => {
                             self.emit_error(turn, step, error.to_string());
@@ -427,9 +434,9 @@ impl ReactLoopAgent {
 
                 if first_attempt_in_step {
                     if prompt_assembly.is_none() && !has_active_system_head(&self.session) {
-                        let sys_text = scoped_ctx
-                            .get::<SystemPromptService>()
-                            .map(|sp| sp.assemble(&selection.model))
+                        let sys_text = prompt_assembly
+                            .as_ref()
+                            .map(PromptAssembly::render_prompt)
                             .unwrap_or_default();
                         let sys_msg = create_system_message(&sys_text);
                         let _ = self.session.append(
@@ -598,8 +605,23 @@ impl ReactLoopAgent {
 
                 if attempt_num == 1
                     && let Some(sp) = scoped_ctx.get::<SystemPromptService>()
+                    && let Some(assembly) = prompt_assembly.as_ref()
                 {
-                    admit_runtime_context_snapshot(&self.session, &sp);
+                    let refreshed = sp.refresh_context(
+                        &scoped_ctx,
+                        assembly,
+                        &AssembleContext {
+                            session: Some(self.session.clone()),
+                            scope: scoped_ctx.scope(),
+                            model: selection.model.clone(),
+                            signal: {
+                                let cancel = cancel.clone();
+                                Some(Arc::new(move || cancel.is_cancelled()))
+                            },
+                        },
+                    );
+                    admit_runtime_context_snapshot(&self.session, &refreshed.contexts);
+                    prompt_assembly = Some(refreshed);
                 }
 
                 let history: Vec<RequestMessage> = self
@@ -1338,8 +1360,11 @@ fn has_active_system_head(session: &Session) -> bool {
         .any(|m| matches!(m, dsh_llm::Message::System(_)))
 }
 
-fn admit_runtime_context_snapshot(session: &Arc<Session>, sp: &SystemPromptService) {
-    let sections = sp.render_context_sections(session.id());
+fn admit_runtime_context_snapshot(session: &Arc<Session>, contexts: &[AssembledContext]) {
+    let sections: Vec<_> = contexts.iter().map(|context| ContextSnapshotSection {
+        name: context.name.clone(),
+        text: context.text.clone(),
+    }).collect();
     let derived = session.derive_messages();
 
     // Find the latest runtime-context message on the active surface.

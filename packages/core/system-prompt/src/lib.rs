@@ -151,6 +151,14 @@ pub struct AssembleContext {
     pub session: Option<Arc<Session>>,
     pub scope: Option<ScopeKey>,
     pub model: String,
+    pub signal: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Clone)]
+pub struct PromptPresentation {
+    pub sections: Vec<AssembledSection>,
+    pub contexts: Vec<AssembledContext>,
+    pub variables: HashMap<String, Option<String>>,
 }
 
 /// Dynamic section registration input.
@@ -829,6 +837,7 @@ impl SystemPromptService {
                     session: None,
                     scope: self.scope,
                     model: String::new(),
+                    signal: None,
                 })
                 .map(|value| (name, value))
             })
@@ -883,6 +892,7 @@ impl SystemPromptService {
             session: None,
             scope: self.scope,
             model: model.to_string(),
+            signal: None,
         };
         let (mut definitions, _) = self.effective_sections(&self.ctx, self.scope);
         let mut sections: Vec<SectionDefinition> =
@@ -918,7 +928,7 @@ impl SystemPromptService {
     }
 
     /// Assemble and capture all model inputs for one Session/scope.
-    pub fn assemble_for(
+    pub async fn assemble_for(
         &self,
         ctx: &Context,
         context: &AssembleContext,
@@ -1104,6 +1114,85 @@ impl SystemPromptService {
             })
             .collect();
 
+        if context.signal.as_ref().is_some_and(|signal| signal()) {
+            anyhow::bail!("system prompt assembly cancelled");
+        }
+        let protected_complete = assembled.iter().find(|section| section.complete).cloned();
+        let presentation = PromptPresentation {
+            sections: assembled,
+            contexts,
+            variables,
+        };
+        let scoped_ctx = scope.map_or_else(|| ctx.clone(), |scope| ctx.with_scope(scope));
+        let mut presentation = scoped_ctx
+            .waterfall(
+                "system-prompt/assemble",
+                (presentation, context.clone()),
+                |(presentation, _)| Box::pin(async move { presentation }),
+            )
+            .await;
+        if context.signal.as_ref().is_some_and(|signal| signal()) {
+            anyhow::bail!("system prompt assembly cancelled");
+        }
+        if let Some(complete) = protected_complete {
+            presentation.sections = vec![complete];
+        }
+        if self.runtime_context_suppressed(ctx, scope) {
+            let required_names: HashSet<_> = self
+                .effective_contexts(ctx, scope)
+                .into_iter()
+                .filter(|entry| entry.required)
+                .map(|entry| entry.name)
+                .collect();
+            presentation
+                .contexts
+                .retain(|entry| required_names.contains(&entry.name));
+        }
+        presentation.sections.sort_by(|left, right| {
+            compare_sections(&left.name, left.order, &right.name, right.order)
+        });
+        assembled = presentation.sections;
+        let contexts = presentation.contexts;
+        let variables = presentation.variables;
+        captured = assembled
+            .iter()
+            .map(|section| {
+                let text = if section.interpolate {
+                    interpolate_lenient(
+                        &section.text,
+                        &variables
+                            .iter()
+                            .filter_map(|(name, value)| {
+                                value.as_ref().map(|value| (name.clone(), value.clone()))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    section.text.clone()
+                };
+                if section.retire {
+                    RenderedSection::Retired {
+                        name: section.name.clone(),
+                        order: section.order,
+                        notice: text.trim().to_string(),
+                        complete: section.complete,
+                    }
+                } else {
+                    RenderedSection::Active {
+                        name: section.name.clone(),
+                        order: section.order,
+                        text: text.trim().to_string(),
+                        replacement: section.replacement.clone(),
+                        complete: section.complete,
+                    }
+                }
+            })
+            .collect();
+        captured.sort_by(|left, right| {
+            compare_sections(left.name(), left.order(), right.name(), right.order())
+        });
+        assert_distinct_sections(&captured)?;
+
         let mut tools = Vec::new();
         let mut known_names = HashSet::new();
         for provider in self.effective_tool_providers(ctx, scope) {
@@ -1130,6 +1219,58 @@ impl SystemPromptService {
         })
     }
 
+    pub fn refresh_context(
+        &self,
+        ctx: &Context,
+        assembly: &PromptAssembly,
+        context: &AssembleContext,
+    ) -> PromptAssembly {
+        let scope = context.scope.or(self.scope);
+        let providers = self.effective_contexts(ctx, scope);
+        let mut required: Vec<_> = providers.iter().filter(|entry| entry.required).cloned().collect();
+        let suppressed = self.runtime_context_suppressed(ctx, scope);
+        let session_id = context.session.as_ref().map(|session| session.id().clone())
+            .unwrap_or_else(|| SessionId::new(""));
+        let mut contexts = Vec::new();
+        for accepted in &assembly.contexts {
+            let provider = providers.iter().find(|entry| entry.name == accepted.name);
+            if let Some(index) = required.iter().position(|entry| entry.name == accepted.name) {
+                required.remove(index);
+            }
+            if suppressed && !provider.is_some_and(|entry| entry.required) {
+                continue;
+            }
+            contexts.push(match provider {
+                Some(entry) => AssembledContext {
+                    name: entry.name.clone(),
+                    text: (entry.renderer)(&session_id).unwrap_or_default(),
+                    interpolate: entry.interpolate,
+                },
+                None => accepted.clone(),
+            });
+        }
+        for entry in required {
+            let index = contexts.iter().position(|existing| providers.iter()
+                .find(|provider| provider.name == existing.name)
+                .is_some_and(|provider| provider.order > entry.order))
+                .unwrap_or(contexts.len());
+            contexts.insert(index, AssembledContext {
+                name: entry.name.clone(),
+                text: (entry.renderer)(&session_id).unwrap_or_default(),
+                interpolate: entry.interpolate,
+            });
+        }
+        PromptAssembly {
+            sections: assembly.sections.clone(),
+            contexts,
+            variables: assembly.variables.clone(),
+            tools: assembly.tools.clone(),
+            captured_sections: assembly.captured_sections.clone(),
+            session: assembly.session.clone(),
+            admission: assembly.admission.clone(),
+        }
+    }
+
     fn resolve_variables(&self, model: Option<&str>) -> HashMap<String, String> {
         let mut out = HashMap::new();
         if let Some(model) = model {
@@ -1139,6 +1280,7 @@ impl SystemPromptService {
             session: None,
             scope: self.scope,
             model: model.unwrap_or_default().to_string(),
+            signal: None,
         };
         for (name, provider) in self.effective_variables(&self.ctx, self.scope) {
             if let Some(value) = provider(&context) {
@@ -1323,6 +1465,7 @@ impl Plugin for SystemPromptPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use dsh_llm::{MessageSource, SystemPromptMessageSource, create_system_message};
     use dsh_scope::create_scope;
     use dsh_session::{
@@ -1394,8 +1537,8 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn default_assemble_includes_harness_identity_first() {
+    #[tokio::test]
+    async fn default_assemble_includes_harness_identity_first() {
         let svc = SystemPromptService::standalone();
         let ctx = Context::root();
         svc.add_section_spec(
@@ -1427,8 +1570,20 @@ mod tests {
                 text: "Suffix policy".into(),
             },
         );
+        let assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "deepseek-chat".into(),
+                    signal: None,
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(
-            svc.assemble("deepseek-chat"),
+            assembly.render_prompt(),
             "You are an AI agent powered by DeepSeek Harness.\n\nCustom persona\n\nSuffix policy"
         );
     }
@@ -1490,8 +1645,8 @@ mod tests {
         assert_eq!(names, vec!["read", "edit", "write", "bash"]);
     }
 
-    #[test]
-    fn same_name_disposer_removes_only_its_registration() {
+    #[tokio::test]
+    async fn same_name_disposer_removes_only_its_registration() {
         let ctx = Context::root();
         let svc = SystemPromptService::standalone();
         let old = svc.add_section(
@@ -1510,15 +1665,21 @@ mod tests {
                 text: "New.".into(),
             },
         );
-        assert_eq!(svc.assemble("m"), "New.");
+        let context = AssembleContext {
+            session: None,
+            scope: None,
+            model: "m".into(),
+            signal: None,
+        };
+        assert_eq!(svc.assemble_for(&ctx, &context).await.unwrap().render_prompt(), "New.");
         old.dispose();
-        assert_eq!(svc.assemble("m"), "New.");
+        assert_eq!(svc.assemble_for(&ctx, &context).await.unwrap().render_prompt(), "New.");
         new.dispose();
-        assert_eq!(svc.assemble("m"), "");
+        assert_eq!(svc.assemble_for(&ctx, &context).await.unwrap().render_prompt(), "");
     }
 
-    #[test]
-    fn scoped_sections_override_without_leaking() {
+    #[tokio::test]
+    async fn scoped_sections_override_without_leaking() {
         let ctx = Context::root();
         let svc = SystemPromptService::standalone();
         svc.add_section(
@@ -1554,8 +1715,10 @@ mod tests {
                     session: None,
                     scope: Some(child.key),
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert_eq!(child_assembly.render_prompt(), "Child.");
         child_disposer.dispose();
@@ -1566,8 +1729,10 @@ mod tests {
                     session: None,
                     scope: Some(child.key),
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert_eq!(parent_assembly.render_prompt(), "Parent.");
         let global_assembly = svc
@@ -1577,14 +1742,16 @@ mod tests {
                     session: None,
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert_eq!(global_assembly.render_prompt(), "Global.");
     }
 
-    #[test]
-    fn dynamic_section_and_tool_provider_use_assembly_context() {
+    #[tokio::test]
+    async fn dynamic_section_and_tool_provider_use_assembly_context() {
         let ctx = Context::root();
         let svc = SystemPromptService::standalone();
         svc.add_dynamic_section(
@@ -1605,15 +1772,17 @@ mod tests {
                     session: None,
                     scope: None,
                     model: "alpha".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert_eq!(assembly.render_prompt(), "model=alpha");
         assert_eq!(assembly.tools[0].name, "tool_alpha");
     }
 
-    #[test]
-    fn assembly_appends_then_retires_once() {
+    #[tokio::test]
+    async fn assembly_appends_then_retires_once() {
         let (ctx, _registry) = projection_context();
         let svc = SystemPromptService::standalone();
         let session = session(vec![
@@ -1641,8 +1810,10 @@ mod tests {
                     session: Some(session.clone()),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         let updates = assembly.system_updates(false).unwrap();
         assert_eq!(updates.len(), 1);
@@ -1658,8 +1829,10 @@ mod tests {
                     session: Some(session.clone()),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(retired.sections[0].retire);
         let updates = retired.system_updates(false).unwrap();
@@ -1676,14 +1849,16 @@ mod tests {
                     session: Some(session),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(again.system_updates(false).unwrap().is_empty());
     }
 
-    #[test]
-    fn compaction_rebuild_clears_additions_and_replaces_head() {
+    #[tokio::test]
+    async fn compaction_rebuild_clears_additions_and_replaces_head() {
         let (ctx, _registry) = projection_context();
         let svc = SystemPromptService::standalone();
         let head = create_system_message("Old head.");
@@ -1764,8 +1939,10 @@ mod tests {
                     session: Some(session.clone()),
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         let updates = assembly.system_updates(false).unwrap();
         assert_eq!(updates.len(), 2);
@@ -1788,8 +1965,8 @@ mod tests {
         assert!(assembly.system_updates(true).unwrap().is_empty());
     }
 
-    #[test]
-    fn tool_provider_validation_rejects_reserved_and_unknown_order() {
+    #[tokio::test]
+    async fn tool_provider_validation_rejects_reserved_and_unknown_order() {
         let ctx = Context::root();
         let svc = SystemPromptService::standalone();
         svc.add_tool_provider(&ctx, |_| ToolProviderResult {
@@ -1803,8 +1980,10 @@ mod tests {
                     session: None,
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .err()
             .expect("expected assembly error");
         assert!(error.to_string().contains("reserved tool name"));
@@ -1824,15 +2003,17 @@ mod tests {
                     session: None,
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .err()
             .expect("expected assembly error");
         assert!(error.to_string().contains("unregistered tool"));
     }
 
-    #[test]
-    fn multiple_complete_sections_fail_assembly() {
+    #[tokio::test]
+    async fn multiple_complete_sections_fail_assembly() {
         let ctx = Context::root();
         let svc = SystemPromptService::standalone();
         for name in ["first", "second"] {
@@ -1857,8 +2038,10 @@ mod tests {
                     session: None,
                     scope: None,
                     model: "m".into(),
+                    signal: None,
                 },
             )
+            .await
             .err()
             .expect("expected assembly error");
         assert!(
@@ -1866,5 +2049,151 @@ mod tests {
                 .to_string()
                 .contains("multiple complete prompt sections")
         );
+    }
+
+    #[tokio::test]
+    async fn assembly_waterfall_replaces_sections() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.add_section(
+            &ctx,
+            PromptSection {
+                name: "base".into(),
+                order: 1,
+                text: "before".into(),
+            },
+        );
+        ctx.on_waterfall::<(PromptPresentation, AssembleContext), PromptPresentation, _>(
+            "system-prompt/assemble",
+            dsh_cordis::EventOptions::default(),
+            |(mut presentation, _), _next| {
+                Box::pin(async move {
+                    presentation.sections[0].text = "after".into();
+                    presentation
+                })
+            },
+        );
+
+        let assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                    signal: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(assembly.render_prompt(), "after");
+    }
+
+    #[tokio::test]
+    async fn assembly_observes_cancellation_after_waterfall() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let listener_cancelled = Arc::clone(&cancelled);
+        ctx.on_waterfall::<(PromptPresentation, AssembleContext), PromptPresentation, _>(
+            "system-prompt/assemble",
+            dsh_cordis::EventOptions::default(),
+            move |(presentation, _), _next| {
+                let cancelled = Arc::clone(&listener_cancelled);
+                Box::pin(async move {
+                    cancelled.store(true, Ordering::SeqCst);
+                    presentation
+                })
+            },
+        );
+
+        let signal_cancelled = Arc::clone(&cancelled);
+        let error = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                    signal: Some(Arc::new(move || signal_cancelled.load(Ordering::SeqCst))),
+                },
+            )
+            .await
+            .err()
+            .expect("cancelled assembly should fail");
+        assert_eq!(error.to_string(), "system prompt assembly cancelled");
+    }
+
+    #[tokio::test]
+    async fn refresh_context_preserves_accepted_contexts_and_restores_required_order() {
+        let ctx = Context::root();
+        let svc = SystemPromptService::standalone();
+        svc.add_required_context(&ctx, "required-first", 10, |_| Some("first".into()));
+        svc.add_context(&ctx, "optional", 20, |_| Some("optional".into()));
+        svc.add_required_context(&ctx, "required-last", 30, |_| Some("last".into()));
+        let mut assembly = svc
+            .assemble_for(
+                &ctx,
+                &AssembleContext {
+                    session: None,
+                    scope: None,
+                    model: "m".into(),
+                    signal: None,
+                },
+            )
+            .await
+            .unwrap();
+        assembly.contexts = vec![
+            AssembledContext {
+                name: "required-last".into(),
+                text: "accepted last".into(),
+                interpolate: true,
+            },
+            AssembledContext {
+                name: "optional".into(),
+                text: "accepted optional".into(),
+                interpolate: true,
+            },
+            AssembledContext {
+                name: "waterfall-only".into(),
+                text: "accepted custom".into(),
+                interpolate: false,
+            },
+        ];
+
+        let refreshed = svc.refresh_context(
+            &ctx,
+            &assembly,
+            &AssembleContext {
+                session: None,
+                scope: None,
+                model: "m".into(),
+                signal: None,
+            },
+        );
+        assert_eq!(
+            refreshed.contexts.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            vec!["required-first", "required-last", "optional", "waterfall-only"]
+        );
+        assert_eq!(refreshed.contexts[0].text, "first");
+        assert_eq!(refreshed.contexts[1].text, "last");
+        assert_eq!(refreshed.contexts[3].text, "accepted custom");
+
+        let suppressor = svc.suppress_runtime_context(&ctx);
+        let suppressed = svc.refresh_context(
+            &ctx,
+            &refreshed,
+            &AssembleContext {
+                session: None,
+                scope: None,
+                model: "m".into(),
+                signal: None,
+            },
+        );
+        assert_eq!(
+            suppressed.contexts.iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+            vec!["required-first", "required-last"]
+        );
+        suppressor.dispose();
     }
 }

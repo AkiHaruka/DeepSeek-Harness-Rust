@@ -1383,8 +1383,10 @@ end)
                     session: None,
                     scope: None,
                     model: "m1".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(prompt_assembly.render_prompt().contains("legacy_v1"));
         assert!(prompt_assembly.render_prompt().contains("prompt_v1:m1"));
@@ -1487,8 +1489,10 @@ end)
                     session: None,
                     scope: None,
                     model: "m2".into(),
+                    signal: None,
                 },
             )
+            .await
             .unwrap();
         assert!(reloaded_prompt.render_prompt().contains("legacy_v2"));
         assert!(reloaded_prompt.render_prompt().contains("prompt_v2:m2"));
