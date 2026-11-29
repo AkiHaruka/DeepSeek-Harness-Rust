@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dsh_agent::{Agent, AgentDefaultModelService, AgentRegistry, ModelSelection};
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message, extract_text_content};
-use dsh_session::{SessionEventData, SessionHeaderMeta, SessionStore, SurfaceOp};
+use dsh_session::{SessionEvent, SessionEventData, SessionHeaderMeta, SessionStore};
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult};
 use dsh_util::{SessionId, random_uuid};
@@ -68,6 +68,7 @@ impl SubagentService {
         prompt: &str,
         max_depth: u32,
         model_override: Option<(Option<String>, Option<String>)>,
+        preset_override: Option<String>,
     ) -> anyhow::Result<(SessionId, String)> {
         let provider = self
             .get_provider(provider_name)
@@ -90,59 +91,42 @@ impl SubagentService {
         let parent_sess = sessions.get(parent_session_id);
 
         let child_sid = SessionId::new(format!("sub-{}", random_uuid()));
+        let inherited_preset = parent_sess.as_ref().and_then(|session| {
+            resolve_child_preset(
+                current_agent_preset(
+                    &session.snapshot_events(),
+                    session.header().agent_preset.clone(),
+                )
+                .as_deref(),
+                None,
+                None,
+            )
+        });
         let child_meta = SessionHeaderMeta {
             cwd: parent_sess
                 .as_ref()
                 .and_then(|s| s.header().cwd.clone()),
             parent_session: Some(parent_session_id.clone()),
+            is_seeded: provider.mode == SubagentMode::Fork,
             origin: Some("subagent".into()),
+            agent_preset: preset_override.or(inherited_preset),
             ..Default::default()
         };
         let child_sess = sessions.create(child_sid.clone(), child_meta)?;
         self.depths.write().insert(child_sid.clone(), parent_depth + 1);
 
         // For `fork`, seed child session with parent's completed turns up to last TurnEnd.
-        if provider.mode == SubagentMode::Fork
-            && let Some(ref p_sess) = parent_sess
-        {
-            let events = p_sess.snapshot_events();
-            if let Some(last_end_idx) = events
-                .iter()
-                .rposition(|e| matches!(e.payload, SessionEventData::TurnEnd { .. }))
-            {
-                for ev in &events[..=last_end_idx] {
-                    match &ev.payload {
-                        SessionEventData::SystemMessage { .. }
-                        | SessionEventData::UserMessage(_)
-                        | SessionEventData::DeveloperMessage { .. }
-                        | SessionEventData::AssistantMessage { .. }
-                        | SessionEventData::ToolResult { .. } => {
-                            let _ = child_sess.append(
-                                ev.payload.clone(),
-                                Some(SurfaceOp::append()),
-                                None,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+        if provider.mode == SubagentMode::Fork && let Some(ref p_sess) = parent_sess {
+            for ev in completed_turn_prefix(&p_sess.snapshot_events()) {
+                append_seed_event(&child_sess, ev)?;
             }
         }
 
-        if let Some(ref p_sess) = parent_sess {
-            let _ = p_sess.append(
-                SessionEventData::SubagentDescriptor(json!({
-                    "childSessionId": child_sid.as_str(),
-                    "provider": provider_name,
-                    "mode": match provider.mode {
-                        SubagentMode::Spawn => "spawn",
-                        SubagentMode::Fork => "fork",
-                    },
-                })),
-                None,
-                None,
-            );
-        }
+        let _ = child_sess.append(
+            SessionEventData::SubagentDescriptor(subagent_descriptor(provider_name)),
+            None,
+            None,
+        );
 
         let default_sel = self
             .ctx
@@ -153,6 +137,9 @@ impl SubagentService {
                 model: "deepseek-flash".into(),
                 reasoning_effort: None,
             });
+        let parent_header = parent_sess
+            .as_ref()
+            .and_then(|s| s.latest_request_header().map(|(_, header)| header));
         let parent_route = parent_sess
             .as_ref()
             .and_then(|s| s.latest_request_context());
@@ -164,7 +151,10 @@ impl SubagentService {
             model: parent_route
                 .map(|r| r.model)
                 .unwrap_or(default_sel.model),
-            reasoning_effort: default_sel.reasoning_effort,
+            reasoning_effort: parent_header
+                .as_ref()
+                .and_then(|header| header.config.controls.reasoning_effort.clone())
+                .or(default_sel.reasoning_effort),
         };
         if let Some((p_ov, m_ov)) = model_override {
             if let Some(p) = p_ov {
@@ -174,7 +164,17 @@ impl SubagentService {
                 selection.model = m;
             }
         }
-
+        if provider.mode == SubagentMode::Spawn && let Some(header) = parent_header {
+            let _ = child_sess.append(
+                SessionEventData::RequestHeader {
+                    header: inherited_epoch_header(header, &selection),
+                    reason: dsh_session::RequestHeaderReason::Initial,
+                    starts_series: Some(true),
+                },
+                None,
+                None,
+            );
+        }
         let child_agent = agents.create(Arc::clone(&child_sess), selection).await?;
         self.children
             .write()
@@ -226,6 +226,181 @@ fn last_assistant_reply(session: &dsh_session::Session) -> String {
         }
     }
     "(subagent completed with no text output)".into()
+}
+
+fn append_seed_event(
+    session: &Arc<dsh_session::Session>,
+    event: &SessionEvent,
+) -> anyhow::Result<()> {
+    session.append(
+        event.payload.clone(),
+        event.surface_op.clone(),
+        event.source_event_seqs.clone(),
+    )?;
+    Ok(())
+}
+
+fn completed_turn_prefix(events: &[SessionEvent]) -> &[SessionEvent] {
+    events
+        .iter()
+        .rposition(|event| matches!(event.payload, SessionEventData::TurnEnd { .. }))
+        .map_or(&[], |last_end| &events[..=last_end])
+}
+
+fn inherited_epoch_header(
+    mut header: dsh_session::EpochHeader,
+    selection: &ModelSelection,
+) -> dsh_session::EpochHeader {
+    header.config.provider = selection.provider.clone();
+    header.config.model = selection.model.clone();
+    header.config.controls.reasoning_effort = selection.reasoning_effort.clone();
+    header
+}
+
+fn subagent_descriptor(provider: &str) -> Value {
+    json!({
+        "version": 3,
+        "mode": "one-shot",
+        "provider": provider,
+    })
+}
+
+fn resolve_child_preset(
+    parent_preset: Option<&str>,
+    default_preset: Option<String>,
+    selected_preset: Option<String>,
+) -> Option<String> {
+    selected_preset.or_else(|| parent_preset.map(str::to_owned)).or(default_preset)
+}
+
+fn current_agent_preset(events: &[SessionEvent], header_preset: Option<String>) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            SessionEventData::AgentPresetSelected { agent_preset } => Some(agent_preset.clone()),
+            _ => None,
+        })
+        .or(header_preset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsh_session::{EpochHeader, RequestContext, TurnEndReason};
+    use dsh_util::SessionSeq;
+
+    fn event(seq: u64, payload: SessionEventData) -> SessionEvent {
+        SessionEvent {
+            payload,
+            seq: SessionSeq(seq),
+            time: seq,
+            ignorable: None,
+            surface_op: None,
+            source_event_seqs: None,
+        }
+    }
+
+    #[test]
+    fn fork_prefix_keeps_every_event_through_last_turn_end_only() {
+        let events = vec![
+            event(0, SessionEventData::TurnStart { turn: 1 }),
+            event(
+                1,
+                SessionEventData::RequestContext(RequestContext {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    system_prompt_update: None,
+                }),
+            ),
+            event(
+                2,
+                SessionEventData::TurnEnd {
+                    turn: 1,
+                    reason: TurnEndReason::Completed,
+                },
+            ),
+            event(3, SessionEventData::TurnStart { turn: 2 }),
+        ];
+
+        let prefix = completed_turn_prefix(&events);
+
+        assert_eq!(prefix.len(), 3);
+        assert!(matches!(prefix[1].payload, SessionEventData::RequestContext(_)));
+    }
+
+    #[test]
+    fn child_route_header_inherits_reasoning_and_max_tokens() {
+        let parent_header: EpochHeader = serde_json::from_value(json!({
+            "config": {
+                "provider": "parent-provider",
+                "model": "parent-model",
+                "reasoningEffort": "high",
+                "maxTokens": 321
+            }
+        }))
+        .unwrap();
+        let selection = ModelSelection {
+            provider: "parent-provider".into(),
+            model: "parent-model".into(),
+            reasoning_effort: Some("high".into()),
+        };
+
+        let child_header = inherited_epoch_header(parent_header, &selection);
+
+        assert_eq!(
+            child_header
+                .config
+                .controls
+                .reasoning_effort
+                .as_ref()
+                .map(|effort| effort.0.as_str()),
+            Some("high")
+        );
+        assert_eq!(child_header.config.controls.max_tokens, Some(321));
+    }
+
+    #[test]
+    fn child_preset_prefers_selection_then_parent_then_default() {
+        assert_eq!(
+            resolve_child_preset(Some("parent"), Some("default".into()), None),
+            Some("parent".into())
+        );
+        assert_eq!(
+            resolve_child_preset(None, Some("default".into()), None),
+            Some("default".into())
+        );
+        assert_eq!(
+            resolve_child_preset(Some("parent"), None, Some("selected".into())),
+            Some("selected".into())
+        );
+    }
+
+    #[test]
+    fn current_parent_preset_uses_latest_selection_event() {
+        let events = vec![
+            event(
+                0,
+                SessionEventData::AgentPresetSelected {
+                    agent_preset: "current".into(),
+                },
+            ),
+        ];
+
+        assert_eq!(
+            current_agent_preset(&events, Some("initial".into())).as_deref(),
+            Some("current")
+        );
+    }
+
+    #[test]
+    fn descriptor_uses_versioned_one_shot_contract() {
+        assert_eq!(
+            subagent_descriptor("spawn"),
+            json!({"version": 3, "mode": "one-shot", "provider": "spawn"})
+        );
+    }
 }
 
 pub mod control;
@@ -355,6 +530,9 @@ impl Plugin for ToolSubagentPlugin {
             let provider = sub
                 .get_provider(&cfg.provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown subagent provider {:?}", cfg.provider))?;
+            if provider.mode == SubagentMode::Fork && cfg.agent_preset.is_some() {
+                anyhow::bail!("fork subagent provider does not accept an independent agent preset");
+            }
             let inherits = provider.mode == SubagentMode::Fork;
             let d = control::register_delegation_tool(ctx, Arc::clone(&sub), &cfg, inherits)?;
             ctx.fiber().add_disposer(d);
@@ -432,6 +610,7 @@ impl ToolDefinition for SubagentDelegationTool {
                     prompt,
                     self.cfg.max_depth,
                     model_override,
+                    self.cfg.agent_preset.clone(),
                 )
                 .await
             {
