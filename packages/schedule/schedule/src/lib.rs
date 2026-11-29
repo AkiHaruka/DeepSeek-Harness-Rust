@@ -769,6 +769,7 @@ fn subagent_err(call_id: ToolCallId) -> ToolExecutionResult {
         }],
         is_error: false,
         meta: None,
+        ..ToolExecutionResult::default()
     }
 }
 

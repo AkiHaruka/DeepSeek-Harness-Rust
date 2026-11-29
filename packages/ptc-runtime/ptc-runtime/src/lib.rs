@@ -1295,6 +1295,7 @@ impl PtcToolExecutor {
                     content,
                     is_error: false,
                     meta: Some(meta),
+                    ..ToolExecutionResult::default()
                 }
             }
             Err(error) => {
@@ -1327,6 +1328,7 @@ impl PtcToolExecutor {
                     content,
                     is_error: true,
                     meta: Some(json!({ "code": "CODE_RUN_FAILED" })),
+                    ..ToolExecutionResult::default()
                 }
             }
         }
@@ -1649,6 +1651,7 @@ mod tests {
                     }],
                     is_error: false,
                     meta: None,
+                    ..ToolExecutionResult::default()
                 }
             })
         }

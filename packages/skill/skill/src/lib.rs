@@ -320,6 +320,7 @@ impl ToolDefinition for SkillTool {
                 content: vec![ContentBlock::Text { text }],
                 is_error: false,
                 meta: Some(meta),
+                ..ToolExecutionResult::default()
             }
         })
     }

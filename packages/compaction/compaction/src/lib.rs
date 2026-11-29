@@ -80,6 +80,7 @@ impl Plugin for TimeoutPolicyPlugin {
                                         "code": TOOL_TIMEOUT_CODE,
                                         "timeoutMs": ms,
                                     })),
+                                    ..ToolExecutionResult::default()
                                 }
                             }
                         }
@@ -261,15 +262,38 @@ impl Plugin for SpillPolicyPlugin {
             };
             let max_tokens = cfg.max_inline_tokens;
             let ctx_c = ctx.clone();
-            let d = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>(
+            let d = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, dsh_tools::ToolExecutionContext), PostToolDecision, _>(
                 "tools/post-execute",
                 EventOptions::default(),
-                move |(exec, res), next| {
+                move |(exec, res, call_context), next| {
                     let ctx_inner = ctx_c.clone();
                     Box::pin(async move {
-                        let decision = next((exec.clone(), res.clone())).await;
+                        let decision = next((exec.clone(), res.clone(), call_context)).await;
                         let current = match decision {
                             PostToolDecision::Accept(r) | PostToolDecision::Replace(r) => r,
+                            PostToolDecision::AcceptContent(content) => {
+                                let mut result = res;
+                                result.content = content;
+                                result
+                            }
+                            PostToolDecision::AcceptValue(value) => {
+                                let mut result = res;
+                                result.value = Some(value);
+                                result
+                            }
+                            PostToolDecision::Block { feedback, info } => {
+                                let message = feedback.iter().filter_map(|block| match block {
+                                    ContentBlock::Text { text } => Some(text.as_str()),
+                                    _ => None,
+                                }).collect::<Vec<_>>().join("\n");
+                                ToolExecutionResult {
+                                    call_id: exec.call_id.clone(),
+                                    content: feedback,
+                                    is_error: true,
+                                    error: Some(dsh_tools::ToolFailure { message, info }),
+                                    ..ToolExecutionResult::default()
+                                }
+                            }
                         };
                         // Upstream `spill-policy` exempts `read` so reading spilled files
                         // never re-triggers a nested spill loop.
@@ -1313,10 +1337,10 @@ impl Plugin for RepeatToolReminderPlugin {
             }
             let st_post = Arc::clone(&state);
             let cfg_post = cfg.clone();
-            let d1 = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>(
+            let d1 = ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, dsh_tools::ToolExecutionContext), PostToolDecision, _>(
                 "tools/post-execute",
                 EventOptions::default(),
-                move |(exec, result), next| {
+                move |(exec, result, call_context), next| {
                     let st = Arc::clone(&st_post);
                     let cfg = cfg_post.clone();
                     Box::pin(async move {
@@ -1343,7 +1367,7 @@ impl Plugin for RepeatToolReminderPlugin {
                                 });
                             }
                         }
-                        next((exec, result)).await
+                        next((exec, result, call_context)).await
                     })
                 },
             );

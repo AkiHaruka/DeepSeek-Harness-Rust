@@ -1055,6 +1055,7 @@ impl ToolDefinition for PersistentShellTool {
                 }],
                 is_error: !status.success(),
                 meta: None,
+                ..ToolExecutionResult::default()
             }
         })
     }

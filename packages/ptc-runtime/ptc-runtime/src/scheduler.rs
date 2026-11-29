@@ -731,6 +731,7 @@ mod tests {
                     ],
                     is_error: false,
                     meta: None,
+                    ..ToolExecutionResult::default()
                 }
             })
         }

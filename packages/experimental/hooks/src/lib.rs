@@ -348,10 +348,10 @@ fn attach_hook_listeners(ctx: &Context, rt: Arc<HookBridgeRuntime>) {
 
     // 2. PostToolUse (`tools/post-execute`)
     let r_post = Arc::clone(&rt);
-    ctx.on_waterfall::<(ToolExecution, ToolExecutionResult), PostToolDecision, _>(
+    ctx.on_waterfall::<(ToolExecution, ToolExecutionResult, dsh_tools::ToolExecutionContext), PostToolDecision, _>(
         "tools/post-execute",
         EventOptions::default(),
-        move |(exec, result), next| {
+        move |(exec, result, call_context), next| {
             let rt_i = Arc::clone(&r_post);
             Box::pin(async move {
                 let payload = json!({
@@ -369,7 +369,7 @@ fn attach_hook_listeners(ctx: &Context, rt: Arc<HookBridgeRuntime>) {
                         &exec.cancel,
                     )
                     .await;
-                next((exec, result)).await
+                next((exec, result, call_context)).await
             })
         },
     );
