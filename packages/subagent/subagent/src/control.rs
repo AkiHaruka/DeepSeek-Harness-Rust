@@ -673,21 +673,22 @@ impl SubagentService {
         let msg_id = user_msg.id.clone();
         child_agent.followup(user_msg);
 
+        let run_id = uuid::Uuid::new_v4().to_string();
         self.ctx.emit(
             "subagent/start",
-            &json!({
-                "childId": child_id.as_str(),
-                "parentSessionId": spec.parent_session_id.as_str(),
-                "rootSessionId": root_id.as_str(),
-                "name": full_path,
-                "provider": spec.provider,
-            }),
+            &subagent_run_info(
+                &run_id,
+                &spec.provider,
+                spec.parent_session_id.as_str(),
+                child_id.as_str(),
+            ),
         );
 
         let ctx_bg = self.ctx.clone();
         let cid_bg = child_id.clone();
         let pid_bg = spec.parent_session_id.clone();
-        let rid_bg = root_id.clone();
+        let run_id_bg = run_id;
+        let provider_bg = spec.provider.clone();
         let path_bg = full_path.clone();
         let delivery = spec.delivery;
         tokio::spawn(async move {
@@ -701,30 +702,20 @@ impl SubagentService {
                 tree.settle_notify.notify_waiters();
                 tree.input_notify.notify_one();
             }
-            ctx_bg.emit(
-                "subagent/end",
-                &json!({
-                    "childId": cid_bg.as_str(),
-                    "parentSessionId": pid_bg.as_str(),
-                    "rootSessionId": rid_bg.as_str(),
-                    "name": path_bg,
-                    "reason": format!("{reason:?}"),
-                }),
+            let end_event = subagent_end_event(
+                &run_id_bg,
+                &provider_bg,
+                pid_bg.as_str(),
+                cid_bg.as_str(),
+                reason.as_ref(),
+                &reply,
             );
+            ctx_bg.emit("subagent/end", &end_event);
             if delivery == SubagentDeliveryTarget::Parent
                 && let Some(agents) = ctx_bg.get::<AgentRegistry>()
                 && let Some(parent_agent) = agents.get(&pid_bg)
             {
-                let status_label = match reason {
-                    Some(TurnEndReason::Completed) => "completed",
-                    Some(TurnEndReason::Aborted { .. }) => "aborted",
-                    Some(TurnEndReason::Interrupted) => "interrupted",
-                    Some(TurnEndReason::MaxTokens) => "max-tokens",
-                    Some(TurnEndReason::Error { .. }) => "error",
-                    Some(TurnEndReason::Blocked) => "blocked",
-                    Some(TurnEndReason::Forked) => "forked",
-                    None => "completed",
-                };
+                let status_label = subagent_stop_reason(reason.as_ref());
                 parent_agent.followup(create_user_message(
                     vec![ContentBlock::Text {
                         text: format!(
@@ -946,6 +937,44 @@ impl SubagentService {
         }
         Ok((target_id, msg_id, None))
     }
+}
+
+fn subagent_stop_reason(reason: Option<&TurnEndReason>) -> &'static str {
+    match reason {
+        Some(TurnEndReason::Aborted { .. } | TurnEndReason::Interrupted) => "aborted",
+        Some(TurnEndReason::Blocked) => "refusal",
+        Some(TurnEndReason::Error { .. }) => "error",
+        Some(TurnEndReason::MaxTokens) => "max-tokens",
+        Some(TurnEndReason::Completed | TurnEndReason::Forked) | None => "completed",
+    }
+}
+
+fn subagent_run_info(run_id: &str, provider: &str, parent_session_id: &str, id: &str) -> Value {
+    json!({
+        "runId": run_id,
+        "provider": provider,
+        "parentSessionId": parent_session_id,
+        "id": id,
+        "local": true,
+    })
+}
+
+fn subagent_end_event(
+    run_id: &str,
+    provider: &str,
+    parent_session_id: &str,
+    id: &str,
+    reason: Option<&TurnEndReason>,
+    reply: &str,
+) -> Value {
+    let mut event = subagent_run_info(run_id, provider, parent_session_id, id);
+    event["stopReason"] = json!(subagent_stop_reason(reason));
+    if !reply.is_empty() {
+        event["lastAssistantMessage"] = json!([ContentBlock::Text {
+            text: reply.to_string(),
+        }]);
+    }
+    event
 }
 
 // ── Enhanced Delegation & Control Tools ─────────────────────────────────────
@@ -1594,9 +1623,192 @@ impl Plugin for ToolSubagentControlV2Plugin {
 mod tests {
     use super::*;
     use crate::{SubagentPlugin, SubagentSpawnInProcessPlugin};
-    use dsh_agent::AgentPlugin;
+    use dsh_agent::{Agent, AgentPlugin, AgentStatus, InboxTarget};
+    use dsh_llm::UserMessage;
     use dsh_session::SessionHeaderMeta;
+    use dsh_session::{AgentCancelCause, Session, TurnEndReason};
     use dsh_tools::ToolsPlugin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DrainTestAgent {
+        session: Arc<Session>,
+        cancel_count: Arc<AtomicUsize>,
+    }
+
+    impl Agent for DrainTestAgent {
+        fn id(&self) -> &SessionId {
+            self.session.id()
+        }
+
+        fn session(&self) -> &Arc<Session> {
+            &self.session
+        }
+
+        fn status(&self) -> AgentStatus {
+            AgentStatus::Idle
+        }
+
+        fn send(&self, _message: UserMessage, _target: InboxTarget, _wakeup: bool) {}
+
+        fn cancel_with_options(&self, _cause: AgentCancelCause, _keep_inbox: bool) {
+            self.cancel_count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn when_idle<'a>(&'a self) -> BoxFuture<'a, Option<TurnEndReason>> {
+            Box::pin(async { None })
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_descendants_cleans_each_roots_descendants_once() {
+        let ctx = Context::root();
+        let sessions = SessionStore::new(ctx.clone());
+        let sub = SubagentService::new(&ctx);
+        let tree = sub.tree();
+        let mut roots = Vec::new();
+        let mut descendants = Vec::new();
+
+        for (root_name, child_name) in [("drain-root-a", "drain-child-a"), ("drain-root-b", "drain-child-b")] {
+            let root_session = sessions
+                .create(SessionId::new(root_name), SessionHeaderMeta::default())
+                .unwrap();
+            roots.push(Arc::new(DrainTestAgent {
+                session: root_session,
+                cancel_count: Arc::new(AtomicUsize::new(0)),
+            }) as Arc<dyn Agent>);
+
+            let child_id = SessionId::new(child_name);
+            let child_session = sessions
+                .create(
+                    child_id.clone(),
+                    SessionHeaderMeta {
+                        parent_session: Some(SessionId::new(root_name)),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let cancel_count = Arc::new(AtomicUsize::new(0));
+            let child = Arc::new(DrainTestAgent {
+                session: child_session,
+                cancel_count: Arc::clone(&cancel_count),
+            }) as Arc<dyn Agent>;
+            tree.meta.write().insert(
+                child_id.clone(),
+                ChildMeta {
+                    parent_id: SessionId::new(root_name),
+                    root_id: SessionId::new(root_name),
+                    name: child_name.into(),
+                    path: child_name.into(),
+                    description: String::new(),
+                    provider: "test".into(),
+                    mode: "spawn".into(),
+                    settled: false,
+                    last_reply: None,
+                },
+            );
+            tree.sibling_names.write().insert(
+                (SessionId::new(root_name), child_name.into()),
+                child_id.clone(),
+            );
+            tree.paths
+                .write()
+                .insert((SessionId::new(root_name), child_name.into()), child_id.clone());
+            sub.children.write().insert(child_id, child);
+            descendants.push(cancel_count);
+        }
+
+        sub.drain_descendants(&roots).await;
+        sub.drain_descendants(&roots).await;
+
+        assert_eq!(
+            descendants
+                .iter()
+                .map(|count| count.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            [1, 1]
+        );
+        assert!(sub.children.read().is_empty());
+        assert!(tree.meta.read().is_empty());
+        assert!(tree.sibling_names.read().is_empty());
+        assert!(tree.paths.read().is_empty());
+    }
+
+    #[test]
+    fn lifecycle_event_fields_and_stop_reasons_match_upstream_contract() {
+        let start = subagent_run_info("run-1", "spawn", "parent-1", "child-1");
+        let start_fields = start
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            start_fields,
+            ["id", "local", "parentSessionId", "provider", "runId"].into()
+        );
+        assert_eq!(start["local"], true);
+
+        let end = subagent_end_event("run-1", "spawn", "parent-1", "child-1", None, "");
+        let end_fields = end
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            end_fields,
+            [
+                "id",
+                "local",
+                "parentSessionId",
+                "provider",
+                "runId",
+                "stopReason"
+            ]
+            .into()
+        );
+        assert_eq!(end["stopReason"], "completed");
+
+        let end_with_reply =
+            subagent_end_event("run-1", "spawn", "parent-1", "child-1", None, "done");
+        assert_eq!(end_with_reply["lastAssistantMessage"][0]["text"], "done");
+
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::Aborted {
+                reason: dsh_session::TurnEndCancelCause::Parent,
+            })),
+            "aborted"
+        );
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::Interrupted)),
+            "aborted"
+        );
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::Blocked)),
+            "refusal"
+        );
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::MaxTokens)),
+            "max-tokens"
+        );
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::Error {
+                error: dsh_llm::LlmFailure {
+                    message: "failed".into(),
+                    code: "ERROR".into(),
+                    status: None,
+                    provider_retry_after_ms: None,
+                    request_id: None,
+                    offload_images: None,
+                },
+            })),
+            "error"
+        );
+        assert_eq!(
+            subagent_stop_reason(Some(&TurnEndReason::Forked)),
+            "completed"
+        );
+    }
 
     #[tokio::test]
     async fn sibling_naming_validation_and_tree_resolution() {

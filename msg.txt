@@ -1,0 +1,6 @@
+test(subagent): pin the shutdown drain order and idempotent descendant cleanup
+
+- the sdk server test records sessions-clear, descendant drain and root release in
+  that order, matching the upstream teardown sequence
+- the subagent test proves two roots each clean their own descendants once and a
+  repeated drain does not process them again
