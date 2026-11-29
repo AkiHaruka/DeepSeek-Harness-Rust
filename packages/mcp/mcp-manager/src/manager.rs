@@ -137,6 +137,9 @@ struct ServerRuntime {
     error: Option<String>,
     tools: Vec<McpToolInfo>,
     disposers: Vec<Disposer>,
+    generation: u64,
+    failed_attempts: usize,
+    connected_at: Option<std::time::Instant>,
 }
 
 pub struct McpManagerService {
@@ -174,6 +177,9 @@ impl McpManagerService {
                     error: None,
                     tools: Vec::new(),
                     disposers: Vec::new(),
+                    generation: 0,
+                    failed_attempts: 0,
+                    connected_at: None,
                 },
             );
         }
@@ -367,17 +373,19 @@ impl McpManagerService {
         name: &str,
         reconnect: bool,
     ) -> anyhow::Result<Vec<McpToolInfo>> {
-        let (cfg, existing_client) = {
-            let guard = self.servers.lock().await;
+        let (cfg, existing_client, generation) = {
+            let mut guard = self.servers.lock().await;
             let rt = guard
-                .get(name)
+                .get_mut(name)
                 .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
             if !rt.config.is_enabled() {
                 anyhow::bail!("MCP server is disabled: {name}");
             }
+            rt.generation = rt.generation.wrapping_add(1);
             (
                 rt.config.clone(),
                 if reconnect { None } else { rt.client.clone() },
+                rt.generation,
             )
         };
 
@@ -391,6 +399,7 @@ impl McpManagerService {
                     if let Some(rt) = guard.get_mut(name) {
                         rt.status = "error".to_string();
                         rt.error = Some(err.to_string());
+                        rt.failed_attempts = rt.failed_attempts.saturating_add(1);
                     }
                     return Err(err);
                 }
@@ -478,7 +487,19 @@ impl McpManagerService {
         if let Some(rt) = guard.get_mut(name) {
             let old_client = rt.client.replace(client.clone());
             if created_client && let Some(old_client) = old_client {
-                old_client.close().await;
+                let close_timeout = std::time::Duration::from_millis(cfg.close_timeout_ms);
+                let close_confirmed = tokio::time::timeout(close_timeout, old_client.close())
+                    .await
+                    .unwrap_or(false);
+                if !close_confirmed {
+                    for disposer in new_disposers.drain(..) {
+                        disposer.dispose();
+                    }
+                    let _ = tokio::time::timeout(close_timeout, client.close()).await;
+                    rt.status = "cleanup-incomplete".to_string();
+                    rt.error = Some("MCP connection cleanup was not confirmed".to_string());
+                    return Err(anyhow::anyhow!("MCP connection cleanup was not confirmed"));
+                }
             }
             for d in rt.disposers.drain(..) {
                 d.dispose();
@@ -486,6 +507,9 @@ impl McpManagerService {
             rt.prompt = prompt_snapshot;
             rt.status = "connected".to_string();
             rt.error = None;
+            rt.connected_at = Some(std::time::Instant::now());
+            rt.failed_attempts = 0;
+            tracing::debug!(server = %name, generation, "MCP connection generation established");
             rt.tools = infos.clone();
             rt.disposers = new_disposers;
         }
@@ -525,16 +549,29 @@ impl McpManagerService {
     pub async fn disconnect_all(&self) {
         let mut guard = self.servers.lock().await;
         for rt in guard.values_mut() {
-            for d in rt.disposers.drain(..) {
-                d.dispose();
+            let mut close_confirmed = true;
+            if let Some(client) = rt.client.as_ref() {
+                close_confirmed = tokio::time::timeout(
+                    std::time::Duration::from_millis(rt.config.close_timeout_ms),
+                    client.close(),
+                )
+                .await
+                .unwrap_or(false);
             }
-            if let Some(client) = rt.client.take() {
-                client.close().await;
-            }
-            *rt.prompt.write() = McpPromptSnapshot::default();
-            rt.tools.clear();
-            if rt.config.is_enabled() {
-                rt.status = "disconnected".to_string();
+            if close_confirmed {
+                rt.client.take();
+                for d in rt.disposers.drain(..) {
+                    d.dispose();
+                }
+                *rt.prompt.write() = McpPromptSnapshot::default();
+                rt.tools.clear();
+                if rt.config.is_enabled() {
+                    rt.status = "disconnected".to_string();
+                }
+            } else {
+                rt.status = "cleanup-incomplete".to_string();
+                rt.error = Some("MCP connection cleanup was not confirmed".to_string());
+                tracing::error!(error = ?rt.error, "MCP cleanup incomplete; tools remain registered");
             }
         }
     }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +63,7 @@ pub struct McpClient {
     server_name: String,
     instructions: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
+    cancelled: watch::Sender<bool>,
 }
 
 impl McpClient {
@@ -142,6 +143,7 @@ impl McpClient {
             }
         });
 
+        let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
             inner: TransportInner::Stdio {
@@ -153,6 +155,7 @@ impl McpClient {
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
             protocol_version: Mutex::new(None),
+            cancelled,
         };
         client.initialize().await?;
         Ok(client)
@@ -168,6 +171,7 @@ impl McpClient {
         headers: HashMap<String, String>,
         tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> anyhow::Result<Self> {
+        let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
             inner: TransportInner::Http {
@@ -180,6 +184,7 @@ impl McpClient {
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
             protocol_version: Mutex::new(None),
+            cancelled,
         };
         client.initialize().await?;
         Ok(client)
@@ -317,11 +322,12 @@ impl McpClient {
     }
 
     pub async fn close(&self) -> bool {
+        let _ = self.cancelled.send(true);
         if let TransportInner::Stdio { child, pending, .. } = &self.inner {
             pending.lock().await.clear();
             let mut guard = child.lock().await;
-            if guard.start_kill().is_err() {
-                return false;
+            if guard.try_wait().ok().flatten().is_none() && guard.start_kill().is_err() {
+                return guard.wait().await.is_ok();
             }
             return guard.wait().await.is_ok();
         }
@@ -365,6 +371,18 @@ impl McpClient {
     }
 
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            changed = cancelled.changed() => {
+                let _ = changed;
+                anyhow::bail!("MCP connection generation cancelled");
+            }
+            result = self.request_inner(method, params) => result,
+        }
+    }
+
+    async fn request_inner(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
