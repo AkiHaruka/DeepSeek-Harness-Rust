@@ -96,6 +96,37 @@ pub fn render_job_read(stdout: &CollectedOutput, stderr: &CollectedOutput) -> St
 }
 
 #[cfg(test)]
+mod upstream_contract {
+    /// The upstream shell renderer parses these markers back into a structured
+    /// exit status. Emitting a different spelling silently loses the exit code,
+    /// so the exact marker shapes are pinned to that parser.
+    const UPSTREAM_RENDER: &str =
+        include_str!("../../../../../deepseek-harness/packages/shell/shell/src/render.ts");
+
+    #[test]
+    fn exit_markers_match_the_upstream_parser() {
+        assert!(
+            UPSTREAM_RENDER.contains(r"\n\[exit code: (\d+)\]$"),
+            "upstream exit-code marker regex changed; update the shell renderer"
+        );
+        assert!(
+            UPSTREAM_RENDER.contains(r"\n\[killed by signal: ([^\]\n]+)\]$"),
+            "upstream signal marker regex changed; update the shell renderer"
+        );
+        assert!(super::render_result(&super::ShellRunResult {
+            stdout: super::CollectedOutput::default(),
+            stderr: super::CollectedOutput::default(),
+            exit_code: Some(3),
+            signal: None,
+            timed_out: false,
+            timeout_ms: 0,
+            stopped: None,
+        })
+        .ends_with("[exit code: 3]"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;

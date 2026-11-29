@@ -163,6 +163,38 @@ pub fn render_abort_message(error: &str, retains_state: bool, output_truncated: 
 }
 
 #[cfg(test)]
+mod upstream_contract {
+    /// The PTC tool description is model-visible text; pin its fixed clauses to
+    /// the upstream source so a reworded sentence fails here.
+    const UPSTREAM_PTC: &str =
+        include_str!("../../../../../deepseek-harness/packages/core/tool-executor-ptc/src/ptc.ts");
+
+    #[test]
+    fn run_code_description_matches_the_upstream_flavor() {
+        let literals = [
+            "Execute a ${language} program against the available tools. Takes two required arguments: ",
+            "Call tools as `await tools.name(args)` per the declarations in the system prompt. ",
+            "the BODY of an async function (erasable syntax only; top-level `await` and `return` work)",
+            "The program: the body of an async TypeScript function.",
+        ];
+        for literal in literals {
+            assert!(
+                UPSTREAM_PTC.contains(literal),
+                "upstream PTC flavor text changed: {literal}"
+            );
+        }
+        assert_eq!(
+            super::code_description(true),
+            "The program: the body of an async TypeScript function."
+        );
+        assert_eq!(
+            super::code_description(false),
+            "The TypeScript program to execute, following this tool's execution instructions."
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::RUN_CODE_NAME;

@@ -49,6 +49,31 @@ pub fn render_skill_content(skill: &SkillMeta) -> String {
 }
 
 #[cfg(test)]
+mod upstream_contract {
+    /// The canonical skill envelope is pinned to the upstream renderer: both
+    /// paths must hand the model one `<skill_content>` shape.
+    const UPSTREAM_SKILL: &str =
+        include_str!("../../../../../deepseek-harness/packages/skill/skill/src/index.ts");
+
+    #[test]
+    fn skill_envelope_matches_the_upstream_renderer() {
+        for literal in [
+            "<skill_content name=",
+            "<skill_resources>",
+            "</skill_resources>",
+            "<skill_instructions>",
+            "</skill_instructions>",
+            "</skill_content>",
+        ] {
+            assert!(
+                UPSTREAM_SKILL.contains(literal),
+                "upstream skill renderer no longer emits {literal}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
