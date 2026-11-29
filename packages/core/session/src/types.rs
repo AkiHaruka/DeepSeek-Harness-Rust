@@ -1546,6 +1546,19 @@ pub fn validate_session_event_data(ev: &SessionEvent) -> Result<(), String> {
     }
 
     match &ev.payload {
+        SessionEventData::LlmRetry(data) => {
+            // Upstream models this payload as a discriminated union: `normal`
+            // carries maxRetries, `always` has no such member at all.
+            match data.mode {
+                dsh_llm::RetryMode::Normal if data.max_retries.is_none() => {
+                    return Err("llm/retry normal mode requires maxRetries".to_string());
+                }
+                dsh_llm::RetryMode::Always if data.max_retries.is_some() => {
+                    return Err("llm/retry always mode must omit maxRetries".to_string());
+                }
+                _ => {}
+            }
+        }
         SessionEventData::ToolResult { message, error, .. } => {
             if error.is_some() && message.is_error != Some(true) {
                 return Err("tool/result error requires message.isError === true".to_string());

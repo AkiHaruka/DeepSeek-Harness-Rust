@@ -393,6 +393,64 @@ fn offload_message_images(message: &mut Message, image_indexes: &[usize]) {
 mod tests {
     use super::*;
 
+    /// Upstream declares llm/retry as a discriminated union: `mode: "normal"`
+    /// carries `maxRetries`, `mode: "always"` does not. A log that mixes them is
+    /// not a shape the JS host can produce, so the durable gate rejects it.
+    #[test]
+    fn llm_retry_payload_matches_the_upstream_union() {
+        const UPSTREAM: &str =
+            include_str!("../../../../../deepseek-harness/packages/llm/llm-retry/src/types.ts");
+        assert!(
+            UPSTREAM.contains("mode: 'normal'") && UPSTREAM.contains("maxRetries: number"),
+            "upstream normal-mode members changed"
+        );
+        assert!(
+            UPSTREAM.contains("mode: 'always'"),
+            "upstream always-mode declaration changed"
+        );
+
+        fn event(
+            mode: &str,
+            max_retries: Option<u32>,
+        ) -> Result<crate::types::SessionEvent, serde_json::Error> {
+            let mut data = serde_json::json!({
+                "retryId": "r1",
+                "turn": 1,
+                "step": 1,
+                "provider": "mock",
+                "mode": mode,
+                "policyKey": "k",
+                "retry": 1,
+                "delayMs": 500,
+                "failure": { "message": "busy", "code": "SERVER" }
+            });
+            if let Some(value) = max_retries {
+                data["maxRetries"] = serde_json::json!(value);
+            }
+            serde_json::from_value(serde_json::json!({
+                "type": "llm/retry",
+                "seq": 1,
+                "time": 0,
+                "data": data
+            }))
+        }
+
+        // The durable read gate enforces the union, so a mixed shape cannot be parsed
+        // back at all.
+        event("normal", Some(2)).unwrap();
+        event("always", None).unwrap();
+        let missing = event("normal", None).unwrap_err();
+        assert!(
+            missing.to_string().contains("normal mode requires maxRetries"),
+            "{missing}"
+        );
+        let extra = event("always", Some(2)).unwrap_err();
+        assert!(
+            extra.to_string().contains("always mode must omit maxRetries"),
+            "{extra}"
+        );
+    }
+
     /// Upstream declares the durable failure identity as exactly
     /// `{ name: string; code: string; reason?: string }`, allowed only when the
     /// result message carries `isError: true`.
