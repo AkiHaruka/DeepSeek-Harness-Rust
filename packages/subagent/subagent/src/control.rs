@@ -977,12 +977,11 @@ struct EnhancedDelegationTool {
 
 #[derive(Deserialize)]
 struct DelegateArgs {
-    #[serde(default)]
-    description: Option<String>,
+    description: String,
     #[serde(default)]
     name: Option<String>,
     prompt: String,
-    #[serde(default)]
+    #[serde(default = "default_background")]
     background: bool,
     #[serde(default)]
     agent_preset: Option<String>,
@@ -994,31 +993,33 @@ struct DelegateArgs {
     reasoning_effort: Option<String>,
 }
 
+fn default_background() -> bool {
+    true
+}
+
 impl ToolDefinition for EnhancedDelegationTool {
     fn schema(&self) -> ToolSchema {
-        let desc = if self.inherits_parent_context {
-            "Delegate a task to a forked subagent that inherits completed conversation turns. \
-             Set `background: true` to start asynchronously and receive its name immediately, or omit to wait for its answer."
+        let wording = if self.inherits_parent_context {
+            ("Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps.", "The task for the subagent. It already sees this conversation's completed turns, so build on them freely and state only what is new.")
         } else {
-            "Delegate a self-contained task to a subagent in a fresh context. \
-             Set `background: true` to start asynchronously and receive its name immediately, or omit to wait for its answer."
+            ("Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps.", "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs.")
         };
+        let mut desc = format!("{} This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing. Use `send_message` to steer it while running or continue its conversation after it finishes.", wording.0);
+        if self.cfg.model_selection && self.inherits_parent_context {
+            desc.push_str(" Changing the route can prevent provider-side reuse of the inherited conversation prefix.");
+        }
         let mut props = serde_json::Map::new();
         props.insert(
             "description".into(),
-            json!({ "type": "string", "description": "Short 3-5 word summary of the task." }),
+            json!({ "type": "string", "description": "A short (3-5 word) description of the delegated task, for display. Use the language of the user's current request." }),
         );
         props.insert(
             "name".into(),
-            json!({ "type": "string", "description": "Optional unique sibling name (lowercase/digits/hyphens)." }),
+            json!({ "type": "string", "description": "Optional short name for the subagent, unique among the subagents you create: lower-case letters, digits, and hyphens, starting with a letter, at most 32 characters; lead is reserved for the root agent. Omitted names default to agent-1, agent-2, and so on." }),
         );
         props.insert(
             "prompt".into(),
-            json!({ "type": "string", "description": "Task instructions for the subagent." }),
-        );
-        props.insert(
-            "background".into(),
-            json!({ "type": "boolean", "description": "Run asynchronously in the background and notify when done." }),
+            json!({ "type": "string", "description": wording.1 }),
         );
         if self.cfg.agent_preset.is_some() {
             props.insert(
@@ -1027,20 +1028,20 @@ impl ToolDefinition for EnhancedDelegationTool {
             );
         }
         if self.cfg.model_selection {
-            props.insert("provider".into(), json!({ "type": "string" }));
-            props.insert("model".into(), json!({ "type": "string" }));
-            props.insert("reasoning_effort".into(), json!({ "type": "string" }));
+            props.insert("provider".into(), json!({ "type": "string", "description": format!("LLM provider id for the subagent; requires `model`. Set only when the task needs a different model; omit `provider`, `model`, and `reasoning_effort` to run the subagent on {}.", self.cfg.provider) }));
+            props.insert("model".into(), json!({ "type": "string", "description": "Model id within that provider; requires `provider`." }));
+            props.insert("reasoning_effort".into(), json!({ "type": "string", "description": "Reasoning effort id; requires `provider` and `model`. Omit to use that model's default effort." }));
         }
         ToolSchema {
             output: None,
             defer_loading: None,
             name: self.cfg.tool_name.clone(),
-            description: desc.into(),
+            description: desc,
             parameters: json!({
                 "type": "object",
                 "properties": props,
-                "required": ["prompt"],
-                "additionalProperties": true
+                "required": ["description", "prompt"],
+                "additionalProperties": false
             }),
         }
     }
@@ -1061,9 +1062,7 @@ impl ToolDefinition for EnhancedDelegationTool {
                     None
                 };
             let preset = args.agent_preset.or_else(|| self.cfg.agent_preset.clone());
-            let description = args
-                .description
-                .unwrap_or_else(|| "delegated subtask".to_string());
+            let description = args.description;
 
             if args.background {
                 match self
@@ -1086,8 +1085,6 @@ impl ToolDefinition for EnhancedDelegationTool {
                         serde_json::to_string_pretty(&json!({
                             "kind": "activation",
                             "name": handle.name,
-                            "childSessionId": handle.child_id.as_str(),
-                            "messageId": handle.message_id.as_str(),
                         }))
                         .unwrap_or_default(),
                     ),
@@ -1230,9 +1227,7 @@ impl ToolDefinition for ListAgentsTool {
             output: None,
             defer_loading: None,
             name: "list_agents".into(),
-            description:
-                "List the root agent and all descendant subagents in this collaboration tree."
-                    .into(),
+            description: "List your entire subagent tree: the root agent and all reachable continuable descendants, including yourself. Shared capacity reports running/limit; do not spawn more agents when capacity is limited. Rows carry names, descriptions, and status. A descendant's name is its path from the root, such as reviewer/checker. You can message any other agent in the subagent tree. running means it is working; inactive means no turn is executing; it does not indicate task completion, success, or failure. corrupt, unsupported, or unavailable means this row's own descendants could not be read; the row itself is still a member you can message. While you remain active, you will be notified when a direct child finishes; there is no need to keep checking its status. Use send_message to continue the conversation.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {},
@@ -1252,16 +1247,20 @@ impl ToolDefinition for ListAgentsTool {
                 .unwrap_or_else(|| "idle".into());
             let mut entries = vec![json!({
                 "name": ROOT_AGENT_NAME,
-                "id": root_id.as_str(),
-                "status": root_status,
+                "status": if root_status == "idle" || root_status == "inactive" { "inactive" } else { "running" },
                 "description": "root agent",
             })];
             for child in self.sub.list_descendants(&root_id) {
-                entries.push(serde_json::to_value(&child).unwrap_or(Value::Null));
+                entries.push(json!({
+                    "name": child.path,
+                    "status": child.activity,
+                    "description": child.description,
+                }));
             }
+            let capacity = self.sub.capacity_of(&root_id);
             ToolExecutionResult::ok_text(
                 exec.call_id.clone(),
-                serde_json::to_string_pretty(&json!({ "agents": entries })).unwrap_or_default(),
+                serde_json::to_string_pretty(&json!({ "running": capacity.running, "limit": capacity.limit, "agents": entries })).unwrap_or_default(),
             )
         })
     }
@@ -1283,7 +1282,7 @@ impl ToolDefinition for WaitAgentTool {
             output: None,
             defer_loading: None,
             name: "wait_agent".into(),
-            description: "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending."
+            description: "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending. `timedOut: false` means new input is pending. Pending input is delivered to the model after code execution finishes."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -1388,13 +1387,8 @@ struct EnhancedSendMessageTool {
 
 #[derive(Deserialize)]
 struct SendMsgArgs {
-    #[serde(default)]
-    agent: Option<String>,
-    #[serde(default)]
-    subagent_id: Option<String>,
+    agent: String,
     message: String,
-    #[serde(default)]
-    wait: Option<bool>,
 }
 
 impl ToolDefinition for EnhancedSendMessageTool {
@@ -1403,17 +1397,14 @@ impl ToolDefinition for EnhancedSendMessageTool {
             output: None,
             defer_loading: None,
             name: "send_message".into(),
-            description: "Send a message to an agent by name/path (`agent`) or id (`subagent_id`)."
-                .into(),
+            description: "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "agent": { "type": "string", "description": "Target agent name/path from list_agents." },
-                    "subagent_id": { "type": "string", "description": "Legacy alias for target session id." },
-                    "message": { "type": "string", "description": "Message to deliver." },
-                    "wait": { "type": "boolean", "description": "Optional: wait for reply before returning." }
+                    "agent": { "type": "string", "description": "The name of another agent in your subagent tree, as shown by list_agents." },
+                    "message": { "type": "string", "description": "The message to deliver to the agent." }
                 },
-                "required": ["message"],
+                "required": ["agent", "message"],
                 "additionalProperties": false
             }),
         }
@@ -1427,27 +1418,15 @@ impl ToolDefinition for EnhancedSendMessageTool {
                     "invalid send_message arguments",
                 );
             };
-            let target = match args.agent.or(args.subagent_id) {
-                Some(t) => t,
-                None => {
-                    return ToolExecutionResult::err_text(
-                        exec.call_id.clone(),
-                        "send_message requires `agent` or `subagent_id`",
-                    );
-                }
-            };
-            let wait_for_reply = args.wait.unwrap_or(false);
             match self
                 .sub
-                .send_message_in_tree(&exec.session_id, &target, &args.message, wait_for_reply)
+                .send_message_in_tree(&exec.session_id, &args.agent, &args.message, false)
                 .await
             {
-                Ok((target_id, msg_id, reply)) => ToolExecutionResult::ok_text(
+                Ok((_target_id, msg_id, _reply)) => ToolExecutionResult::ok_text(
                     exec.call_id.clone(),
                     serde_json::to_string_pretty(&json!({
                         "messageId": msg_id.as_str(),
-                        "targetId": target_id.as_str(),
-                        "reply": reply,
                     }))
                     .unwrap_or_default(),
                 ),
@@ -1665,6 +1644,7 @@ mod tests {
             schema.parameters["properties"]["timeout_ms"]["maximum"],
             3_600_000
         );
+        assert_eq!(schema.description, "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending. `timedOut: false` means new input is pending. Pending input is delivered to the model after code execution finishes.");
 
         let exec = ToolExecution {
             call_id: dsh_util::ToolCallId::new("wait-invalid"),
@@ -1680,5 +1660,97 @@ mod tests {
         let out = tool.execute(&exec).await;
         assert!(out.is_error);
         assert!(format!("{:?}", out.content).contains("between 10000 and 3600000"));
+    }
+
+    #[test]
+    fn delegation_schema_matches_upstream_required_fields_and_configured_options() {
+        let tool = EnhancedDelegationTool {
+            sub: SubagentService::new(&Context::root()),
+            cfg: ToolSubagentConfig {
+                provider: "spawn".into(),
+                tool_name: "subagent".into(),
+                max_depth: 2,
+                model_selection: true,
+                model_discovery: false,
+                agent_preset: Some("reviewer".into()),
+            },
+            inherits_parent_context: false,
+        };
+        let schema = tool.schema();
+        assert_eq!(schema.parameters["required"], json!(["description", "prompt"]));
+        assert_eq!(schema.parameters["additionalProperties"], false);
+        let properties = &schema.parameters["properties"];
+        assert!(properties.get("background").is_none());
+        assert!(properties.get("agent_preset").is_some());
+        assert!(properties.get("provider").is_some());
+        assert_eq!(properties["prompt"]["description"], "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs.");
+        assert!(schema.description.contains("immediately returns its name"));
+        assert!(schema.description.contains("automatically delivers its completion notice"));
+        assert!(schema.description.contains("Use `send_message` to steer it"));
+
+        let fork_tool = EnhancedDelegationTool {
+            sub: SubagentService::new(&Context::root()),
+            cfg: ToolSubagentConfig {
+                provider: "fork".into(),
+                tool_name: "subagent".into(),
+                max_depth: 2,
+                model_selection: true,
+                model_discovery: false,
+                agent_preset: None,
+            },
+            inherits_parent_context: true,
+        };
+        let fork_schema = fork_tool.schema();
+        assert!(fork_schema.description.contains("Changing the route can prevent provider-side reuse of the inherited conversation prefix."));
+        assert_eq!(fork_schema.parameters["properties"]["prompt"]["description"], "The task for the subagent. It already sees this conversation's completed turns, so build on them freely and state only what is new.");
+    }
+
+    #[test]
+    fn send_message_schema_matches_upstream_parameters() {
+        let tool = EnhancedSendMessageTool {
+            sub: SubagentService::new(&Context::root()),
+        };
+        let schema = tool.schema();
+        assert_eq!(schema.parameters["required"], json!(["agent", "message"]));
+        assert_eq!(schema.parameters["additionalProperties"], false);
+        assert_eq!(
+            schema.parameters["properties"].as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+            ["agent".to_string(), "message".to_string()].into()
+        );
+        assert_eq!(schema.description, "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation.");
+    }
+
+    #[tokio::test]
+    async fn list_agents_includes_capacity_and_projects_only_contract_fields() {
+        let ctx = Context::root();
+        let sessions = SessionStore::new(ctx.clone());
+        let sub = SubagentService::new(&ctx);
+        let session_id = SessionId::new("root-list-agents");
+        sessions
+            .create(session_id.clone(), SessionHeaderMeta::default())
+            .unwrap();
+        let tool = ListAgentsTool { sub, agents: None };
+        let result = tool.execute(&ToolExecution {
+            call_id: dsh_util::ToolCallId::new("list-agents"),
+            name: "list_agents".into(),
+            raw_arguments: "{}".into(),
+            arguments: json!({}),
+            session_id,
+            scope: None,
+            cancel: CancellationToken::new(),
+            model_provider: None,
+            model_name: None,
+        }).await;
+        assert!(!result.is_error);
+        let text = match result.content.into_iter().next().unwrap() {
+            dsh_llm::ContentBlock::Text { text } => text,
+            other => panic!("unexpected list_agents output: {other:?}"),
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("running").is_some());
+        assert!(value.get("limit").is_some());
+        assert_eq!(value["agents"][0]["name"], ROOT_AGENT_NAME);
+        assert_eq!(value["agents"][0]["status"], "inactive");
+        assert_eq!(value["agents"][0].as_object().unwrap().len(), 3);
     }
 }

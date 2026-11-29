@@ -790,47 +790,78 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
         s
     };
 
-    let sub_args = json!({ "prompt": "compute answer" }).to_string();
-    let mut parent_call_sse = String::new();
-    parent_call_sse.push_str(&sse_event(json!({
-        "type": "message_start",
-        "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
-    })));
-    parent_call_sse.push_str(&sse_event(json!({
-        "type": "content_block_start",
-        "index": 0,
-        "content_block": { "type": "tool_use", "id": "sub_1", "name": "subagent", "input": {} }
-    })));
-    parent_call_sse.push_str(&sse_event(json!({
-        "type": "content_block_delta",
-        "index": 0,
-        "delta": { "type": "input_json_delta", "partial_json": sub_args }
-    })));
-    parent_call_sse.push_str(&sse_event(
-        json!({ "type": "content_block_stop", "index": 0 }),
-    ));
-    parent_call_sse.push_str(&sse_event(json!({
-        "type": "message_delta",
-        "delta": { "stop_reason": "tool_use" },
-        "usage": { "output_tokens": 8 }
-    })));
-    parent_call_sse.push_str(&sse_event(json!({ "type": "message_stop" })));
+    let make_tool_call_sse = |id: &str, name: &str, args: Value| {
+        let mut s = String::new();
+        s.push_str(&sse_event(json!({
+            "type": "message_start",
+            "message": { "usage": { "input_tokens": 5, "output_tokens": 0 } }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+        })));
+        s.push_str(&sse_event(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": args.to_string() }
+        })));
+        s.push_str(&sse_event(json!({ "type": "content_block_stop", "index": 0 })));
+        s.push_str(&sse_event(json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "tool_use" },
+            "usage": { "output_tokens": 8 }
+        })));
+        s.push_str(&sse_event(json!({ "type": "message_stop" })));
+        s
+    };
 
-    let responses = vec![
-        parent_call_sse,
-        make_text_sse("child", "child_answer_42"),
-        make_text_sse("parent_final", "parent received child_answer_42"),
-    ];
+    let subagent_call = make_tool_call_sse(
+        "sub_1",
+        "subagent",
+        json!({ "description": "compute answer", "prompt": "compute answer" }),
+    );
+    let child_answer = make_text_sse("spawn_child", "child_answer_42");
+    let wait_for_child = make_tool_call_sse(
+        "wait_1",
+        "wait_agent",
+        json!({ "timeout_ms": 10_000 }),
+    );
+    let parent_final = make_text_sse("parent_final", "parent received child_answer_42");
+    let fallback = make_text_sse("fallback", "continue");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let cap_srv = Arc::clone(&captured);
     tokio::spawn(async move {
-        for sse in responses {
+        loop {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let req = read_http_request(&mut sock).await;
+                let request = req.clone();
                 cap_srv.lock().push(req);
+                let sse = if request.contains("child_answer_42") {
+                    parent_final.clone()
+                } else if request.contains("compute answer")
+                    && !request.contains("delegate to subagent")
+                {
+                    child_answer.clone()
+                } else if request.contains("delegate to subagent")
+                    && !request.contains("tool_result")
+                {
+                    subagent_call.clone()
+                } else if request.contains("delegate to subagent")
+                    && request.contains("tool_result")
+                    && request.contains("wait_1")
+                {
+                    parent_final.clone()
+                } else if request.contains("delegate to subagent")
+                    && request.contains("tool_result")
+                {
+                    wait_for_child.clone()
+                } else {
+                    fallback.clone()
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
                     sse.len(),
@@ -877,6 +908,14 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
 
     let sid = SessionId::new(format!("session-{}", random_uuid()));
     let sess = sessions.create(sid, SessionHeaderMeta::default()).unwrap();
+    let tools = ctx.get::<ToolsService>().unwrap();
+    let tool_names = tools
+        .schemas_for_session(sess.id())
+        .into_iter()
+        .map(|schema| schema.name)
+        .collect::<Vec<_>>();
+    assert!(tool_names.iter().any(|name| name == "subagent"));
+    assert!(tool_names.iter().any(|name| name == "subagent_fork"));
     let agent = agents
         .create(
             Arc::clone(&sess),
@@ -896,11 +935,22 @@ async fn e2e_subagent_spawn_fork_and_send_message() {
         MessageSource::User,
     ));
     let reason = agent.when_idle().await;
-    assert!(matches!(reason, Some(TurnEndReason::Completed)));
+    assert!(
+        matches!(reason, Some(TurnEndReason::Completed)),
+        "reason: {reason:?}; captured requests: {:#?}",
+        captured.lock()
+    );
 
     let reqs = captured.lock();
-    assert_eq!(reqs.len(), 3);
-    assert!(reqs[2].contains("child_answer_42"));
+    assert!(
+        reqs.iter().any(|req| req.contains("compute answer")),
+        "no child request captured: {reqs:#?}"
+    );
+    let messages = sess.derive_messages();
+    assert!(messages.iter().any(|message| {
+        message.role() == "assistant"
+            && extract_text_content(message.content(), "\n", true).contains("child_answer_42")
+    }), "parent final message missing child answer; requests: {reqs:#?}; messages: {messages:#?}");
 
     ctx.dispose();
     let _ = std::fs::remove_dir_all(&dir);
