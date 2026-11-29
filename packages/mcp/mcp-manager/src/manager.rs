@@ -35,7 +35,44 @@ pub struct McpServerConfig {
     pub load_mode: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default = "default_tool_call_timeout_ms")]
+    pub tool_call_timeout_ms: u64,
+    #[serde(default)]
+    pub startup_timeout_ms: Option<u64>,
+    #[serde(default = "default_close_timeout_ms")]
+    pub close_timeout_ms: u64,
+    #[serde(default)]
+    pub fail_on_startup_error: bool,
+    #[serde(default)]
+    pub reconnect: McpReconnectConfig,
 }
+
+fn default_tool_call_timeout_ms() -> u64 { 60_000 }
+fn default_close_timeout_ms() -> u64 { 5_000 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpReconnectConfig {
+    #[serde(default = "default_reconnect_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_reconnect_initial_delay_ms")]
+    pub initial_delay_ms: u64,
+    #[serde(default = "default_reconnect_max_delay_ms")]
+    pub max_delay_ms: u64,
+    #[serde(default = "default_reconnect_max_attempts")]
+    pub max_attempts: usize,
+}
+
+impl Default for McpReconnectConfig {
+    fn default() -> Self {
+        Self { enabled: true, initial_delay_ms: 500, max_delay_ms: 30_000, max_attempts: 10 }
+    }
+}
+
+fn default_reconnect_enabled() -> bool { true }
+fn default_reconnect_initial_delay_ms() -> u64 { 500 }
+fn default_reconnect_max_delay_ms() -> u64 { 30_000 }
+fn default_reconnect_max_attempts() -> usize { 10 }
 
 impl McpServerConfig {
     pub fn is_enabled(&self) -> bool {
@@ -1130,8 +1167,8 @@ impl ToolDefinition for ReadMcpResourceTool {
 #[cfg(test)]
 mod manager_tests {
     use super::{
-        McpRemoteTool, mcp_result_is_error, project_mcp_content, public_tool_name,
-        remote_tool_infos,
+        McpRemoteTool, McpServerConfig, mcp_result_is_error, project_mcp_content,
+        public_tool_name, remote_tool_infos,
     };
     use dsh_llm::ContentBlock;
     use serde_json::json;
@@ -1222,5 +1259,19 @@ mod manager_tests {
         assert!(!mcp_result_is_error(&json!({ "isError": 1 })));
         assert!(!mcp_result_is_error(&json!({ "isError": "true" })));
         assert!(!mcp_result_is_error(&json!({})));
+    }
+
+    #[test]
+    fn server_config_applies_upstream_timeout_and_reconnect_defaults() {
+        let config: McpServerConfig = serde_json::from_value(json!({})).unwrap();
+
+        assert_eq!(config.tool_call_timeout_ms, 60_000);
+        assert_eq!(config.startup_timeout_ms, None);
+        assert_eq!(config.close_timeout_ms, 5_000);
+        assert!(!config.fail_on_startup_error);
+        assert!(config.reconnect.enabled);
+        assert_eq!(config.reconnect.initial_delay_ms, 500);
+        assert_eq!(config.reconnect.max_delay_ms, 30_000);
+        assert_eq!(config.reconnect.max_attempts, 10);
     }
 }

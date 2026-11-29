@@ -62,6 +62,7 @@ pub struct McpClient {
     tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     server_name: String,
     instructions: Mutex<Option<String>>,
+    protocol_version: Mutex<Option<String>>,
 }
 
 impl McpClient {
@@ -151,6 +152,7 @@ impl McpClient {
             tools_changed_tx,
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
+            protocol_version: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
@@ -177,6 +179,7 @@ impl McpClient {
             tools_changed_tx,
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
+            protocol_version: Mutex::new(None),
         };
         client.initialize().await?;
         Ok(client)
@@ -203,12 +206,25 @@ impl McpClient {
             .filter(|text| !text.is_empty())
             .map(ToString::to_string);
         *self.instructions.lock().await = instructions;
+        let protocol_version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        *self.protocol_version.lock().await = Some(protocol_version.clone());
+        if protocol_version != "2024-11-05" {
+            tracing::warn!(server = %self.server_name, client_protocol_version = "2024-11-05", server_protocol_version = %protocol_version, "MCP server negotiated a different protocol version");
+        }
         let _ = self.notify("notifications/initialized", json!({})).await;
         Ok(())
     }
 
     pub async fn instructions(&self) -> String {
         self.instructions.lock().await.clone().unwrap_or_default()
+    }
+
+    pub async fn protocol_version(&self) -> Option<String> {
+        self.protocol_version.lock().await.clone()
     }
 
     pub async fn list_tools(&self) -> anyhow::Result<Vec<McpRemoteTool>> {
@@ -300,11 +316,16 @@ impl McpClient {
         self.request("resources/read", json!({ "uri": uri })).await
     }
 
-    pub async fn close(&self) {
-        if let TransportInner::Stdio { child, .. } = &self.inner {
+    pub async fn close(&self) -> bool {
+        if let TransportInner::Stdio { child, pending, .. } = &self.inner {
+            pending.lock().await.clear();
             let mut guard = child.lock().await;
-            let _ = guard.kill().await;
+            if guard.start_kill().is_err() {
+                return false;
+            }
+            return guard.wait().await.is_ok();
         }
+        true
     }
 
     async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
