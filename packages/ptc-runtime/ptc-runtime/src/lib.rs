@@ -21,7 +21,8 @@ use dsh_session::SessionEventData;
 use dsh_session::SessionStore;
 use dsh_system_prompt::{PromptSection, SystemPromptService};
 use dsh_tools::{
-    ToolExecution, ToolExecutionResult, ToolExecutor, ToolsService, register_tool_executor,
+    ToolExecution, ToolExecutionBatch, ToolExecutionResult, ToolExecutor, ToolsService,
+    execute_scheduled_batch, register_tool_executor,
 };
 use dsh_util::ToolCallId;
 use parking_lot::Mutex;
@@ -1380,31 +1381,30 @@ impl ToolExecutor for PtcToolExecutor {
     fn execute_batch<'a>(
         &'a self,
         tools_svc: &'a ToolsService,
-        batch: Vec<ToolExecution>,
+        batch: ToolExecutionBatch,
+        configured_max_parallel_tool_calls: usize,
     ) -> BoxFuture<'a, Vec<ToolExecutionResult>> {
         Box::pin(async move {
-            let mut results = Vec::with_capacity(batch.len());
-            for exec in batch {
+            execute_scheduled_batch(tools_svc, batch, configured_max_parallel_tool_calls, |exec| async move {
                 if exec.name == RUN_CODE_NAME {
-                    results.push(self.execute_run_code(tools_svc, exec).await);
+                    self.execute_run_code(tools_svc, exec).await
                 } else if self
                     .cfg
                     .direct_tools
                     .iter()
                     .any(|direct| direct == &exec.name)
                 {
-                    results.push(tools_svc.execute_one(exec).await);
+                    tools_svc.execute_one(exec).await
                 } else {
-                    results.push(ToolExecutionResult::err_text(
+                    ToolExecutionResult::err_text(
                         exec.call_id,
                         format!(
                             "only `{RUN_CODE_NAME}` is callable directly — call `{}` from inside a `{RUN_CODE_NAME}` program instead",
                             exec.name
                         ),
-                    ));
+                    )
                 }
-            }
-            results
+            }).await
         })
     }
 }
@@ -1875,7 +1875,7 @@ mod tests {
         let res = executor
             .execute_batch(
                 &tools,
-                vec![ToolExecution {
+                ToolExecutionBatch { calls: vec![ToolExecution {
                     call_id: ToolCallId::new("call_root"),
                     name: "run_code".into(),
                     raw_arguments: "{}".into(),
@@ -1894,7 +1894,8 @@ mod tests {
                     cancel: CancellationToken::new(),
                     model_provider: None,
                     model_name: None,
-                }],
+                }], max_parallel_tool_calls: None },
+                10,
             )
             .await;
         assert!(!res[0].is_error);
@@ -1928,11 +1929,11 @@ mod tests {
             panic!("unexpected dispatch event");
         }
 
-        let image_res = executor.execute_batch(&tools, vec![ToolExecution {
+        let image_res = executor.execute_batch(&tools, ToolExecutionBatch { calls: vec![ToolExecution {
             call_id: ToolCallId::new("call_image"), name: "run_code".into(), raw_arguments: "{}".into(),
             arguments: json!({ "description": "Read one image", "code": "const image = await tools.read_image({}); if (image.attachment.id !== 'image-1') throw new Error('bad image'); inspect(image);" }),
             session_id: SessionId::new("ptc-s1"), scope: None, cancel: CancellationToken::new(), model_provider: None, model_name: None,
-        }]).await;
+        }], max_parallel_tool_calls: None }, 10).await;
         assert!(!image_res[0].is_error);
         assert!(image_res[0].content.iter().any(|block| matches!(block, ContentBlock::Image { attachment, .. } if attachment["id"] == "image-1")));
 

@@ -29,7 +29,7 @@ use dsh_system_prompt::{
     AssembledContext, AssembleContext, ContextSnapshotSection, PromptAssembly,
     SystemPromptService, ToolProviderResult,
 };
-use dsh_tools::{ToolExecution, ToolsService};
+use dsh_tools::{ToolExecution, ToolExecutionBatch, ToolsService};
 use dsh_util::{LlmAttemptId, SessionId, ToolCallId, now_millis};
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -56,6 +56,7 @@ pub struct ReactLoopAgent {
     scoped_ctx: Context,
     scope: ScopeId,
     session: Arc<Session>,
+    max_parallel_tool_calls: usize,
     state: Mutex<InboxState>,
     idle_notify: Notify,
     input_notify: Notify,
@@ -64,7 +65,7 @@ pub struct ReactLoopAgent {
 }
 
 impl ReactLoopAgent {
-    pub fn spawn(ctx: Context, session: Arc<Session>, selection: ModelSelection) -> Arc<Self> {
+    pub fn spawn(ctx: Context, session: Arc<Session>, selection: ModelSelection, max_parallel_tool_calls: usize) -> Arc<Self> {
         let scope = ScopeId::next();
         if let Some(parent_scope) = ctx.scope() {
             let _ = ctx.event_bus().bind_scope_parent(scope, parent_scope);
@@ -77,6 +78,7 @@ impl ReactLoopAgent {
             scoped_ctx,
             scope,
             session,
+            max_parallel_tool_calls,
             state: Mutex::new(InboxState {
                 selection,
                 next_turn: VecDeque::new(),
@@ -1058,7 +1060,7 @@ impl ReactLoopAgent {
                 let results = match scoped_ctx.get::<ToolsService>() {
                     Some(svc) => {
                         dsh_tools::get_tool_executor(&scoped_ctx)
-                            .execute_batch(&svc, batch)
+                            .execute_batch(&svc, ToolExecutionBatch { calls: batch, max_parallel_tool_calls: None }, self.max_parallel_tool_calls)
                             .await
                     }
                     None => batch
@@ -1449,6 +1451,7 @@ fn admit_runtime_context_snapshot(session: &Arc<Session>, contexts: &[AssembledC
 
 struct ReactLoopFactory {
     ctx: Context,
+    max_parallel_tool_calls: usize,
 }
 
 impl AgentFactory for ReactLoopFactory {
@@ -1458,7 +1461,7 @@ impl AgentFactory for ReactLoopFactory {
         selection: ModelSelection,
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
         Box::pin(async move {
-            Ok(ReactLoopAgent::spawn(self.ctx.clone(), session, selection) as Arc<dyn Agent>)
+            Ok(ReactLoopAgent::spawn(self.ctx.clone(), session, selection, self.max_parallel_tool_calls) as Arc<dyn Agent>)
         })
     }
 
@@ -1469,12 +1472,18 @@ impl AgentFactory for ReactLoopFactory {
         selection: ModelSelection,
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn Agent>>> {
         Box::pin(async move {
-            Ok(ReactLoopAgent::spawn(ctx.clone(), session, selection) as Arc<dyn Agent>)
+            Ok(ReactLoopAgent::spawn(ctx.clone(), session, selection, self.max_parallel_tool_calls) as Arc<dyn Agent>)
         })
     }
 }
 
 pub struct AgentLoopPlugin;
+
+const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 10;
+
+fn default_max_parallel_tool_calls() -> f64 {
+    DEFAULT_MAX_PARALLEL_TOOL_CALLS as f64
+}
 
 impl Plugin for AgentLoopPlugin {
     fn name(&self) -> &'static str {
@@ -1485,12 +1494,15 @@ impl Plugin for AgentLoopPlugin {
         &["agents"]
     }
 
-    fn apply<'a>(&'a self, ctx: &'a Context, _config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
+    fn apply<'a>(&'a self, ctx: &'a Context, config: Value) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            let configured_limit = config.get("maxParallelToolCalls").map(|value| value.as_f64().ok_or_else(|| anyhow::anyhow!("maxParallelToolCalls must be a positive integer"))).transpose()?.unwrap_or_else(default_max_parallel_tool_calls);
+            let max_parallel_tool_calls = dsh_tools::resolve_parallel_limit(DEFAULT_MAX_PARALLEL_TOOL_CALLS, Some(configured_limit))
+                .map_err(anyhow::Error::msg)?;
             let registry = ctx
                 .get::<AgentRegistry>()
                 .ok_or_else(|| anyhow::anyhow!("agents service not available"))?;
-            registry.set_factory(Arc::new(ReactLoopFactory { ctx: ctx.clone() }));
+            registry.set_factory(Arc::new(ReactLoopFactory { ctx: ctx.clone(), max_parallel_tool_calls }));
             if let (Some(prompt), Some(tools)) =
                 (ctx.get::<SystemPromptService>(), ctx.get::<ToolsService>())
             {
