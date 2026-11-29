@@ -488,6 +488,12 @@ impl ProjectionDefinition for TeamProjection {
         };
         serde_json::to_value(view).ok()
     }
+
+    fn validate_view(&self, view: &Value) -> Result<(), String> {
+        serde_json::from_value::<TeamProjectionView>(view.clone())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 }
 
 // ── TeamService ─────────────────────────────────────────────────────────────
@@ -1669,7 +1675,10 @@ mod tests {
         assert!(t2_after.ready);
 
         let proj = ctx.get::<SessionProjectionRegistry>().unwrap();
-        let proj_view = proj.view_of(&sess, PROJECTION_TEAM).unwrap();
+        let proj_view = proj
+            .view_of(&sess, PROJECTION_TEAM)
+            .expect("team projection view validation")
+            .expect("team projection view registered");
         assert_eq!(proj_view["enabled"], Value::Bool(true));
         assert_eq!(proj_view["tasks"].as_array().unwrap().len(), 2);
     }

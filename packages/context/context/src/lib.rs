@@ -1327,16 +1327,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            projs.view_of(&s1, "title"),
+            projs.view_of(&s1, "title").expect("title view validation"),
             Some(json!("Refactor authentication pipeline quickly"))
         );
         let stats: SessionStatsProjection =
-            serde_json::from_value(projs.view_of(&s1, "sessionStats").unwrap()).unwrap();
+            serde_json::from_value(
+                projs
+                    .view_of(&s1, "sessionStats")
+                    .expect("session stats view validation")
+                    .expect("session stats view registered"),
+            )
+            .unwrap();
         assert_eq!(stats.turns, 1);
         assert_eq!(stats.steps, 1);
         assert_eq!(stats.decode_tokens, 42);
         let outline: Vec<TurnOutlineEntry> =
-            serde_json::from_value(projs.view_of(&s1, "turnOutline").unwrap()).unwrap();
+            serde_json::from_value(
+                projs
+                    .view_of(&s1, "turnOutline")
+                    .expect("turn outline view validation")
+                    .expect("turn outline view registered"),
+            )
+            .unwrap();
         assert_eq!(outline.len(), 1);
         assert_eq!(outline[0].response, "Done refactoring");
 

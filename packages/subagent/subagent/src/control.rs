@@ -1193,12 +1193,20 @@ pub fn register_control_tools(
                 if let Some(proj) = ctx_p.get::<SessionProjectionRegistry>()
                     && let Some(store) = ctx_p.get::<SessionStore>()
                     && let Some(root_sess) = store.get(&sub_p.root_of(session_id))
-                    && let Some(view) = proj.view_of(&root_sess, "agentTeam")
-                    && view.get("enabled").and_then(|v| v.as_bool()) == Some(true)
                 {
-                    text.push_str(
-                        "\nAgent Teams mode is enabled on this tree; coordinate via team_task_* tools and send_message.",
-                    );
+                    match proj.view_of(&root_sess, "agentTeam") {
+                        Ok(Some(view))
+                            if view.get("enabled").and_then(|v| v.as_bool()) == Some(true) =>
+                        {
+                            text.push_str(
+                                "\nAgent Teams mode is enabled on this tree; coordinate via team_task_* tools and send_message.",
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!(
+                            "could not include Agent Teams context because its projection view is invalid: {error}"
+                        ),
+                    }
                 }
                 Some(text)
             },
