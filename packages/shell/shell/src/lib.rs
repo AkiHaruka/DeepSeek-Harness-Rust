@@ -433,6 +433,7 @@ impl ToolDefinition for ShellCommandTool {
             );
         }
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: name.into(),
             description: desc,
@@ -825,6 +826,7 @@ impl ToolDefinition for PersistentShellTool {
             ShellDialect::Bash => "bash_persistent",
         };
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: name.into(),
             description: format!(

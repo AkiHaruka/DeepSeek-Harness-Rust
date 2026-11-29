@@ -671,6 +671,7 @@ struct SessionSendMessageTool {
 impl ToolDefinition for SessionSendMessageTool {
     fn schema(&self) -> dsh_llm::ToolSchema {
         dsh_llm::ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_send_message".into(),
             description: "Send a steered relay message to another active, non-archived top-level session."

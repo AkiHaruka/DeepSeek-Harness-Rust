@@ -267,6 +267,7 @@ pub struct SkillTool {
 impl ToolDefinition for SkillTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "skill".to_string(),
             description: "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.".to_string(),

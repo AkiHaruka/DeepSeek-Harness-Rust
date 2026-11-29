@@ -107,6 +107,7 @@ struct ListWorkspaceTool {
 impl ToolDefinition for ListWorkspaceTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_workspace".into(),
             description: "List workspaces in registry order, including empty workspaces. Returns IDs, titles, paths, and creation and update times.".into(),
@@ -163,6 +164,7 @@ struct ListSessionTool {
 impl ToolDefinition for ListSessionTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_session".into(),
             description:
@@ -333,6 +335,7 @@ struct SessionSearchTool {
 impl ToolDefinition for SessionSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_search".into(),
             description: "Search prior sessions in the caller workspace and return the strongest matching event from each session.".into(),
@@ -445,6 +448,7 @@ struct SessionEventSearchTool {
 impl ToolDefinition for SessionEventSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_event_search".into(),
             description: "Search prior events in one authorized session; the current session excludes the step performing this call.".into(),
@@ -548,6 +552,7 @@ struct SessionEventReadTool {
 impl ToolDefinition for SessionEventReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_event_read".into(),
             description: "Read one full unabridged event and optional neighboring raw-event summaries from an authorized session.".into(),
@@ -617,6 +622,7 @@ struct SessionTraceTool {
 impl ToolDefinition for SessionTraceTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_trace".into(),
             description: "Read the authorized session lineage around one session, including complete visible ancestor and descendant relationships.".into(),
@@ -682,6 +688,7 @@ struct SessionEventTraceTool {
 impl ToolDefinition for SessionEventTraceTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "session_event_trace".into(),
             description: "Read every direct replacement and relationship to a cited source event for one event in an authorized session.".into(),

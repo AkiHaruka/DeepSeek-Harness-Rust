@@ -892,6 +892,7 @@ struct ScheduleCreateTool {
 impl ToolDefinition for ScheduleCreateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "schedule_create".to_string(),
             description: "Create a scheduled task. At each occurrence of rrule, prompt is delivered to the target session as a scheduled message from the user. The result includes the task id and the next occurrence as scheduledAt in UTC and scheduledAtLocal in the zone of rrule. After downtime, only the latest missed occurrence is delivered. Delivery can repeat after a crash.".to_string(),
@@ -978,6 +979,7 @@ struct ScheduleListTool {
 impl ToolDefinition for ScheduleListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "schedule_list".to_string(),
             description: "List scheduled tasks, including tasks created from other sessions. Active tasks come first, ordered by scheduledAt.".to_string(),
@@ -1034,6 +1036,7 @@ struct ScheduleViewTool {
 impl ToolDefinition for ScheduleViewTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "schedule_view".to_string(),
             description: "View one scheduled task by id.".to_string(),
@@ -1072,6 +1075,7 @@ struct ScheduleEditTool {
 impl ToolDefinition for ScheduleEditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "schedule_edit".to_string(),
             description: "Update, pause, resume, or delete one scheduled task by id. Deleting does not retract queued messages.".to_string(),

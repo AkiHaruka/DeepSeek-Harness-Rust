@@ -17,6 +17,7 @@ pub struct CordisInspectTool {
 impl ToolDefinition for CordisInspectTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: CORDIS_INSPECT_NAME.into(),
             description: "Inspect Host and Client runtime APIs before writing plugin code. Omit query to discover providers; then pass platform, provider, method, and optional input.".into(),

@@ -408,6 +408,7 @@ mod tests {
     impl dsh_tools::ToolDefinition for StructuredImageTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "structured_image".into(),
                 description: "structured image".into(),
@@ -454,6 +455,7 @@ mod tests {
     impl dsh_tools::ToolDefinition for TrackedTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: self.name.into(),
                 description: "tracked".into(),

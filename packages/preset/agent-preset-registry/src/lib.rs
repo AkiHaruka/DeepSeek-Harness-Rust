@@ -802,6 +802,7 @@ mod tests {
     impl ToolDefinition for DummyTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: self.0.into(),
                 description: "dummy".into(),

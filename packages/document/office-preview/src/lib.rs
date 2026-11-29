@@ -137,6 +137,7 @@ struct OfficePreviewTool {
 impl ToolDefinition for OfficePreviewTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "office_preview".to_string(),
             description: "Inspect a `.docx`, `.xlsx`, or `.pptx` document's pages, merged cells, sheet ranges, or slide notes without external viewers.".to_string(),

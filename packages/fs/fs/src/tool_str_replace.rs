@@ -113,6 +113,7 @@ struct StrReplaceEditorTool {
 impl ToolDefinition for StrReplaceEditorTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "str_replace_editor".into(),
             description: "Custom editing tool for viewing, creating, replacing, inserting into, and undoing edits on files."

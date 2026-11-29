@@ -1032,6 +1032,7 @@ impl ToolDefinition for EnhancedDelegationTool {
             props.insert("reasoning_effort".into(), json!({ "type": "string" }));
         }
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: self.cfg.tool_name.clone(),
             description: desc.into(),
@@ -1226,6 +1227,7 @@ struct ListAgentsTool {
 impl ToolDefinition for ListAgentsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_agents".into(),
             description:
@@ -1278,6 +1280,7 @@ struct WaitAgentArgs {
 impl ToolDefinition for WaitAgentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "wait_agent".into(),
             description: "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending."
@@ -1336,6 +1339,7 @@ struct InterruptAgentArgs {
 impl ToolDefinition for InterruptAgentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "interrupt_agent".into(),
             description: "Interrupt a currently running descendant subagent turn.".into(),
@@ -1396,6 +1400,7 @@ struct SendMsgArgs {
 impl ToolDefinition for EnhancedSendMessageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "send_message".into(),
             description: "Send a message to an agent by name/path (`agent`) or id (`subagent_id`)."
@@ -1467,6 +1472,7 @@ struct ListModelsArgs {
 impl ToolDefinition for ListSubagentModelsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_subagent_models".into(),
             description: "Discover available LLM providers and models for subagents.".into(),

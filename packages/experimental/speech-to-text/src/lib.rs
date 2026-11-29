@@ -336,6 +336,7 @@ struct SpeechTranscribeTool {
 impl ToolDefinition for SpeechTranscribeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "speech_transcribe".to_string(),
             description: "Transcribe a local `.wav` recording via the local Hex STT daemon if available.".to_string(),

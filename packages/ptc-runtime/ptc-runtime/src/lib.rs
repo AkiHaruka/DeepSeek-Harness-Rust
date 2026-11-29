@@ -971,6 +971,7 @@ impl PtcToolExecutor {
             properties["justification"] = json!({ "type": "string", "description": "Reason this complete program needs wider access, shown to the user for approval. Use the language of the user’s current request." });
         }
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: RUN_CODE_NAME.into(),
             description: render::run_code_description(function_body, sandbox),
@@ -1425,6 +1426,7 @@ mod tests {
     impl ToolDefinition for DummyReadTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "read".into(),
                 description: "Read mock file".into(),
@@ -1551,6 +1553,7 @@ mod tests {
     impl ToolDefinition for DummyImageTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "read_image".into(),
                 description: "Read mock image".into(),
@@ -1695,6 +1698,7 @@ mod tests {
         impl ToolDefinition for Failing {
             fn schema(&self) -> ToolSchema {
                 ToolSchema {
+                    output: None,
                     defer_loading: None,
                     name: "explode".into(),
                     description: "always fails".into(),

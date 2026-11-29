@@ -1164,6 +1164,7 @@ struct CreateTaskArgs {
 impl ToolDefinition for TeamTaskCreateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "team_task_create".into(),
             description: "Create one unowned pending task on the shared Team task board.".into(),
@@ -1234,6 +1235,7 @@ struct TeamTaskListTool {
 impl ToolDefinition for TeamTaskListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "team_task_list".into(),
             description: "List shared tasks, including readiness, owner, revision, blockers, and write-scope warnings.".into(),
@@ -1329,6 +1331,7 @@ struct GetTaskArgs {
 impl ToolDefinition for TeamTaskGetTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "team_task_get".into(),
             description:
@@ -1390,6 +1393,7 @@ struct UpdateTaskArgs {
 impl ToolDefinition for TeamTaskUpdateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "team_task_update".into(),
             description: "Compare-and-set transition on a shared team task (claim, release, edit, set_dependencies, complete, reopen, reassign, delete)."

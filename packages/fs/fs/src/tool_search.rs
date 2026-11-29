@@ -121,6 +121,7 @@ impl ToolDefinition for GlobTool {
             "keeps the first paths"
         };
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "glob".into(),
             description: format!(
@@ -264,6 +265,7 @@ struct GrepTool {
 impl ToolDefinition for GrepTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "grep".into(),
             description: format!(

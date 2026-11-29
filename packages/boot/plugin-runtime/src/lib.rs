@@ -135,6 +135,7 @@ struct LuauToolDef {
 impl ToolDefinition for LuauToolDef {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: self.spec.name.clone(),
             description: self.spec.description.clone(),
@@ -193,6 +194,7 @@ struct DormantToolStub {
 impl ToolDefinition for DormantToolStub {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: self.spec.name.clone(),
             description: self.spec.description.clone(),

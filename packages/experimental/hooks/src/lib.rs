@@ -501,6 +501,7 @@ mod tests {
     impl ToolDefinition for DummyShell {
         fn schema(&self) -> dsh_llm::ToolSchema {
             dsh_llm::ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "shell".into(),
                 description: "shell".into(),

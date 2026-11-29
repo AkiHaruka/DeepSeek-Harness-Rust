@@ -768,6 +768,7 @@ impl ActorState {
     fn register_tool(&self, raw: String, callback_id: String) -> anyhow::Result<String> {
         let spec: Value = serde_json::from_str(&raw)?;
         let schema = ToolSchema {
+            output: None,
             defer_loading: spec.get("deferLoading").and_then(Value::as_bool),
             name: spec
                 .get("name")

@@ -259,6 +259,7 @@ struct AskUserTool {
 impl ToolDefinition for AskUserTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "ask_user_question".to_string(),
             description: ASK_USER_DESCRIPTION.to_string(),

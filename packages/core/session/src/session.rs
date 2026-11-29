@@ -783,6 +783,7 @@ mod tests {
     fn tool_history_uses_active_surface_and_header_declarations() {
         fn tool(name: &str) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: name.into(),
                 description: name.into(),

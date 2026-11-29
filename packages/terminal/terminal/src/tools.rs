@@ -158,6 +158,7 @@ struct TerminalOpenTool {
 impl ToolDefinition for TerminalOpenTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_open".into(),
             description: "Create a persistent, owner-isolated terminal session for shell or REPL state that survives across tool calls.".into(),
@@ -278,6 +279,7 @@ struct TerminalSendTool {
 impl ToolDefinition for TerminalSendTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_send".into(),
             description: "Send UTF-8 text to a persistent terminal session and wait for prompt readiness, idle silence, exit, or timeout.".into(),
@@ -422,6 +424,7 @@ struct TerminalReadTool {
 impl ToolDefinition for TerminalReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_read".into(),
             description: "Read a bounded page of retained output from a persistent terminal without sending input.".into(),
@@ -481,6 +484,7 @@ struct TerminalSignalTool {
 impl ToolDefinition for TerminalSignalTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_signal".into(),
             description: "Send a signal (SIGINT, SIGTERM, SIGTSTP, SIGHUP; shell-targeted SIGKILL is rejected) to a persistent terminal.".into(),
@@ -529,6 +533,7 @@ struct TerminalCloseTool {
 impl ToolDefinition for TerminalCloseTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_close".into(),
             description: "Close a persistent terminal session and terminate its process tree."
@@ -569,6 +574,7 @@ struct TerminalListTool {
 impl ToolDefinition for TerminalListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "terminal_list".into(),
             description: "List persistent terminal sessions owned by the current agent session."
@@ -711,6 +717,7 @@ struct UserTerminalListTool {
 impl ToolDefinition for UserTerminalListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "user_terminal_list".into(),
             description:
@@ -755,6 +762,7 @@ struct UserTerminalReadTool {
 impl ToolDefinition for UserTerminalReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "user_terminal_read".into(),
             description: "Read retained output from a user sidebar terminal by id.".into(),

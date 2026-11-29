@@ -472,6 +472,7 @@ mod tests {
     impl ToolDefinition for EchoTool {
         fn schema(&self) -> ToolSchema {
             ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "echo".into(),
                 description: "echo".into(),

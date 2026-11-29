@@ -676,6 +676,7 @@ struct GetGoalTool {
 impl ToolDefinition for GetGoalTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "get_goal".into(),
             description: "Read the current session goal, including the id and revision that update_goal requires.".into(),
@@ -707,6 +708,7 @@ struct CreateGoalTool {
 impl ToolDefinition for CreateGoalTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "create_goal".into(),
             description: "Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work.".into(),
@@ -757,6 +759,7 @@ struct UpdateGoalTool {
 impl ToolDefinition for UpdateGoalTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "update_goal".into(),
             description: "Update the current goal (edit, pause, resume, complete, or blocked).".into(),

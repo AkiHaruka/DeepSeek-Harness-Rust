@@ -393,6 +393,7 @@ impl ToolDefinition for SubagentDelegationTool {
             "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps."
         };
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: self.cfg.tool_name.clone(),
             description: desc.into(),
@@ -476,6 +477,7 @@ struct SendMessageTool {
 impl ToolDefinition for SendMessageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "send_message".into(),
             description: "Send a follow-up message to an existing subagent by its subagent_id.".into(),

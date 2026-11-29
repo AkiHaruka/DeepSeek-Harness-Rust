@@ -21,6 +21,7 @@ impl LspTool {
 impl ToolDefinition for LspTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "lsp".to_string(),
             description: "Query a language server for precise code navigation. operation is one of goToDefinition, findReferences, goToImplementation, hover. line and character are one-based UTF-16 cursor coordinates. findReferences includes the declaration.".to_string(),

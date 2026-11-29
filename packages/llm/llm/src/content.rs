@@ -222,6 +222,7 @@ mod tests {
 
     fn tool(name: &str, deferred: bool) -> ToolSchema {
         ToolSchema {
+            output: None,
             name: name.into(),
             description: name.into(),
             parameters: json!({}),

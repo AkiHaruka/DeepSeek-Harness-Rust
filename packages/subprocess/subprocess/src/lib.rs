@@ -465,6 +465,7 @@ struct JobOutputTool {
 impl ToolDefinition for JobOutputTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "job_output".into(),
             description:
@@ -521,6 +522,7 @@ struct JobKillTool {
 impl ToolDefinition for JobKillTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "job_kill".into(),
             description: "Terminate a running background job and its process tree.".into(),
@@ -564,6 +566,7 @@ struct JobListTool {
 impl ToolDefinition for JobListTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "job_list".into(),
             description: "List background shell jobs and their statuses.".into(),

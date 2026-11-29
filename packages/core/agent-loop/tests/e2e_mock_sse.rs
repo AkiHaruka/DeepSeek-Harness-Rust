@@ -30,6 +30,7 @@ struct AddTool;
 impl ToolDefinition for AddTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "add_numbers".into(),
             description: "Add a and b".into(),

@@ -25,6 +25,7 @@ struct UiValidateTool;
 impl ToolDefinition for UiValidateTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "ui_validate".to_string(),
             description: "Validate a Markdown note containing ```ui outlines and return line-numbered structural or budget diagnostics (self-healing feedback).".to_string(),

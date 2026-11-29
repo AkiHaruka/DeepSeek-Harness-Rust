@@ -711,6 +711,7 @@ struct McpProxyTool {
 impl ToolDefinition for McpProxyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: self.registered_name.clone(),
             description: self.description.clone(),
@@ -757,6 +758,7 @@ impl McpLoadToolsTool {
 impl ToolDefinition for McpLoadToolsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "mcp_load_tools".to_string(),
             description: "Connect to an on-demand MCP server and register its tools for use."
@@ -843,6 +845,7 @@ impl ListMcpResourcesTool {
 impl ToolDefinition for ListMcpResourcesTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_mcp_resources".to_string(),
             description:
@@ -886,6 +889,7 @@ impl ListMcpResourceTemplatesTool {
 impl ToolDefinition for ListMcpResourceTemplatesTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "list_mcp_resource_templates".to_string(),
             description: "List parameterized URI templates exposed by connected MCP servers."
@@ -928,6 +932,7 @@ impl ReadMcpResourceTool {
 impl ToolDefinition for ReadMcpResourceTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "read_mcp_resource".to_string(),
             description: "Read the contents of a specific MCP resource by server name and URI (binary blobs are summarized cleanly).".to_string(),

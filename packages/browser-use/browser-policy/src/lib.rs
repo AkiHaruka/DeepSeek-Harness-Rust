@@ -160,6 +160,7 @@ struct BrowserPolicyCheckTool {
 impl ToolDefinition for BrowserPolicyCheckTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "browser_policy_check".to_string(),
             description: "Validate navigation URL, DevTools CDP method, or workspace-confined file upload path against browser security policy.".to_string(),

@@ -1326,6 +1326,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolSchema {
         ToolSchema {
+            output: None,
             name: name.into(),
             description: String::new(),
             parameters: json!({"type": "object"}),

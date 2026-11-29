@@ -178,10 +178,15 @@ fn render_bash_example(tools: &[&ToolSchema]) -> String {
 }
 
 fn output_member(tool: &ToolSchema) -> String {
+    let output = tool
+        .output
+        .as_ref()
+        .map(|schema| render_schema_node(schema, 1))
+        .unwrap_or_else(|| "unknown".to_string());
     match tool.name.as_str() {
         "read_image" => "Image".to_string(),
-        "cua" => "Image | unknown".to_string(),
-        _ => "unknown".to_string(),
+        "cua" => format!("Image | {output}"),
+        _ => output,
     }
 }
 
@@ -261,10 +266,18 @@ mod tests {
 
     fn tool(name: &str, parameters: Value) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: name.to_string(),
             description: format!("{name} tool"),
             parameters,
+        }
+    }
+
+    fn tool_with_output(name: &str, parameters: Value, output: Value) -> ToolSchema {
+        ToolSchema {
+            output: Some(output),
+            ..tool(name, parameters)
         }
     }
 
@@ -313,6 +326,35 @@ mod tests {
         assert!(text.contains("declare class ToolCallError extends Error {"));
         assert!(text.contains("declare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}"));
         assert!(text.contains(JSON_VALUE_TYPE));
+    }
+
+    #[test]
+    fn output_types_are_derived_from_object_and_array_schemas() {
+        let tools = vec![
+            tool_with_output(
+                "object_result",
+                json!({ "type": "object" }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "count": { "type": "integer" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["count"]
+                }),
+            ),
+            tool_with_output(
+                "array_result",
+                json!({ "type": "object" }),
+                json!({ "type": "array", "items": { "type": "string" } }),
+            ),
+            tool("no_output", json!({ "type": "object" })),
+        ];
+        let text = render_tools_sdk(&tools, PtcProgramFormat::FunctionBody);
+
+        assert!(text.contains("  object_result: {\n    count: number;\n    label?: string;\n  };"));
+        assert!(text.contains("  array_result: string[];"));
+        assert!(text.contains("  no_output: unknown;"));
     }
 
     #[test]

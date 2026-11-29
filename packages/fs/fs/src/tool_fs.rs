@@ -187,6 +187,7 @@ struct ReadTool {
 impl ToolDefinition for ReadTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "read".into(),
             description: "Read a UTF-8 text file and return line-numbered content.".into(),
@@ -281,6 +282,7 @@ struct WriteTool {
 impl ToolDefinition for WriteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "write".into(),
             description: "Create or fully replace a UTF-8 text file.".into(),
@@ -369,6 +371,7 @@ struct EditTool {
 impl ToolDefinition for EditTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "edit".into(),
             description: "Perform exact string replacement in an existing UTF-8 text file.".into(),
@@ -511,6 +514,7 @@ struct ApplyPatchTool {
 impl ToolDefinition for ApplyPatchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "apply_patch".into(),
             description: "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions.".into(),
@@ -554,6 +558,7 @@ struct ReadImageTool {
 impl ToolDefinition for ReadImageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "read_image".into(),
             description: "Read a local image file (PNG, JPEG, GIF, WEBP, BMP) and return it as an image content block.".into(),

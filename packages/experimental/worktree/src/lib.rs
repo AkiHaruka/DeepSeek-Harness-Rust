@@ -389,6 +389,7 @@ struct EnterWorktreeTool {
 impl ToolDefinition for EnterWorktreeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "enter_worktree".into(),
             description: "Enter an isolated Git worktree for this session (creates a new branch & worktree when missing).".into(),
@@ -467,6 +468,7 @@ struct ExitWorktreeTool {
 impl ToolDefinition for ExitWorktreeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "exit_worktree".into(),
             description: "Return this session back to the source repository checkout.".into(),

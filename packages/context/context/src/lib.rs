@@ -404,6 +404,7 @@ struct TodoWriteTool {
 impl ToolDefinition for TodoWriteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "todo_write".into(),
             description: "Create or update the structured task list for the current session.".into(),
@@ -708,6 +709,7 @@ struct ExitPlanModeTool {
 impl ToolDefinition for ExitPlanModeTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "exit_plan_mode".into(),
             description: "Present your completed implementation plan and exit plan mode when approved.".into(),

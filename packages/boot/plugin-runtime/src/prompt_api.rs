@@ -245,6 +245,7 @@ fn parse_tool_schema(lua: &Lua, table: Table) -> mlua::Result<ToolSchema> {
         }
     };
     Ok(ToolSchema {
+        output: None,
         name,
         description,
         parameters,

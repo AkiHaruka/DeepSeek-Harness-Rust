@@ -1841,6 +1841,7 @@ mod tests {
     impl ToolDefinition for SlowTool {
         fn schema(&self) -> dsh_llm::ToolSchema {
             dsh_llm::ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "slow".into(),
                 description: "slow".into(),
@@ -1862,6 +1863,7 @@ mod tests {
     impl ToolDefinition for BigTool {
         fn schema(&self) -> dsh_llm::ToolSchema {
             dsh_llm::ToolSchema {
+                output: None,
                 defer_loading: None,
                 name: "big".into(),
                 description: "big".into(),
@@ -1949,6 +1951,7 @@ mod tests {
         impl ToolDefinition for ReadTool {
             fn schema(&self) -> dsh_llm::ToolSchema {
                 dsh_llm::ToolSchema {
+                    output: None,
                     defer_loading: None,
                     name: "read".into(),
                     description: "read".into(),

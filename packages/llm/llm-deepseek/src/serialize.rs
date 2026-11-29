@@ -877,6 +877,7 @@ mod tests {
     fn tool_schema_keeps_defer_loading() {
         let mut opts = options(vec![user("hello")]);
         opts.tools = Some(vec![ToolSchema {
+            output: None,
             name: "search".into(),
             description: "Search".into(),
             parameters: json!({}),

@@ -543,6 +543,7 @@ struct WebSearchTool {
 impl ToolDefinition for WebSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "web_search".into(),
             description: "Search the web for current information. Returns an optional summary answer and a list of source URLs.".into(),
@@ -605,6 +606,7 @@ struct WebFetchTool {
 impl ToolDefinition for WebFetchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "web_fetch".into(),
             description: "Fetch the content of a specific HTTP(S) URL and return it decoded to text.".into(),

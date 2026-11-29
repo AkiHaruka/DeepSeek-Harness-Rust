@@ -326,6 +326,7 @@ struct WorkflowRunTool {
 impl ToolDefinition for WorkflowRunTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
+            output: None,
             defer_loading: None,
             name: "workflow_run".into(),
             description: "Execute a multi-step programmatic workflow script cleanly and await its outcome.".into(),
