@@ -11,6 +11,7 @@ pub mod files_api;
 pub mod images;
 pub mod model_info;
 pub mod request_files;
+pub mod request_image;
 pub mod serialize;
 pub mod translate;
 pub mod transport;

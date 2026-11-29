@@ -139,7 +139,11 @@ fn assistant_blocks(message: &AssistantMessage, model: &str) -> Result<Vec<Value
     Ok(blocks)
 }
 
-fn input_blocks(blocks: &[ContentBlock], images: &PreparedImages) -> Result<Vec<Value>, LlmError> {
+fn input_blocks(
+    blocks: &[ContentBlock],
+    images: &PreparedImages,
+    model: Option<&crate::types::DeepSeekCatalogModel>,
+) -> Result<Vec<Value>, LlmError> {
     let mut wire = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block {
@@ -164,6 +168,20 @@ fn input_blocks(blocks: &[ContentBlock], images: &PreparedImages) -> Result<Vec<
                         "INVALID_REQUEST",
                     )
                 })?;
+                let projected = match model {
+                    Some(model) => {
+                        crate::request_image::resolve_request_image_target(
+                            model,
+                            image_ref.width,
+                            image_ref.height,
+                        )
+                        .0
+                    }
+                    None => crate::request_image::deep_seek_request_image_dimensions(
+                        image_ref.width,
+                        image_ref.height,
+                    ),
+                };
                 let source = if let Some(file_id) = images.file_ids.get(&image_ref.attachment_id) {
                     json!({ "type": "file", "file_id": file_id })
                 } else {
@@ -175,7 +193,11 @@ fn input_blocks(blocks: &[ContentBlock], images: &PreparedImages) -> Result<Vec<
                 };
                 wire.push(json!({
                     "type": "text",
-                    "text": request_image_handle_text(&image.image_ref, image.image_ref.width, image.image_ref.height),
+                    "text": request_image_handle_text(
+                        &image.image_ref,
+                        projected.width,
+                        projected.height,
+                    ),
                 }));
                 wire.push(json!({
                     "type": "image",
@@ -401,7 +423,7 @@ pub fn serialize(
                 }
             }
             RequestMessage::Durable(Message::User(message)) => {
-                let blocks = input_blocks(&message.content, prepared)?;
+                let blocks = input_blocks(&message.content, prepared, model)?;
                 if !blocks.is_empty() {
                     push_merged(&mut messages, "user", blocks);
                 }
@@ -417,7 +439,7 @@ pub fn serialize(
                 let mut result = json!({
                     "type": "tool_result",
                     "tool_use_id": message.tool_call_id.as_str(),
-                    "content": input_blocks(&message.content, prepared)?,
+                    "content": input_blocks(&message.content, prepared, model)?,
                 });
                 if let Some(is_error) = message.is_error {
                     result["is_error"] = json!(is_error);
@@ -425,7 +447,7 @@ pub fn serialize(
                 push_merged(&mut messages, "user", vec![result]);
             }
             RequestMessage::Input(input) => {
-                let blocks = input_blocks(&input.content, prepared)?;
+                let blocks = input_blocks(&input.content, prepared, model)?;
                 if !blocks.is_empty() {
                     push_merged(&mut messages, "user", blocks);
                 }
@@ -757,6 +779,66 @@ mod tests {
         let options = options(vec![user("hello")]);
         let body = serialize(&options, &connection, &prepared(options.messages.clone())).unwrap();
         assert_eq!(body["max_tokens"], 1234);
+    }
+
+    #[test]
+    fn image_handle_text_reports_projected_request_dimensions() {
+        // Upstream reports the request dimensions the provider will receive, not
+        // the source dimensions: a 1600x900 image on a "low" budget route is
+        // projected to 682x384 before the handle text is written.
+        let image_ref = dsh_attachment::ImageAttachmentRef {
+            attachment_id: format!("sha256:{}", "a".repeat(64)),
+            media_type: "image/png".into(),
+            bytes: 10,
+            width: 1600,
+            height: 900,
+            name: Some("wide.png".into()),
+        };
+        let mut models = crate::config::default_models();
+        models[0].image_pixel_budget = Some(crate::types::ImagePixelBudget::Low);
+        let connection = resolve_adapter_options(
+            "https://api.deepseek.com/anthropic".into(),
+            None,
+            None,
+            256_000,
+            None,
+            Some(models),
+            300_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut opts = options(vec![RequestMessage::Input(dsh_llm::RequestUserInput {
+            role: "user".into(),
+            content: vec![ContentBlock::Image {
+                attachment: serde_json::to_value(&image_ref).unwrap(),
+                offloaded: None,
+            }],
+        })]);
+        opts.model = "deepseek-flash".into();
+        let mut images = PreparedImages {
+            messages: opts.messages.clone(),
+            images: Default::default(),
+            file_ids: Default::default(),
+        };
+        images.images.insert(
+            image_ref.attachment_id.clone(),
+            crate::images::InlineImage {
+                image_ref,
+                data: vec![1, 2, 3],
+                variant_id: "v1".into(),
+                has_alpha: false,
+            },
+        );
+        let body = serialize(&opts, &connection, &images).unwrap();
+        let handle = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            handle.contains("request preview 682x384px"),
+            "unexpected handle: {handle}"
+        );
     }
 
     #[test]
