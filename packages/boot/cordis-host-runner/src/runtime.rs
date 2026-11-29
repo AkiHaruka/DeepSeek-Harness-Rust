@@ -558,6 +558,7 @@ impl ActorState {
     fn service_call(&self, name: &str, method: &str, raw: String) -> rquickjs::Result<String> {
         let args: Value =
             serde_json::from_str(&raw).map_err(|error| js_error(&error.to_string()))?;
+        let positional: Vec<Value> = args.as_array().cloned().unwrap_or_default();
         let result = if name == "tools" {
             let tools = self
                 .ctx
@@ -583,18 +584,34 @@ impl ActorState {
                 _ => return Err(js_error(&format!("tools.{method} is not exposed"))),
             }
         } else if name == "agents" {
-            let service = self.ctx.get::<AgentRegistry>().ok_or_else(|| js_error("agents service not available"))?;
-            let id = args.as_array().and_then(|args| args.first()).and_then(Value::as_str).unwrap_or_default();
+            let service = self
+                .ctx
+                .get::<AgentRegistry>()
+                .ok_or_else(|| js_error("agents service not available"))?;
+            let id = args
+                .as_array()
+                .and_then(|args| args.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match method {
                 "get" => match service.get(&dsh_util::SessionId::new(id)) {
-                    Some(agent) => json!({ "id": agent.id().to_string(), "status": serde_json::to_value(agent.status()).map_err(|error| js_error(&error.to_string()))? }),
+                    Some(agent) => {
+                        json!({ "id": agent.id().to_string(), "status": serde_json::to_value(agent.status()).map_err(|error| js_error(&error.to_string()))? })
+                    }
                     None => Value::Null,
                 },
                 _ => return Err(js_error(&format!("agents.{method} is not exposed"))),
             }
         } else if name == "configEditor" {
-            let service = self.ctx.get::<ConfigEditorService>().ok_or_else(|| js_error("configEditor service not available"))?;
-            let id = args.as_array().and_then(|args| args.first()).and_then(Value::as_str).unwrap_or_default();
+            let service = self
+                .ctx
+                .get::<ConfigEditorService>()
+                .ok_or_else(|| js_error("configEditor service not available"))?;
+            let id = args
+                .as_array()
+                .and_then(|args| args.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match method {
                 "entries" => Value::Array(
                     service
@@ -616,12 +633,16 @@ impl ActorState {
                         })
                         .collect(),
                 ),
-                "userConfig" => serde_json::to_value(service.user_config(id, None)).map_err(|error| js_error(&error.to_string()))?,
+                "userConfig" => serde_json::to_value(service.user_config(id, None))
+                    .map_err(|error| js_error(&error.to_string()))?,
                 "documentPath" => json!(service.document_path().to_string_lossy()),
                 _ => return Err(js_error(&format!("configEditor.{method} is not exposed"))),
             }
         } else if name == "settingsForms" {
-            let service = self.ctx.get::<SettingsForms>().ok_or_else(|| js_error("settingsForms service not available"))?;
+            let service = self
+                .ctx
+                .get::<SettingsForms>()
+                .ok_or_else(|| js_error("settingsForms service not available"))?;
             match method {
                 "describe" => serde_json::to_value(
                     service
@@ -702,7 +723,40 @@ impl ActorState {
             .get_named(name)
             .and_then(|service| service.downcast::<Value>().ok())
         {
-            (*value).clone()
+            // A JSON-only service has no typed methods here; upstream plugins
+            // reach the real object. Expose an explicit read-only view instead of
+            // returning the whole value for every method name.
+            match method {
+                "value" => (*value).clone(),
+                "get" => {
+                    let key = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    value.get(key).cloned().unwrap_or(Value::Null)
+                }
+                "has" => {
+                    let key = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    json!(value.get(key).is_some())
+                }
+                "keys" => match &*value {
+                    Value::Object(map) => json!(map.keys().cloned().collect::<Vec<_>>()),
+                    Value::Array(items) => json!((0..items.len()).collect::<Vec<_>>()),
+                    _ => json!([]),
+                },
+                "list" => match &*value {
+                    Value::Array(items) => Value::Array(items.clone()),
+                    _ => json!([]),
+                },
+                _ => {
+                    return Err(js_error(&format!(
+                        "{name}.{method} is not exposed; a data service here is read-only and answers value/get/has/keys/list"
+                    )));
+                }
+            }
         } else {
             return Err(js_error(&format!(
                 "service {name} has no dynamic Cordis bridge"

@@ -164,6 +164,95 @@ async fn debounce_coalesces_calls_and_disposes_with_host_run() {
     run.dispose_async().await;
 }
 
+/// Every status string this host emits must exist in the upstream wire union, so a
+/// renamed or invented status fails here instead of in a browser client.
+#[test]
+fn emitted_statuses_and_error_kinds_exist_in_the_upstream_wire_types() {
+    const UPSTREAM_TYPES: &str = include_str!(
+        "../../../../../deepseek-harness/packages/extensions/cordis-host-runner/src/types.ts"
+    );
+    for status in [
+        "awaiting-approval",
+        "starting-host",
+        "client-pending",
+        "running",
+        "waiting",
+        "rejected",
+        "failed",
+        "cancelled",
+        "stopped",
+    ] {
+        assert!(
+            UPSTREAM_TYPES.contains(&format!("'{status}'")),
+            "status {status:?} is not declared in the upstream CordisRunStatus union"
+        );
+    }
+    for reason in [
+        "provider-missing",
+        "method-missing",
+        "invalid-input",
+        "provider-error",
+        "cancelled",
+    ] {
+        assert!(
+            UPSTREAM_TYPES.contains(&format!("'{reason}'")),
+            "inspect reason {reason:?} is not declared upstream"
+        );
+    }
+    for outcome in ["approved", "completed", "rejected", "cancelled", "failed"] {
+        assert!(
+            UPSTREAM_TYPES.contains(&format!("'{outcome}'")),
+            "run outcome {outcome:?} is not declared upstream"
+        );
+    }
+}
+
+#[test]
+fn snapshot_and_inventory_return_row_arrays_like_upstream() {
+    // Upstream snapshot(agent) / inventory() return row arrays; a Client that maps
+    // over them must never receive an object wrapper. Pinning the signatures keeps
+    // that contract checked at compile time without a fixture.
+    let _inventory: fn(
+        &crate::DynamicCordisRunnerService,
+    ) -> Vec<crate::DynamicCordisInventoryRow> = crate::DynamicCordisRunnerService::inventory;
+    let _snapshot: fn(&crate::DynamicCordisRunnerService, &str) -> Vec<Value> =
+        crate::DynamicCordisRunnerService::snapshot;
+}
+
+#[tokio::test]
+async fn data_services_expose_a_read_only_view_and_absent_services_are_undefined() {
+    let ctx = Context::root();
+    ctx.provide_named("demoData", Arc::new(json!({ "a": 1, "b": 2 })));
+    let run = HostRun::start(
+        ctx.clone(),
+        "fixture-1".into(),
+        "pkg-1".into(),
+        "run-1".into(),
+        "session-1".into(),
+        include_str!("tests/fixtures/data_view.js").into(),
+        1000,
+    )
+    .await
+    .unwrap();
+    let view = ctx
+        .get_named("fixtureDataView")
+        .unwrap()
+        .downcast::<Value>()
+        .unwrap();
+    assert_eq!(view["missingIsUndefined"], json!(true));
+    assert_eq!(view["value"], json!({ "a": 1, "b": 2 }));
+    assert_eq!(view["got"], json!(1));
+    assert_eq!(view["has"], json!(true));
+    assert_eq!(view["keys"], json!(["a", "b"]));
+    assert_eq!(view["list"], json!([]));
+    let rejected = view["rejected"].as_str().unwrap();
+    assert!(
+        rejected.contains("demoData.rename is not exposed"),
+        "unexpected rejection: {rejected}"
+    );
+    run.dispose_async().await;
+}
+
 #[tokio::test]
 async fn failed_apply_rolls_back_partial_registrations_and_guard_denies_internals() {
     let ctx = Context::root();
