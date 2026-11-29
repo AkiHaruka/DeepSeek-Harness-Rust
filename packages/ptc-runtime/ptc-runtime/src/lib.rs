@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dsh_cordis::{BoxFuture, Context, Disposer, Plugin};
-use dsh_llm::{ContentBlock, ToolSchema, extract_text_content};
+use dsh_llm::{ContentBlock, MessageSource, ToolSchema, create_user_message, extract_text_content};
 use dsh_sandbox::{SandboxMode, SandboxPolicyService, UserApprovalService};
 #[cfg(test)]
 use dsh_session::SessionEventData;
@@ -41,6 +41,20 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MEMORY_LIMIT_MB: usize = 64;
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeResetFailedError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for CodeResetFailedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CodeResetFailedError {}
 
 const PTC_ONLY_INSTRUCTION: &str = "`run_code` is the only tool you can call directly — a tool call naming any other tool fails. Call all declared SDK tools via `await tools.<name>(args)` inside `run_code` and output key findings with `inspect(...)`.";
 
@@ -841,6 +855,7 @@ pub struct PtcToolExecutor {
     ctx: Context,
     cfg: PtcRuntimeConfig,
     runtime: Arc<PtcRuntimeService>,
+    calls: Arc<scheduler::PtcCalls>,
 }
 
 fn validate_escalation_args(args: &Value) -> Result<(), String> {
@@ -957,7 +972,36 @@ async fn approve_program_escalation(
 
 impl PtcToolExecutor {
     pub fn new(ctx: Context, cfg: PtcRuntimeConfig, runtime: Arc<PtcRuntimeService>) -> Arc<Self> {
-        Arc::new(Self { ctx, cfg, runtime })
+        let calls = scheduler::PtcCalls::new(&ctx);
+        Arc::new(Self { ctx, cfg, runtime, calls })
+    }
+
+    pub async fn reset(
+        &self,
+        session_id: dsh_util::SessionId,
+        notify: impl FnOnce(dsh_llm::UserMessage) + Send + 'static,
+    ) -> Result<(), CodeResetFailedError> {
+        if !self.runtime.retains_state() {
+            return Err(CodeResetFailedError {
+                code: "CODE_RESET_FAILED",
+                message: "The PTC runtime does not retain an environment".into(),
+            });
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let result = self.calls.reset(
+            session_id,
+            move || async move { runtime.release().await },
+            move || notify(create_user_message(
+                vec![ContentBlock::Text {
+                    text: "Program environment reset; retained variables cleared. Completed tool effects remain.".into(),
+                }],
+                MessageSource::Other(json!({ "kind": "ptc-mode" })),
+            )),
+        ).await;
+        result.map_err(|error| CodeResetFailedError {
+            code: "CODE_RESET_FAILED",
+            message: format!("Program environment reset failed: {error}. State may not be cleared; retry the host reset before running more code."),
+        })
     }
 
     fn run_code_schema(function_body: bool, sandbox: bool) -> ToolSchema {
@@ -987,6 +1031,40 @@ impl PtcToolExecutor {
         &self,
         _tools_svc: &ToolsService,
         exec: ToolExecution,
+    ) -> ToolExecutionResult {
+        let calls = Arc::clone(&self.calls);
+        let ctx = self.ctx.clone();
+        let session_id = exec.session_id.clone();
+        let call_id = exec.call_id.clone();
+        let caller_cancel = exec.cancel.clone();
+        let result = calls.run(
+            session_id.clone(),
+            caller_cancel,
+            move || {
+                let policy = ctx.get::<SandboxPolicyService>();
+                let session = ctx.get::<SessionStore>().and_then(|store| store.get(&session_id));
+                policy.map(|policy| policy.resolve(session.as_deref(), None).mode)
+            },
+            |cancel, mode| async move {
+                let mut exec = exec;
+                exec.cancel = cancel;
+                Ok::<_, String>(self.execute_run_code_inner(exec, mode).await)
+            },
+        ).await;
+        match result {
+            Ok(result) => result,
+            Err(error) => ToolExecutionResult::err_structured(
+                call_id,
+                if error == "PTC tool executor disposed" { "CODE_RUN_UNAVAILABLE" } else { "CODE_RUN_FAILED" },
+                error,
+            ),
+        }
+    }
+
+    async fn execute_run_code_inner(
+        &self,
+        exec: ToolExecution,
+        standing_mode: Option<SandboxMode>,
     ) -> ToolExecutionResult {
         let Some(code) = exec.arguments.get("code").and_then(|v| v.as_str()) else {
             return ToolExecutionResult::err_text(exec.call_id, "run_code requires `code` string");
@@ -1018,7 +1096,7 @@ impl PtcToolExecutor {
                 .ctx
                 .get::<SessionStore>()
                 .and_then(|store| store.get(&exec.session_id));
-            let standing = policy.resolve(session.as_deref(), None);
+            let standing = standing_mode.unwrap_or_else(|| policy.resolve(session.as_deref(), None).mode);
             let mode = match (
                 exec.arguments
                     .get("sandbox_permissions")
@@ -1034,7 +1112,7 @@ impl PtcToolExecutor {
                                 "SANDBOX_ESCALATION_INVALID_ARGUMENT",
                                 format!(
                                     "sandbox escalation to \"{raw}\" is not strictly wider than this call's current \"{}\" mode",
-                                    standing.mode.as_str()
+                                    standing.as_str()
                                 ),
                             );
                         }
@@ -1044,7 +1122,7 @@ impl PtcToolExecutor {
                         &exec,
                         requested,
                         justification,
-                        standing.mode,
+                        standing,
                     )
                     .await
                     {
@@ -1058,7 +1136,7 @@ impl PtcToolExecutor {
                         }
                     }
                 }
-                _ => standing.mode,
+                _ => standing,
             };
             Some(PtcSandbox {
                 mode: mode.as_str().into(),

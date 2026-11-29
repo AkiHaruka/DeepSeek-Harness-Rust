@@ -1,19 +1,315 @@
 //! Submission-ordered staged scheduler for PTC nested tool calls.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use dsh_cordis::Context;
+use dsh_cordis::{Context, Disposer, EventOptions};
 use dsh_llm::{ContentBlock, extract_text_content};
-use dsh_session::{Session, SessionEventData};
+use dsh_sandbox::SandboxMode;
+use dsh_session::{Session, SessionEventData, SessionEventNotification};
 use dsh_tools::{
     PreparedTool, ToolExecution, ToolExecutionMode, ToolExecutionResult, ToolsService,
 };
+use dsh_util::SessionId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// Session-scoped PTC call admission and reset coordination, corresponding to upstream `ptc-calls.ts`.
+pub struct PtcCalls {
+    state: Arc<CallsState>,
+    _event_listener: Disposer,
+}
+
+struct CallsState {
+    calls: Mutex<HashMap<SessionId, Vec<Arc<TrackedCall>>>>,
+    resets: Mutex<HashMap<SessionId, Arc<TrackedReset>>>,
+    disposed: AtomicBool,
+}
+
+struct TrackedCall {
+    mode: Option<SandboxMode>,
+    cancel: CancellationToken,
+    done: watch::Receiver<bool>,
+}
+
+struct TrackedReset {
+    settled: AtomicBool,
+    result: watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl PtcCalls {
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let state = Arc::new(CallsState {
+            calls: Mutex::new(HashMap::new()),
+            resets: Mutex::new(HashMap::new()),
+            disposed: AtomicBool::new(false),
+        });
+        let event_state = Arc::clone(&state);
+        let listener = ctx.event_bus().on_emit(
+            "session/event",
+            None,
+            EventOptions { global: true, ..EventOptions::default() },
+            move |notification: &SessionEventNotification| {
+                let SessionEventData::SandboxMode { mode, .. } = &notification.event.payload else { return };
+                let Ok(mode) = SandboxMode::parse_str(mode) else { return };
+                if let Some(calls) = event_state.calls.lock().get(notification.session.id()) {
+                    for call in calls {
+                        if call.mode.is_some_and(|call_mode| call_mode != mode) { call.cancel.cancel(); }
+                    }
+                }
+            },
+        );
+        ctx.fiber().add_disposer(listener.clone());
+        let calls = Arc::new(Self { state, _event_listener: listener });
+        let disposal_state = Arc::clone(&calls.state);
+        ctx.fiber().add_disposer(Disposer::new(move || {
+            let state = Arc::clone(&disposal_state);
+            tokio::spawn(async move { CallsState::dispose(state).await });
+        }));
+        calls
+    }
+
+    pub async fn run<T, F, Fut>(
+        &self,
+        session_id: SessionId,
+        parent_cancel: CancellationToken,
+        mode: impl FnOnce() -> Option<SandboxMode>,
+        run: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(CancellationToken, Option<SandboxMode>) -> Fut,
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let mut mode = Some(mode);
+        let (call, combined, mode) = loop {
+            let (reset, pending, ready) = {
+                let resets = self.state.resets.lock();
+                if let Some(reset) = resets.get(&session_id).cloned() {
+                    (Some(reset), Vec::new(), None)
+                } else {
+                    let mut calls = self.state.calls.lock();
+                    let pending = calls.get(&session_id).cloned().unwrap_or_default()
+                        .into_iter().filter(|call| call.cancel.is_cancelled()).collect::<Vec<_>>();
+                    if !pending.is_empty() {
+                        (None, pending, None)
+                    } else {
+                        if parent_cancel.is_cancelled() { return Err("PTC call aborted".into()); }
+                        if self.state.disposed.load(Ordering::Acquire) { return Err("PTC tool executor disposed".into()); }
+                        let controller = CancellationToken::new();
+                        let combined = controller.child_token();
+                        let (done_tx, done) = watch::channel(false);
+                        let snapshot = mode.take().expect("mode is resolved once")();
+                        let call = Arc::new(TrackedCall { mode: snapshot, cancel: controller, done });
+                        calls.entry(session_id.clone()).or_default().push(Arc::clone(&call));
+                        (None, Vec::new(), Some((call, combined, snapshot, done_tx)))
+                    }
+                }
+            };
+            if let Some(reset) = reset {
+                if let Err(error) = wait_reset(&reset).await {
+                    return Err(format!("Program environment unavailable: {error}. Ask the host to reset it before running more code."));
+                }
+                continue;
+            }
+            if !pending.is_empty() {
+                for call in pending { wait_call(&call).await; }
+                continue;
+            }
+            let (call, combined, snapshot, done_tx) = ready.expect("admission is ready when no work is pending");
+            let caller_watch = parent_cancel.clone();
+            let controller_watch = call.cancel.clone();
+            let bridge = tokio::spawn(async move {
+                tokio::select! {
+                    _ = caller_watch.cancelled() => controller_watch.cancel(),
+                    _ = controller_watch.cancelled() => {},
+                }
+            });
+            break (call, combined, (snapshot, bridge, done_tx));
+        };
+        let (mode, bridge, done_tx) = mode;
+        let result = run(combined, mode).await;
+        bridge.abort();
+        let mut calls = self.state.calls.lock();
+        if let Some(session_calls) = calls.get_mut(&session_id) {
+            session_calls.retain(|current| !Arc::ptr_eq(current, &call));
+            if session_calls.is_empty() { calls.remove(&session_id); }
+        }
+        let _ = done_tx.send(true);
+        result
+    }
+
+    pub async fn reset<F, Fut>(
+        &self,
+        session_id: SessionId,
+        release: F,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        if self.state.disposed.load(Ordering::Acquire) { return Err("PTC tool executor disposed".into()); }
+        let reset = {
+            let mut resets = self.state.resets.lock();
+            if let Some(previous) = resets.get(&session_id)
+                && !previous.settled.load(Ordering::Acquire) {
+                Arc::clone(previous)
+            } else {
+                let (result_tx, result) = watch::channel(None);
+                let reset = Arc::new(TrackedReset { settled: AtomicBool::new(false), result });
+                resets.insert(session_id.clone(), Arc::clone(&reset));
+                let calls = self.state.calls.lock().get(&session_id).cloned().unwrap_or_default();
+                for call in &calls { call.cancel.cancel(); }
+                let release_future = release();
+                let drain_future = async move { for call in calls { wait_call(&call).await; } Ok::<(), String>(()) };
+                let reset_clone = Arc::clone(&reset);
+                let resets_state = Arc::clone(&self.state);
+                let task_session = session_id.clone();
+                tokio::spawn(async move {
+                    let (released, drained) = tokio::join!(release_future, drain_future);
+                    let result = released.and(drained).map(|()| notify());
+                    reset_clone.settled.store(true, Ordering::Release);
+                    if result.is_ok() { resets_state.resets.lock().remove(&task_session); }
+                    let _ = result_tx.send(Some(result));
+                });
+                reset
+            }
+        };
+        wait_reset(&reset).await
+    }
+}
+
+impl CallsState {
+    async fn dispose(state: Arc<Self>) {
+        state.disposed.store(true, Ordering::Release);
+        let calls = state.calls.lock().values().flatten().cloned().collect::<Vec<_>>();
+        for call in &calls { call.cancel.cancel(); }
+        let resets = state.resets.lock().values().cloned().collect::<Vec<_>>();
+        for call in calls { wait_call(&call).await; }
+        for reset in resets { let _ = wait_reset(&reset).await; }
+    }
+}
+
+async fn wait_call(call: &TrackedCall) {
+    let mut done = call.done.clone();
+    while !*done.borrow() { if done.changed().await.is_err() { break; } }
+}
+
+async fn wait_reset(reset: &TrackedReset) -> Result<(), String> {
+    let mut result = reset.result.clone();
+    loop {
+        if let Some(result) = result.borrow().clone() { return result; }
+        if result.changed().await.is_err() { return Err("PTC reset task stopped".into()); }
+    }
+}
+
+#[cfg(test)]
+mod ptc_calls_tests {
+    use super::*;
+    use dsh_session::{SessionStore, SessionHeaderMeta};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn concurrent_resets_share_release_and_result() {
+        let ctx = Context::root();
+        let calls = PtcCalls::new(&ctx);
+        let release_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let count = Arc::clone(&release_count);
+        let first_calls = Arc::clone(&calls);
+        let first = tokio::spawn(async move {
+            first_calls.reset(SessionId::new("shared-reset"), move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = release_rx.await;
+                Ok(())
+            }, || {}).await
+        });
+        tokio::task::yield_now().await;
+        let second_calls = Arc::clone(&calls);
+        let second = tokio::spawn(async move {
+            second_calls.reset(SessionId::new("shared-reset"), || async { Ok(()) }, || {}).await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(release_count.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert_eq!(second.await.unwrap(), Ok(()));
+        assert_eq!(release_count.load(Ordering::SeqCst), 1);
+        ctx.dispose();
+    }
+
+    #[tokio::test]
+    async fn mode_change_cancels_defined_snapshot_but_not_undefined_snapshot() {
+        let ctx = Context::root();
+        let store = SessionStore::new(ctx.clone());
+        let session = store.create(SessionId::new("mode-change"), SessionHeaderMeta::default()).unwrap();
+        let calls = PtcCalls::new(&ctx);
+        let defined_calls = Arc::clone(&calls);
+        let defined_id = session.id().clone();
+        let defined = tokio::spawn(async move {
+            defined_calls.run(defined_id, CancellationToken::new(), || Some(SandboxMode::ReadOnly), |cancel, _| async move {
+                cancel.cancelled().await;
+                Err::<(), _>("cancelled".into())
+            }).await
+        });
+        let undefined_calls = Arc::clone(&calls);
+        let undefined_id = session.id().clone();
+        let undefined = tokio::spawn(async move {
+            undefined_calls.run(undefined_id, CancellationToken::new(), || None, |cancel, _| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                Ok::<_, String>(cancel.is_cancelled())
+            }).await
+        });
+        tokio::task::yield_now().await;
+        session.append(SessionEventData::SandboxMode { mode: "workspace-write".into(), source: None }, None, None).unwrap();
+        assert_eq!(defined.await.unwrap(), Err("cancelled".into()));
+        assert_eq!(undefined.await.unwrap(), Ok(false));
+        ctx.dispose();
+    }
+
+    #[tokio::test]
+    async fn failed_reset_blocks_calls_until_a_later_reset_succeeds() {
+        let ctx = Context::root();
+        let calls = PtcCalls::new(&ctx);
+        assert_eq!(calls.reset(SessionId::new("retry-reset"), || async { Err("release broke".into()) }, || {}).await, Err("release broke".into()));
+        let unavailable = calls.run(SessionId::new("retry-reset"), CancellationToken::new(), || None, |_, _| async { Ok::<_, String>(()) }).await.unwrap_err();
+        assert_eq!(unavailable, "Program environment unavailable: release broke. Ask the host to reset it before running more code.");
+        calls.reset(SessionId::new("retry-reset"), || async { Ok(()) }, || {}).await.unwrap();
+        assert_eq!(calls.run(SessionId::new("retry-reset"), CancellationToken::new(), || None, |_, _| async { Ok::<_, String>("ready") }).await.unwrap(), "ready");
+        ctx.dispose();
+    }
+
+    #[tokio::test]
+    async fn dispose_waits_for_in_flight_call_to_settle() {
+        let ctx = Context::root();
+        let calls = PtcCalls::new(&ctx);
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel::<()>();
+        let running_calls = Arc::clone(&calls);
+        let running = tokio::spawn(async move {
+            running_calls.run(SessionId::new("dispose-wait"), CancellationToken::new(), || None, move |_, _| async move {
+                let _ = started_tx.send(());
+                let _ = finish_rx.await;
+                Ok::<_, String>(())
+            }).await
+        });
+        started_rx.await.unwrap();
+        let disposal = tokio::spawn(CallsState::dispose(Arc::clone(&calls.state)));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), async {
+            while !disposal.is_finished() { tokio::task::yield_now().await; }
+        }).await.is_err());
+        finish_tx.send(()).unwrap();
+        assert_eq!(running.await.unwrap(), Ok(()));
+        disposal.await.unwrap();
+        ctx.dispose();
+    }
+}
 
 pub struct StartLog {
     pub session: Arc<Session>,
