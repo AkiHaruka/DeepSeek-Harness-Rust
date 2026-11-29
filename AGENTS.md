@@ -92,7 +92,18 @@ These are enforced in code today; changing them is an upstream-alignment regress
 
 These surfaces now have Rust implementations and focused contract tests; keep their consumer-smoke evidence with the code.
 
-- **DeepSeek Files API**: upload/list/retrieve/delete, durable formatVersion 3 upload index, shared in-flight uploads, stale-id single retry, quota cleanup, and inline base64 fallback. The upload index is accepted by the upstream JS consumer; no live DeepSeek service call was made.
+- **DeepSeek Files API**: upload/list/retrieve/delete, durable formatVersion 3 upload index, shared in-flight uploads, stale-id single retry, quota cleanup, and inline base64 fallback. The upload index is accepted by the upstream JS consumer.
+- **Live provider calls**: the port itself has talked to real services from this tree. `--profile headless` against `deepseek-official` with `DEEPSEEK_API_KEY` returned `pong`; a profile override pointing at the opencode gateway (`opencode-go-1`, `api: openai-responses`, `x-opencode-session` header) with `hy4-flash-free` also returned `pong` through the Responses-API stream. Both runs wrote durable `session.v4.jsonl.zstd` logs. Reuse the recipe below instead of re-deriving it:
+
+  ```powershell
+  $env:DSH_HOME = (Resolve-Path 'target/e2e-home').Path   # never the operator's real ~/.dsh
+  $env:OPENCODE_GO_1_API_KEY = (Get-Content "$env:USERPROFILE\.dsh\.credentials.yaml" |
+    Where-Object { $_ -match '^\s{2}OPENCODE_GO_1_API_KEY:\s*(\S+)' } |
+    ForEach-Object { $Matches[1] } | Select-Object -First 1)
+  cargo run --offline -q -p dsh-cli -- --profile headless "Reply with exactly: pong"
+  ```
+
+  A live run needs an isolated `DSH_HOME` plus `profiles/headless/cordis.patch.yml` overriding `llm-pi-ai` (`providers.<route>`) and `agent-default-model`. Keys are read at run time from the operator's credential document or the environment; they are never committed, logged, or copied into a fixture.
 - **Durable LLM retry**: `llm/retry` and `llm/retry-started` are Session v4 events with an `llmRetry` projection, cancellable waits, Normal/Always policy, provider delay cap, and replay coverage.
 - **Settings live-apply**: `ConfigEditor` owns per-entry live handlers with token-safe disposal and rollback; SettingsForms exposes only namespaces with a real owner. Preset, permission, and DeepSeek adapter reloads are wired.
 - **Agent Teams visibility**: `ToolsService::register_when` and `schemas_for_session` drive per-session tool schemas; agent-loop and prompt assembly use the scoped list, while execution still denies disabled teams.
@@ -105,13 +116,50 @@ The current tree is intentionally not a complete port. Keep these gaps visible; 
 
 - **Standard JS dynamic plugins**: `cordis-host-runner`/`cordis-inspect` implement the Host wire, guards, inject/effect/event/timer, the full generated catalog, a native Schemastery Config projector, status/tree/packageDir, real service adapters, Agent steering, AbortSignal cancellation, and starting-in-flight deduplication. Status and inspect reason unions are pinned to the upstream `types.ts`, and data services answer a read-only `value/get/has/keys/list` view. Upstream runs plugins inside a real Cordis `Context`, so its service surface is unbounded; this host deliberately exposes a fixed adapter set, and the browser-only client half cannot be driven from Node.
 - **PTC evidence limit**: schema and result surfaces — including the function-body flavor text, the `tools:sdk` section, and the `ToolCallError` projection — match the declared baseline source. The installed desktop build predates that text, so this surface is source-derived rather than diffed against the installed binary; see report 07.
-- **Live provider e2e**: Files API and live-apply tests use isolated mock servers and temporary state. A real DeepSeek service call has not been run.
+- **Live provider coverage**: chat completions on `deepseek-official` and the opencode `openai-responses` route are exercised end to end. Files API upload/list/retrieve/delete, settings live-apply, and streaming edge cases (mid-stream abort, provider retry-after) still run only against isolated mock servers; a live pass over those paths has not been recorded.
 - **Credentials codec limits**: writes split the document with a libyaml span scanner, so comments, formatting, and unknown top-level keys survive. Reads re-read the file per call, which makes external edits visible immediately; a watcher-driven snapshot cache is deliberately not ported.
 - **Repository formatting**: `cargo fmt --check` remains non-gating because the checked-in tree predates the current rustfmt output.
 
 Model-visible strings and durable shapes that live in Rust are pinned to the upstream sources with `include_str!` contract tests: shell exit/signal markers against the upstream parser regex, the read envelope against the upstream renderer and parser, the skill envelope, the PTC flavor text, the Cordis status/inspect/outcome unions, the `KNOWN_SESSION_EVENT_TYPES` set, the surface-eligible type set, the compaction directive and checkpoint preamble, the released JSONL header key set, and the durable `plugin:` record prefixes. A reworded upstream string or renamed durable key fails these tests instead of drifting silently.
 
 See [06 模型输入输出分布对齐复审](docs/migration-review/06-model-facing-parity-audit.md) for evidence, verification results, and the implementation order.
+
+## Alignment Work Prompt
+
+Paste this to start each alignment phase. It keeps the port a translation, not a rewrite.
+
+```text
+在 dsh-rs 继续 DeepSeek Harness 的跨语言重构。规则：
+
+1. 目标形态：翻译式移植。文件/目录、模块边界、导出名、类型名、函数名、常量名与
+   ../deepseek-harness/packages/<子系统>/<包>/src/ 保持一一对应；Rust 侧路径为
+   packages/<子系统>/<包>/src/<同名模块>.rs。允许写 idiomatic Rust，但不许重新设计
+   分层、合并/拆分模块、改名或“顺手重构”。跨语言无法直译处（GC、动态类型、Promise、
+   Proxy、V8 内建）先查 ../opencode-rune 的写法，再在代码注释里写明差异原因。
+
+2. 一轮只推进一个上游包或一个明确的面（例如某个 wire 事件、某个 renderer、某个
+   provider 分支）。开始前先读上游对应文件，逐项列出：模型可见字符串、JSON/YAML
+   字段名与顺序、错误码、默认值、阈值、边界条件、生命周期顺序、重试/退避、落盘事件。
+
+3. 每项必须给三种证据，缺一即标注“部分对齐”：
+   a) 源码对照：指到上游文件与行，说明 Rust 对应位置；
+   b) keyless 契约测试：能用 include_str! 钉住上游文本/枚举/键集就钉，禁止联网；
+   c) 真实消费者冒烟：优先用已安装的 @deepseek-ai/* 包在 Node 里跑我们产出的 JSON/
+      YAML；能跑真实服务时用隔离 DSH_HOME + 运行期读取的 key（见上文 live recipe）。
+
+4. 禁止派发子 agent，由主 agent 自己实现并验证。
+
+5. 门禁全绿才提交：cargo test --offline --workspace、
+   cargo clippy --offline --workspace --all-targets -- -D warnings、
+   cargo test --offline --workspace --doc；平台相关改动另跑 WSL 那组。
+   一个阶段一个 commit，提交信息写清对齐了哪个上游文件。
+
+6. 发现“Rust 能跑但上游会拒绝”的跨宿主不兼容（凭证文档、session JSONL、patch 文件、
+   wire JSON），视为 bug 立即修，并补一条回归测试。
+
+7. 收尾时更新 AGENTS.md：Implemented Alignment 写证据，Known Limitations 如实保留
+   没做到的项。
+```
 
 ## Conventions
 
