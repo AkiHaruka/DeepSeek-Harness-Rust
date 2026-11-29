@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +18,8 @@ pub struct McpRemoteTool {
     pub description: Option<String>,
     #[serde(default, alias = "input_schema")]
     pub input_schema: Option<Value>,
+    #[serde(default, alias = "output_schema")]
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,10 +60,13 @@ enum TransportInner {
 
 pub struct McpClient {
     next_id: AtomicU64,
+    closed_notified: AtomicBool,
     inner: TransportInner,
     tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     server_name: String,
     instructions: Mutex<Option<String>>,
+    protocol_version: Mutex<Option<String>>,
+    cancelled: watch::Sender<bool>,
 }
 
 impl McpClient {
@@ -141,8 +146,10 @@ impl McpClient {
             }
         });
 
+        let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
+            closed_notified: AtomicBool::new(false),
             inner: TransportInner::Stdio {
                 stdin: Mutex::new(stdin),
                 pending,
@@ -151,6 +158,8 @@ impl McpClient {
             tools_changed_tx,
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
+            protocol_version: Mutex::new(None),
+            cancelled,
         };
         client.initialize().await?;
         Ok(client)
@@ -166,8 +175,10 @@ impl McpClient {
         headers: HashMap<String, String>,
         tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     ) -> anyhow::Result<Self> {
+        let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
+            closed_notified: AtomicBool::new(false),
             inner: TransportInner::Http {
                 url: url.to_string(),
                 headers,
@@ -177,6 +188,8 @@ impl McpClient {
             tools_changed_tx,
             server_name: server_name.to_string(),
             instructions: Mutex::new(None),
+            protocol_version: Mutex::new(None),
+            cancelled,
         };
         client.initialize().await?;
         Ok(client)
@@ -203,12 +216,25 @@ impl McpClient {
             .filter(|text| !text.is_empty())
             .map(ToString::to_string);
         *self.instructions.lock().await = instructions;
+        let protocol_version = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        *self.protocol_version.lock().await = Some(protocol_version.clone());
+        if protocol_version != "2024-11-05" {
+            tracing::warn!(server = %self.server_name, client_protocol_version = "2024-11-05", server_protocol_version = %protocol_version, "MCP server negotiated a different protocol version");
+        }
         let _ = self.notify("notifications/initialized", json!({})).await;
         Ok(())
     }
 
     pub async fn instructions(&self) -> String {
         self.instructions.lock().await.clone().unwrap_or_default()
+    }
+
+    pub async fn protocol_version(&self) -> Option<String> {
+        self.protocol_version.lock().await.clone()
     }
 
     pub async fn list_tools(&self) -> anyhow::Result<Vec<McpRemoteTool>> {
@@ -240,14 +266,22 @@ impl McpClient {
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        self.request(
+        let result = self.request(
             "tools/call",
             json!({
                 "name": name,
                 "arguments": arguments,
             }),
         )
-        .await
+        .await;
+        if result.as_ref().is_err_and(|error| error.to_string() == "MCP stdio transport closed")
+            && !self.closed_notified.swap(true, Ordering::AcqRel)
+            && let Some(tx) = &self.tools_changed_tx
+            && !self.server_name.is_empty()
+        {
+            let _ = tx.send(self.server_name.clone());
+        }
+        result
     }
 
     pub async fn list_resources(
@@ -300,11 +334,17 @@ impl McpClient {
         self.request("resources/read", json!({ "uri": uri })).await
     }
 
-    pub async fn close(&self) {
-        if let TransportInner::Stdio { child, .. } = &self.inner {
+    pub async fn close(&self) -> bool {
+        let _ = self.cancelled.send(true);
+        if let TransportInner::Stdio { child, pending, .. } = &self.inner {
+            pending.lock().await.clear();
             let mut guard = child.lock().await;
-            let _ = guard.kill().await;
+            if guard.try_wait().ok().flatten().is_none() && guard.start_kill().is_err() {
+                return guard.wait().await.is_ok();
+            }
+            return guard.wait().await.is_ok();
         }
+        true
     }
 
     async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
@@ -344,6 +384,18 @@ impl McpClient {
     }
 
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let mut cancelled = self.cancelled.subscribe();
+        tokio::select! {
+            biased;
+            changed = cancelled.changed() => {
+                let _ = changed;
+                anyhow::bail!("MCP connection generation cancelled");
+            }
+            result = self.request_inner(method, params) => result,
+        }
+    }
+
+    async fn request_inner(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
