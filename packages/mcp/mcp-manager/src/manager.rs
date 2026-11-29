@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
-use dsh_llm::ToolSchema;
+use dsh_llm::{ContentBlock, ToolSchema};
 use dsh_system_prompt::{
     PromptSectionProvider, SystemPromptService, compare_names, section_orders,
 };
@@ -771,7 +771,15 @@ struct McpProxyTool {
 impl ToolDefinition for McpProxyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
-            output: None,
+            output: Some(json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "array", "items": {} },
+                    "structuredContent": {}
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            })),
             defer_loading: None,
             name: self.registered_name.clone(),
             description: self.description.clone(),
@@ -787,22 +795,112 @@ impl ToolDefinition for McpProxyTool {
                 .await
             {
                 Ok(res) => {
-                    let is_error = res
-                        .get("isError")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let text =
-                        serde_json::to_string_pretty(&res).unwrap_or_else(|_| res.to_string());
-                    if is_error {
-                        ToolExecutionResult::err_text(exec.call_id.clone(), text)
-                    } else {
-                        ToolExecutionResult::ok_text(exec.call_id.clone(), text)
+                    let is_error = mcp_result_is_error(&res);
+                    let content = project_mcp_content(res.get("content"), &self.remote_name);
+                    ToolExecutionResult {
+                        call_id: exec.call_id.clone(),
+                        content,
+                        is_error,
+                        meta: Some(res),
                     }
                 }
                 Err(err) => ToolExecutionResult::err_text(exec.call_id.clone(), err.to_string()),
             }
         })
     }
+}
+
+fn project_mcp_content(content: Option<&Value>, tool_name: &str) -> Vec<ContentBlock> {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return vec![ContentBlock::Text {
+            text: format!("({tool_name} returned no model-visible content)"),
+        }];
+    };
+
+    let mut projected = Vec::new();
+    let mut text_run = Vec::new();
+    for block in blocks {
+        let Some(object) = block.as_object() else {
+            text_run.push("[unsupported MCP content block: expected an object]".to_string());
+            continue;
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = object.get("text").and_then(Value::as_str) {
+                    text_run.push(text.to_string());
+                }
+            }
+            Some("image") => {
+                flush_mcp_text_run(&mut projected, &mut text_run);
+                let media_type = object
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown media type");
+                projected.push(ContentBlock::Text {
+                    text: image_unavailable_diagnostic(
+                        media_type,
+                        "this result was not admitted to durable model context",
+                    ),
+                });
+            }
+            Some("resource_link") => {
+                let name = object.get("name").and_then(Value::as_str);
+                let uri = object.get("uri").and_then(Value::as_str);
+                let text = match (name, uri) {
+                    (Some(name), Some(uri)) => format!("Resource link: {name} ({uri})"),
+                    _ => "[resource link unavailable: the MCP block is missing its name or URI]"
+                        .to_string(),
+                };
+                text_run.push(text);
+            }
+            Some("audio") => {
+                let media_type = object
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown media type");
+                text_run.push(format!("[audio result unsupported: {media_type}; raw audio data remains available to programmatic callers]"));
+            }
+            Some("resource") => text_run.push(
+                "[embedded resource unsupported; raw resource data remains available to programmatic callers]".to_string(),
+            ),
+            _ => {
+                let kind = match object.get("type") {
+                    None => "undefined".to_string(),
+                    Some(Value::String(kind)) => kind.clone(),
+                    Some(value) => value.to_string(),
+                };
+                text_run.push(
+                    "[unsupported MCP content type: {type}]".replace("{type}", &kind),
+                );
+            }
+        }
+    }
+    flush_mcp_text_run(&mut projected, &mut text_run);
+    if projected.is_empty() {
+        vec![ContentBlock::Text {
+            text: format!("({tool_name} returned no model-visible content)"),
+        }]
+    } else {
+        projected
+    }
+}
+
+fn flush_mcp_text_run(projected: &mut Vec<ContentBlock>, text_run: &mut Vec<String>) {
+    if !text_run.is_empty() {
+        projected.push(ContentBlock::Text {
+            text: std::mem::take(text_run).join("\n"),
+        });
+    }
+}
+
+fn image_unavailable_diagnostic(media_type: &str, reason: &str) -> String {
+    "[image unavailable: {mediaType}; {reason}; raw image data remains available to programmatic callers]"
+        .replace("{mediaType}", media_type)
+        .replace("{reason}", reason)
+}
+
+fn mcp_result_is_error(result: &Value) -> bool {
+    result.get("isError").and_then(Value::as_bool) == Some(true)
 }
 
 pub struct McpLoadToolsTool {
@@ -1031,7 +1129,12 @@ impl ToolDefinition for ReadMcpResourceTool {
 
 #[cfg(test)]
 mod manager_tests {
-    use super::{McpRemoteTool, public_tool_name, remote_tool_infos};
+    use super::{
+        McpRemoteTool, mcp_result_is_error, project_mcp_content, public_tool_name,
+        remote_tool_infos,
+    };
+    use dsh_llm::ContentBlock;
+    use serde_json::json;
 
     fn remote_tool(name: &str) -> McpRemoteTool {
         McpRemoteTool {
@@ -1080,5 +1183,44 @@ mod manager_tests {
             error.to_string(),
             "mcp-client(server): server listed tool \"duplicate\" more than once — invalid tool list"
         );
+    }
+
+    #[test]
+    fn mcp_content_projection_preserves_order_and_reports_unsupported_blocks() {
+        let content = json!([
+            { "type": "text", "text": "first" },
+            { "type": "text", "text": "second" },
+            7,
+            { "type": "image", "mimeType": "image/png", "data": "raw" },
+            { "type": "resource_link" },
+            { "type": "future-block" },
+            { "text": "missing type" }
+        ]);
+
+        let projected = project_mcp_content(Some(&content), "example");
+        assert_eq!(
+            projected,
+            vec![
+                ContentBlock::Text {
+                    text: "first\nsecond\n[unsupported MCP content block: expected an object]"
+                        .to_string()
+                },
+                ContentBlock::Text {
+                    text: "[image unavailable: image/png; this result was not admitted to durable model context; raw image data remains available to programmatic callers]".to_string()
+                },
+                ContentBlock::Text {
+                    text: "[resource link unavailable: the MCP block is missing its name or URI]\n[unsupported MCP content type: future-block]\n[unsupported MCP content type: undefined]".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_is_error_requires_boolean_true() {
+        assert!(mcp_result_is_error(&json!({ "isError": true })));
+        assert!(!mcp_result_is_error(&json!({ "isError": false })));
+        assert!(!mcp_result_is_error(&json!({ "isError": 1 })));
+        assert!(!mcp_result_is_error(&json!({ "isError": "true" })));
+        assert!(!mcp_result_is_error(&json!({})));
     }
 }
