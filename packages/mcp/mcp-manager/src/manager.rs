@@ -675,7 +675,8 @@ fn public_tool_name(server_name: &str, raw_name: &str) -> String {
     }
 
     let hash = format!("{:x}", Sha256::digest(format!("{server_name}\0{raw_name}")));
-    let prefix = normalized.get(..51).unwrap_or(&normalized);
+    let prefix: Vec<u16> = normalized.encode_utf16().take(51).collect();
+    let prefix = String::from_utf16_lossy(&prefix);
     format!("{prefix}_{}", &hash[..12])
 }
 
@@ -1057,6 +1058,17 @@ mod manager_tests {
 
         let other_identity = public_tool_name("server", "a?b/c");
         assert_ne!(invalid, other_identity);
+    }
+
+    #[test]
+    fn public_tool_name_truncates_long_multibyte_names_without_panicking() {
+        let long_raw_name = format!("{}{}", "\u{754c}\u{1F642}".repeat(40), "tail");
+        let truncated = public_tool_name("server", &long_raw_name);
+
+        assert!(truncated.chars().count() <= 64);
+        let suffix = truncated.rsplit('_').next().unwrap();
+        assert_eq!(suffix.len(), 12);
+        assert!(suffix.chars().all(|character| character.is_ascii_hexdigit()));
     }
 
     #[test]
