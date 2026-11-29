@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub struct McpRemoteTool {
     pub description: Option<String>,
     #[serde(default, alias = "input_schema")]
     pub input_schema: Option<Value>,
+    #[serde(default, alias = "output_schema")]
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,7 @@ enum TransportInner {
 
 pub struct McpClient {
     next_id: AtomicU64,
+    closed_notified: AtomicBool,
     inner: TransportInner,
     tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
     server_name: String,
@@ -146,6 +149,7 @@ impl McpClient {
         let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
+            closed_notified: AtomicBool::new(false),
             inner: TransportInner::Stdio {
                 stdin: Mutex::new(stdin),
                 pending,
@@ -174,6 +178,7 @@ impl McpClient {
         let (cancelled, _) = watch::channel(false);
         let client = Self {
             next_id: AtomicU64::new(1),
+            closed_notified: AtomicBool::new(false),
             inner: TransportInner::Http {
                 url: url.to_string(),
                 headers,
@@ -261,14 +266,22 @@ impl McpClient {
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        self.request(
+        let result = self.request(
             "tools/call",
             json!({
                 "name": name,
                 "arguments": arguments,
             }),
         )
-        .await
+        .await;
+        if result.as_ref().is_err_and(|error| error.to_string() == "MCP stdio transport closed")
+            && !self.closed_notified.swap(true, Ordering::AcqRel)
+            && let Some(tx) = &self.tools_changed_tx
+            && !self.server_name.is_empty()
+        {
+            let _ = tx.send(self.server_name.clone());
+        }
+        result
     }
 
     pub async fn list_resources(

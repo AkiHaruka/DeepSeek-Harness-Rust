@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::transport::{McpClient, McpRemoteTool};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     #[serde(default)]
@@ -34,6 +34,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub load_mode: Option<String>,
     #[serde(default)]
+    pub tool_loading: Option<String>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default = "default_tool_call_timeout_ms")]
     pub tool_call_timeout_ms: u64,
@@ -43,12 +45,61 @@ pub struct McpServerConfig {
     pub close_timeout_ms: u64,
     #[serde(default)]
     pub fail_on_startup_error: bool,
+    #[serde(default = "default_max_instruction_bytes")]
+    pub max_instruction_bytes: usize,
+    #[serde(default = "default_catalog_description_max_length")]
+    pub catalog_description_max_length: usize,
     #[serde(default)]
     pub reconnect: McpReconnectConfig,
 }
 
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: None,
+            url: None,
+            headers: HashMap::new(),
+            load_mode: None,
+            tool_loading: None,
+            enabled: None,
+            tool_call_timeout_ms: default_tool_call_timeout_ms(),
+            startup_timeout_ms: None,
+            close_timeout_ms: default_close_timeout_ms(),
+            fail_on_startup_error: false,
+            max_instruction_bytes: default_max_instruction_bytes(),
+            catalog_description_max_length: default_catalog_description_max_length(),
+            reconnect: McpReconnectConfig::default(),
+        }
+    }
+}
+
 fn default_tool_call_timeout_ms() -> u64 { 60_000 }
 fn default_close_timeout_ms() -> u64 { 5_000 }
+fn default_max_instruction_bytes() -> usize { 32_768 }
+fn default_catalog_description_max_length() -> usize { 160 }
+
+fn reconnect_delay(initial_delay_ms: u64, max_delay_ms: u64, failed_attempts: usize) -> u64 {
+    let exponent = u32::try_from(failed_attempts.saturating_sub(1)).unwrap_or(u32::MAX);
+    initial_delay_ms
+        .saturating_mul(1u64.checked_shl(exponent).unwrap_or(u64::MAX))
+        .min(max_delay_ms)
+}
+
+fn next_failed_attempt_count(
+    failed_attempts: usize,
+    connected_for: Option<std::time::Duration>,
+    stable_duration: std::time::Duration,
+) -> usize {
+    let failed_attempts = if connected_for.is_some_and(|duration| duration >= stable_duration) {
+        0
+    } else {
+        failed_attempts
+    };
+    failed_attempts.saturating_add(1)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,9 +131,10 @@ impl McpServerConfig {
     }
 
     pub fn is_on_demand(&self) -> bool {
-        self.load_mode
+        self.tool_loading
             .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("on-demand"))
+            .or(self.load_mode.as_deref())
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("on-demand"))
     }
 
     pub fn transport_kind(&self) -> &'static str {
@@ -295,7 +347,7 @@ impl McpManagerService {
         let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
             instructions: attributed_instructions(name, &raw_instructions),
             catalog: if cfg.is_on_demand() {
-                render_tool_catalog(name, &infos)
+                render_tool_catalog(name, &infos, cfg.catalog_description_max_length)
             } else {
                 String::new()
             },
@@ -373,6 +425,87 @@ impl McpManagerService {
         name: &str,
         reconnect: bool,
     ) -> anyhow::Result<Vec<McpToolInfo>> {
+        let mut reconnect = reconnect;
+        loop {
+            match self.load_server_tools_attempt(name, reconnect).await {
+                Ok(infos) => return Ok(infos),
+                Err(error) => {
+                    let (attempt, max_attempts, delay) = {
+                        let mut guard = self.servers.lock().await;
+                        let runtime = guard
+                            .get_mut(name)
+                            .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+                        if runtime.status == "cleanup-incomplete" {
+                            return Err(error);
+                        }
+                        runtime.error = Some(error.to_string());
+                        if !runtime.config.reconnect.enabled {
+                            runtime.status = "error".to_string();
+                            return Err(error);
+                        }
+                        runtime.failed_attempts = next_failed_attempt_count(
+                            runtime.failed_attempts,
+                            runtime.connected_at.map(|connected_at| connected_at.elapsed()),
+                            std::time::Duration::from_millis(
+                                runtime.config.reconnect.max_delay_ms,
+                            ),
+                        );
+                        if runtime.failed_attempts > runtime.config.reconnect.max_attempts {
+                            let timeout = std::time::Duration::from_millis(
+                                runtime.config.close_timeout_ms,
+                            );
+                            if let Some(client) = runtime.client.as_ref() {
+                                let closed = tokio::time::timeout(timeout, client.close())
+                                    .await
+                                    .unwrap_or(false);
+                                if !closed {
+                                    runtime.status = "cleanup-incomplete".to_string();
+                                    runtime.error = Some(
+                                        "MCP connection cleanup was not confirmed".to_string(),
+                                    );
+                                    return Err(anyhow::anyhow!(
+                                        "MCP connection cleanup was not confirmed"
+                                    ));
+                                }
+                            }
+                            runtime.client.take();
+                            for disposer in runtime.disposers.drain(..) {
+                                disposer.dispose();
+                            }
+                            runtime.prompt = Arc::new(RwLock::new(McpPromptSnapshot::default()));
+                            runtime.tools.clear();
+                            runtime.status = "error".to_string();
+                            return Err(error);
+                        }
+                        let attempt = runtime.failed_attempts;
+                        runtime.status = "reconnecting".to_string();
+                        let delay = reconnect_delay(
+                            runtime.config.reconnect.initial_delay_ms,
+                            runtime.config.reconnect.max_delay_ms,
+                            attempt,
+                        );
+                        (attempt, runtime.config.reconnect.max_attempts, delay)
+                    };
+                    tracing::warn!(
+                        server = %name,
+                        attempt,
+                        max_attempts,
+                        delay_ms = delay,
+                        error = %error,
+                        "MCP connection failed; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    reconnect = true;
+                }
+            }
+        }
+    }
+
+    async fn load_server_tools_attempt(
+        &self,
+        name: &str,
+        reconnect: bool,
+    ) -> anyhow::Result<Vec<McpToolInfo>> {
         let (cfg, existing_client, generation) = {
             let mut guard = self.servers.lock().await;
             let rt = guard
@@ -395,12 +528,6 @@ impl McpManagerService {
             match self.connect_client(name, &cfg).await {
                 Ok(client) => (Arc::new(client), true),
                 Err(err) => {
-                    let mut guard = self.servers.lock().await;
-                    if let Some(rt) = guard.get_mut(name) {
-                        rt.status = "error".to_string();
-                        rt.error = Some(err.to_string());
-                        rt.failed_attempts = rt.failed_attempts.saturating_add(1);
-                    }
                     return Err(err);
                 }
             }
@@ -434,7 +561,7 @@ impl McpManagerService {
         }
 
         let mut infos = Vec::new();
-        let mut new_disposers = Vec::new();
+        let mut new_tools = Vec::new();
         for rt_tool in remote_tools {
             let registered_name = public_tool_name(name, &rt_tool.name);
             let input_schema = rt_tool
@@ -453,62 +580,85 @@ impl McpManagerService {
                 remote_name: rt_tool.name,
                 description,
                 input_schema,
+                output_schema: supported_output_schema(rt_tool.output_schema.as_ref()),
                 client: client.clone(),
             });
-            new_disposers.push(self.tools.register(proxy));
+            new_tools.push(proxy);
             infos.push(info);
         }
 
         let raw_instructions = client.instructions().await;
+        let instructions = attributed_instructions(name, &raw_instructions);
+        if instructions.len() > cfg.max_instruction_bytes {
+            if created_client {
+                let _ = client.close().await;
+            }
+            anyhow::bail!(
+                "MCP_INSTRUCTIONS_TOO_LARGE: server instructions exceed maxInstructionBytes ({})",
+                cfg.max_instruction_bytes
+            );
+        }
         let prompt_snapshot = Arc::new(RwLock::new(McpPromptSnapshot {
-            instructions: attributed_instructions(name, &raw_instructions),
+            instructions,
             catalog: if cfg.is_on_demand() {
-                render_tool_catalog(name, &infos)
+                render_tool_catalog(name, &infos, cfg.catalog_description_max_length)
             } else {
                 String::new()
             },
         }));
-        let prompt_disposers =
-            match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
-                Ok(disposers) => disposers,
-                Err(error) => {
-                    for disposer in new_disposers {
-                        disposer.dispose();
-                    }
-                    if created_client {
-                        client.close().await;
-                    }
-                    return Err(error);
-                }
-            };
-        new_disposers.extend(prompt_disposers);
-
         let mut guard = self.servers.lock().await;
         if let Some(rt) = guard.get_mut(name) {
-            let old_client = rt.client.replace(client.clone());
-            if created_client && let Some(old_client) = old_client {
+            if rt.generation != generation {
+                if created_client {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(cfg.close_timeout_ms),
+                        client.close(),
+                    )
+                    .await;
+                }
+                anyhow::bail!("MCP connection generation was superseded");
+            }
+            if created_client && let Some(old_client) = rt.client.as_ref() {
                 let close_timeout = std::time::Duration::from_millis(cfg.close_timeout_ms);
                 let close_confirmed = tokio::time::timeout(close_timeout, old_client.close())
                     .await
                     .unwrap_or(false);
                 if !close_confirmed {
-                    for disposer in new_disposers.drain(..) {
-                        disposer.dispose();
-                    }
                     let _ = tokio::time::timeout(close_timeout, client.close()).await;
                     rt.status = "cleanup-incomplete".to_string();
                     rt.error = Some("MCP connection cleanup was not confirmed".to_string());
                     return Err(anyhow::anyhow!("MCP connection cleanup was not confirmed"));
                 }
             }
+            rt.client.take();
             for d in rt.disposers.drain(..) {
                 d.dispose();
             }
+            let prompt_disposers = match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
+                Ok(disposers) => disposers,
+                Err(error) => {
+                    if created_client {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(cfg.close_timeout_ms),
+                            client.close(),
+                        )
+                        .await;
+                    }
+                    rt.status = "error".to_string();
+                    rt.error = Some(error.to_string());
+                    return Err(error);
+                }
+            };
+            let mut new_disposers = new_tools
+                .into_iter()
+                .map(|tool| self.tools.register(tool))
+                .collect::<Vec<_>>();
+            new_disposers.extend(prompt_disposers);
+            rt.client = Some(client.clone());
             rt.prompt = prompt_snapshot;
             rt.status = "connected".to_string();
             rt.error = None;
             rt.connected_at = Some(std::time::Instant::now());
-            rt.failed_attempts = 0;
             tracing::debug!(server = %name, generation, "MCP connection generation established");
             rt.tools = infos.clone();
             rt.disposers = new_disposers;
@@ -792,7 +942,7 @@ pub(super) fn attributed_instructions(server: &str, raw: &str) -> String {
     }
 }
 
-fn render_tool_catalog(server: &str, tools: &[McpToolInfo]) -> String {
+fn render_tool_catalog(server: &str, tools: &[McpToolInfo], max_description_length: usize) -> String {
     if tools.is_empty() {
         return String::new();
     }
@@ -801,7 +951,7 @@ fn render_tool_catalog(server: &str, tools: &[McpToolInfo]) -> String {
     let lines = tools
         .into_iter()
         .map(|tool| {
-            let summary = catalog_summary(&tool.description);
+            let summary = catalog_summary_with_limit(&tool.description, max_description_length);
             if summary.is_empty() {
                 format!("- {}", tool.name)
             } else {
@@ -815,16 +965,22 @@ fn render_tool_catalog(server: &str, tools: &[McpToolInfo]) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn catalog_summary(description: &str) -> String {
+    catalog_summary_with_limit(description, 160)
+}
+
+fn catalog_summary_with_limit(description: &str, max_length: usize) -> String {
     let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.encode_utf16().count() <= 160 {
+    let max_length = max_length.max(4);
+    if line.encode_utf16().count() <= max_length {
         return line;
     }
     let mut out = String::new();
     let mut units = 0usize;
     for ch in line.chars() {
         let next = units + ch.len_utf16();
-        if next > 157 {
+        if next > max_length - 3 {
             break;
         }
         out.push(ch);
@@ -839,21 +995,14 @@ struct McpProxyTool {
     remote_name: String,
     description: String,
     input_schema: Value,
+    output_schema: Option<Value>,
     client: Arc<McpClient>,
 }
 
 impl ToolDefinition for McpProxyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
-            output: Some(json!({
-                "type": "object",
-                "properties": {
-                    "content": { "type": "array", "items": {} },
-                    "structuredContent": {}
-                },
-                "required": ["content"],
-                "additionalProperties": false
-            })),
+            output: Some(mcp_result_schema(self.output_schema.as_ref())),
             defer_loading: None,
             name: self.registered_name.clone(),
             description: self.description.clone(),
@@ -1201,11 +1350,43 @@ impl ToolDefinition for ReadMcpResourceTool {
     }
 }
 
+fn supported_output_schema(schema: Option<&Value>) -> Option<Value> {
+    let schema = schema?;
+    let object = schema.as_object()?;
+    let schema_type = object.get("type");
+    if schema_type.is_some_and(|value| {
+        !value.as_str().is_some_and(|kind| {
+            matches!(kind, "object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
+        })
+    }) {
+        return None;
+    }
+    Some(schema.clone())
+}
+
+fn mcp_result_schema(output_schema: Option<&Value>) -> Value {
+    let structured = output_schema.cloned().unwrap_or_else(|| json!({}));
+    let mut required = vec![json!("content")];
+    if output_schema.is_some() {
+        required.push(json!("structuredContent"));
+    }
+    json!({
+        "type": "object",
+        "properties": {
+            "content": { "type": "array", "items": {} },
+            "structuredContent": structured
+        },
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
 #[cfg(test)]
 mod manager_tests {
     use super::{
-        McpRemoteTool, McpServerConfig, mcp_result_is_error, project_mcp_content,
-        public_tool_name, remote_tool_infos,
+        McpRemoteTool, McpServerConfig, catalog_summary_with_limit, mcp_result_is_error,
+        mcp_result_schema, next_failed_attempt_count, project_mcp_content, public_tool_name,
+        reconnect_delay, remote_tool_infos, supported_output_schema,
     };
     use dsh_llm::ContentBlock;
     use serde_json::json;
@@ -1215,6 +1396,7 @@ mod manager_tests {
             name: name.to_string(),
             description: None,
             input_schema: None,
+            output_schema: None,
         }
     }
 
@@ -1306,9 +1488,88 @@ mod manager_tests {
         assert_eq!(config.startup_timeout_ms, None);
         assert_eq!(config.close_timeout_ms, 5_000);
         assert!(!config.fail_on_startup_error);
+        assert!(!config.is_on_demand());
+        assert_eq!(config.max_instruction_bytes, 32_768);
+        assert_eq!(config.catalog_description_max_length, 160);
         assert!(config.reconnect.enabled);
         assert_eq!(config.reconnect.initial_delay_ms, 500);
         assert_eq!(config.reconnect.max_delay_ms, 30_000);
         assert_eq!(config.reconnect.max_attempts, 10);
+    }
+
+    #[test]
+    fn server_config_reads_tool_loading_and_output_limits() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "toolLoading": "on-demand",
+            "maxInstructionBytes": 128,
+            "catalogDescriptionMaxLength": 40
+        }))
+        .unwrap();
+
+        assert!(config.is_on_demand());
+        assert_eq!(config.tool_loading.as_deref(), Some("on-demand"));
+        assert_eq!(config.max_instruction_bytes, 128);
+        assert_eq!(config.catalog_description_max_length, 40);
+    }
+
+    #[test]
+    fn reconnect_attempts_share_quota_and_reset_only_after_stability() {
+        let stable_for = std::time::Duration::from_millis(30_000);
+        assert_eq!(next_failed_attempt_count(1, None, stable_for), 2);
+        assert_eq!(
+            next_failed_attempt_count(3, Some(std::time::Duration::from_secs(20)), stable_for),
+            4
+        );
+        assert_eq!(
+            next_failed_attempt_count(3, Some(std::time::Duration::from_secs(30)), stable_for),
+            1
+        );
+    }
+
+    #[test]
+    fn reconnect_delay_uses_exponential_backoff_capped_at_maximum() {
+        assert_eq!(reconnect_delay(500, 30_000, 1), 500);
+        assert_eq!(reconnect_delay(500, 30_000, 4), 4_000);
+        assert_eq!(reconnect_delay(500, 3_000, 5), 3_000);
+    }
+
+    #[test]
+    fn output_schema_is_preserved_when_supported_and_falls_back_otherwise() {
+        let remote: McpRemoteTool = serde_json::from_value(json!({
+            "name": "result",
+            "outputSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+        }))
+        .unwrap();
+        assert_eq!(remote.output_schema.as_ref().unwrap()["type"], "object");
+        let schema = json!({
+            "type": "object",
+            "properties": { "count": { "type": "integer" } }
+        });
+        assert_eq!(supported_output_schema(Some(&schema)), Some(schema.clone()));
+        assert_eq!(supported_output_schema(Some(&json!({ "type": "record" }))), None);
+        assert_eq!(
+            mcp_result_schema(supported_output_schema(Some(&schema)).as_ref()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "array", "items": {} },
+                    "structuredContent": schema
+                },
+                "required": ["content", "structuredContent"],
+                "additionalProperties": false
+            })
+        );
+        assert_eq!(
+            mcp_result_schema(supported_output_schema(Some(&json!({ "type": "record" }))).as_ref())
+                ["properties"]["structuredContent"],
+            json!({})
+        );
+    }
+
+    #[test]
+    fn catalog_summary_honors_the_configured_utf16_limit() {
+        let summary = catalog_summary_with_limit("界界界界界界界界", 6);
+        assert_eq!(summary, "界界界...");
+        assert_eq!(summary.encode_utf16().count(), 6);
     }
 }
