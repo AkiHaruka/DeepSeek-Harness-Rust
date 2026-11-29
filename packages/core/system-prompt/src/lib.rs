@@ -1124,16 +1124,17 @@ impl SystemPromptService {
             variables,
         };
         let scoped_ctx = scope.map_or_else(|| ctx.clone(), |scope| ctx.with_scope(scope));
-        let mut presentation = scoped_ctx
+        let presentation = scoped_ctx
             .waterfall(
                 "system-prompt/assemble",
                 (presentation, context.clone()),
-                |(presentation, _)| Box::pin(async move { presentation }),
+                |(presentation, _)| Box::pin(async move { Ok::<_, String>(presentation) }),
             )
             .await;
         if context.signal.as_ref().is_some_and(|signal| signal()) {
             anyhow::bail!("system prompt assembly cancelled");
         }
+        let mut presentation = presentation.map_err(anyhow::Error::msg)?;
         if let Some(complete) = protected_complete {
             presentation.sections = vec![complete];
         }
@@ -2063,13 +2064,13 @@ mod tests {
                 text: "before".into(),
             },
         );
-        ctx.on_waterfall::<(PromptPresentation, AssembleContext), PromptPresentation, _>(
+        ctx.on_waterfall::<(PromptPresentation, AssembleContext), Result<PromptPresentation, String>, _>(
             "system-prompt/assemble",
             dsh_cordis::EventOptions::default(),
             |(mut presentation, _), _next| {
                 Box::pin(async move {
                     presentation.sections[0].text = "after".into();
-                    presentation
+                    Ok(presentation)
                 })
             },
         );
@@ -2095,14 +2096,14 @@ mod tests {
         let svc = SystemPromptService::standalone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let listener_cancelled = Arc::clone(&cancelled);
-        ctx.on_waterfall::<(PromptPresentation, AssembleContext), PromptPresentation, _>(
+        ctx.on_waterfall::<(PromptPresentation, AssembleContext), Result<PromptPresentation, String>, _>(
             "system-prompt/assemble",
             dsh_cordis::EventOptions::default(),
             move |(presentation, _), _next| {
                 let cancelled = Arc::clone(&listener_cancelled);
                 Box::pin(async move {
                     cancelled.store(true, Ordering::SeqCst);
-                    presentation
+                    Ok(presentation)
                 })
             },
         );

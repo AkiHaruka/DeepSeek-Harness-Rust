@@ -1076,7 +1076,7 @@ impl Plugin for WorkingDirectoryPlugin {
             let wd = WorkingDirectoryService::new(ctx, None);
             if let Some(sp) = ctx.get::<SystemPromptService>() {
                 let ctx_c = ctx.clone();
-                let wd_c = Arc::clone(&wd);
+                let wd_context = Arc::clone(&wd);
                 sp.add_context_with_options(
                     ctx,
                     "working-directory:current",
@@ -1087,13 +1087,98 @@ impl Plugin for WorkingDirectoryPlugin {
                         let session = ctx_c
                             .get::<SessionStore>()
                             .and_then(|store| store.get(session_id));
-                        let cwd = wd_c.resolve_for_session(session.as_deref());
+                        let cwd = wd_context.resolve_for_session(session.as_deref());
                         Some(format!(
                             "Current working directory: {}.",
                             serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default()
                         ))
                     },
                 );
+                let wd_assemble = Arc::clone(&wd);
+                let assemble_disposer = ctx.on_waterfall::<
+                    (dsh_system_prompt::PromptPresentation, dsh_system_prompt::AssembleContext),
+                    Result<dsh_system_prompt::PromptPresentation, String>,
+                    _,
+                >(
+                    "system-prompt/assemble",
+                    dsh_cordis::EventOptions::default(),
+                    move |(presentation, assembly), next| {
+                        let wd = Arc::clone(&wd_assemble);
+                        Box::pin(async move {
+                            if assembly.scope.is_none() {
+                                return next((presentation, assembly)).await;
+                            }
+                            let Some(session) = assembly.session.clone() else {
+                                return next((presentation, assembly)).await;
+                            };
+                            if assembly.signal.as_ref().is_some_and(|signal| signal()) {
+                                return next((presentation, assembly)).await;
+                            }
+                            let original = session
+                                .header()
+                                .cwd
+                                .clone()
+                                .unwrap_or_else(|| wd.fallback_root().to_string_lossy().into_owned());
+                            let current = session
+                                .snapshot_events()
+                                .into_iter()
+                                .rev()
+                                .find_map(|event| match event.payload {
+                                    SessionEventData::WorkingDirectoryChange { cwd } => Some(cwd),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| original.clone());
+                            let valid = std::fs::metadata(&current)
+                                .is_ok_and(|metadata| metadata.is_dir());
+                            if assembly.signal.as_ref().is_some_and(|signal| signal()) {
+                                return next((presentation, assembly)).await;
+                            }
+                            let working_directory = if valid {
+                                current
+                            } else if std::fs::metadata(&original)
+                                .is_ok_and(|metadata| metadata.is_dir())
+                            {
+                                session
+                                    .append(
+                                        SessionEventData::WorkingDirectoryChange {
+                                            cwd: original.clone(),
+                                        },
+                                        None,
+                                        None,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                original.clone()
+                            } else {
+                                return Err(format!(
+                                    "working-directory: directory does not exist: {}; the current working directory {} is also unavailable",
+                                    serde_json::to_string(&original).unwrap_or_default(),
+                                    serde_json::to_string(&current).unwrap_or_default()
+                                ));
+                            };
+                            let mut result = next((presentation, assembly)).await?;
+                            let text = format!(
+                                "Current working directory: {}.",
+                                serde_json::to_string(&working_directory).unwrap_or_default()
+                            );
+                            if let Some(context) = result
+                                .contexts
+                                .iter_mut()
+                                .find(|context| context.name == "working-directory:current")
+                            {
+                                context.text = text;
+                                context.interpolate = false;
+                            } else {
+                                result.contexts.push(dsh_system_prompt::AssembledContext {
+                                    name: "working-directory:current".into(),
+                                    text,
+                                    interpolate: false,
+                                });
+                            }
+                            Ok(result)
+                        })
+                    },
+                );
+                ctx.fiber().add_disposer(assemble_disposer);
             }
             Ok(())
         })
@@ -1293,6 +1378,254 @@ impl Plugin for FsSandboxPlugin {
 mod tests {
     use super::*;
     use dsh_cordis::EventOptions;
+    use dsh_cordis::ScopeId;
+    use dsh_system_prompt::{
+        AssembleContext, AssembledContext, PromptPresentation, SystemPromptPlugin,
+    };
+
+    async fn working_directory_fixture(
+        original: &Path,
+        current: Option<&Path>,
+        signal: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> (Context, ScopeId, Arc<Session>, AssembleContext) {
+        let root = Context::root();
+        SessionProjectionRegistry::new(&root);
+        let store = SessionStore::new(root.clone());
+        SystemPromptPlugin
+            .apply(&root, Value::Null)
+            .await
+            .unwrap();
+        WorkingDirectoryPlugin
+            .apply(&root, Value::Null)
+            .await
+            .unwrap();
+        let session = store
+            .create(
+                SessionId::new(format!("wd-test-{}", uuid::Uuid::new_v4())),
+                dsh_session::SessionHeaderMeta {
+                    cwd: Some(original.to_string_lossy().into_owned()),
+                    ..dsh_session::SessionHeaderMeta::default()
+                },
+            )
+            .unwrap();
+        if let Some(current) = current {
+            session
+                .append(
+                    SessionEventData::WorkingDirectoryChange {
+                        cwd: current.to_string_lossy().into_owned(),
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let scope = ScopeId::next();
+        let assembly = AssembleContext {
+            session: Some(Arc::clone(&session)),
+            scope: Some(scope),
+            model: "test-model".into(),
+            signal,
+        };
+        (root, scope, session, assembly)
+    }
+
+    fn prompt_presentation(contexts: Vec<AssembledContext>) -> PromptPresentation {
+        PromptPresentation {
+            sections: Vec::new(),
+            contexts,
+            variables: HashMap::new(),
+        }
+    }
+
+    async fn assemble_working_directory(
+        ctx: &Context,
+        presentation: PromptPresentation,
+        assembly: AssembleContext,
+    ) -> Result<PromptPresentation, String> {
+        ctx
+            .waterfall(
+                "system-prompt/assemble",
+                (presentation, assembly),
+                |(presentation, _)| {
+                    Box::pin(async move { Ok::<_, String>(presentation) })
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn working_directory_assemble_adds_current_context_for_valid_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let working_directory = dir.path().join("valid");
+        std::fs::create_dir(&working_directory).unwrap();
+        let (root, _scope, _session, assembly) =
+            working_directory_fixture(&working_directory, None, None).await;
+
+        let presentation = assemble_working_directory(
+            &root,
+            prompt_presentation(Vec::new()),
+            assembly,
+        )
+        .await
+        .unwrap();
+        let context = presentation
+            .contexts
+            .iter()
+            .find(|context| context.name == "working-directory:current")
+            .unwrap();
+        assert!(context
+            .text
+            .contains(&serde_json::to_string(&working_directory.to_string_lossy()).unwrap()));
+        assert!(!context.interpolate);
+    }
+
+    #[tokio::test]
+    async fn working_directory_invalid_current_appends_restore_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::create_dir(&original).unwrap();
+        let invalid = dir.path().join("removed");
+        let (root, _scope, session, assembly) =
+            working_directory_fixture(&original, Some(&invalid), None).await;
+
+        assemble_working_directory(&root, prompt_presentation(Vec::new()), assembly)
+            .await
+            .unwrap();
+
+        assert!(session.snapshot_events().iter().any(|event| {
+            matches!(
+                &event.payload,
+                SessionEventData::WorkingDirectoryChange { cwd } if cwd == original.to_string_lossy().as_ref()
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn working_directory_returns_upstream_error_when_both_directories_are_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("missing-original");
+        let current = dir.path().join("missing-current");
+        let (root, _scope, _session, assembly) =
+            working_directory_fixture(&original, Some(&current), None).await;
+
+        let error = match assemble_working_directory(&root, prompt_presentation(Vec::new()), assembly)
+            .await
+        {
+            Ok(_) => panic!("expected invalid working directory error"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error,
+            format!(
+                "working-directory: directory does not exist: {}; the current working directory {} is also unavailable",
+                serde_json::to_string(&original.to_string_lossy()).unwrap(),
+                serde_json::to_string(&current.to_string_lossy()).unwrap()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn working_directory_assemble_adds_missing_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let working_directory = dir.path().join("valid");
+        std::fs::create_dir(&working_directory).unwrap();
+        let (root, _scope, _session, assembly) =
+            working_directory_fixture(&working_directory, None, None).await;
+
+        let presentation = assemble_working_directory(
+            &root,
+            prompt_presentation(vec![AssembledContext {
+                name: "other".into(),
+                text: "keep".into(),
+                interpolate: true,
+            }]),
+            assembly,
+        )
+        .await
+        .unwrap();
+        assert!(presentation
+            .contexts
+            .iter()
+            .any(|context| context.name == "working-directory:current"));
+    }
+
+    #[tokio::test]
+    async fn working_directory_assemble_refreshes_existing_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let working_directory = dir.path().join("valid");
+        std::fs::create_dir(&working_directory).unwrap();
+        let (root, _scope, _session, assembly) =
+            working_directory_fixture(&working_directory, None, None).await;
+
+        let presentation = assemble_working_directory(
+            &root,
+            prompt_presentation(vec![AssembledContext {
+                name: "working-directory:current".into(),
+                text: "stale value".into(),
+                interpolate: true,
+            }]),
+            assembly,
+        )
+        .await
+        .unwrap();
+        let contexts: Vec<_> = presentation
+            .contexts
+            .iter()
+            .filter(|context| context.name == "working-directory:current")
+            .collect();
+        assert_eq!(contexts.len(), 1);
+        assert!(contexts[0].text.contains(
+            &serde_json::to_string(&working_directory.to_string_lossy()).unwrap()
+        ));
+        assert!(!contexts[0].interpolate);
+    }
+
+    #[tokio::test]
+    async fn working_directory_cancelled_listener_passes_presentation_through_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("missing-original");
+        let current = dir.path().join("missing-current");
+        let signal: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+        let (root, _scope, session, assembly) =
+            working_directory_fixture(&original, Some(&current), Some(signal)).await;
+        let initial = prompt_presentation(vec![AssembledContext {
+            name: "working-directory:current".into(),
+            text: "untouched".into(),
+            interpolate: true,
+        }]);
+        let mut initial = initial;
+        initial.sections.push(dsh_system_prompt::AssembledSection {
+            name: "sentinel".into(),
+            order: 1.0,
+            text: "unchanged section".into(),
+            interpolate: false,
+            complete: false,
+            replacement: None,
+            retire: false,
+        });
+        initial
+            .variables
+            .insert("sentinel".into(), Some("unchanged variable".into()));
+
+        let presentation = assemble_working_directory(&root, initial, assembly)
+            .await
+            .unwrap();
+
+        assert_eq!(presentation.contexts.len(), 1);
+        assert_eq!(presentation.contexts[0].text, "untouched");
+        assert!(presentation.contexts[0].interpolate);
+        assert_eq!(presentation.sections.len(), 1);
+        assert_eq!(presentation.sections[0].name, "sentinel");
+        assert_eq!(presentation.sections[0].text, "unchanged section");
+        assert_eq!(
+            presentation.variables.get("sentinel"),
+            Some(&Some("unchanged variable".into()))
+        );
+        assert!(session.snapshot_events().iter().all(|event| !matches!(
+            &event.payload,
+            SessionEventData::WorkingDirectoryChange { cwd } if cwd == original.to_string_lossy().as_ref()
+        )));
+    }
 
     #[test]
     fn sandbox_containment_enforces_modes_and_extra_roots() {
