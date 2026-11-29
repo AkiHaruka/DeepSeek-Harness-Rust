@@ -1302,6 +1302,64 @@ impl Plugin for JsonlPersistencePlugin {
     }
 }
 
+
+#[cfg(test)]
+mod upstream_contract {
+    /// The released v2 codec declares the exact physical header keys a v4 log may
+    /// carry. This writer must emit only those keys, or the JS host refuses the
+    /// file at read time.
+    const UPSTREAM_CODEC: &str = include_str!(
+        "../../../../../deepseek-harness/packages/session/session-format-v1-to-v2/src/codec.ts"
+    );
+
+    const HEADER_KEYS: &[&str] = &[
+        "type",
+        "version",
+        "id",
+        "createdAt",
+        "cwd",
+        "parentSession",
+        "isSeeded",
+        "origin",
+        "delegationDepth",
+        "agentPreset",
+    ];
+
+    #[test]
+    fn header_writer_matches_the_released_codec_key_set() {
+        for key in HEADER_KEYS {
+            assert!(
+                UPSTREAM_CODEC.contains(&format!("\'{key}\'")),
+                "released codec no longer declares header key {key}"
+            );
+        }
+        let header = dsh_session::types::SessionHeader {
+            version: dsh_session::types::SESSION_FORMAT_VERSION,
+            id: dsh_util::SessionId::new("s1"),
+            created_at: 7,
+            cwd: Some("/w".into()),
+            parent_session: None,
+            is_seeded: false,
+            origin: None,
+            delegation_depth: Some(0),
+            agent_preset: None,
+        };
+        let line = super::encode_header_line(&header).unwrap();
+        let value: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        for key in value.as_object().unwrap().keys() {
+            assert!(
+                HEADER_KEYS.contains(&key.as_str()),
+                "this writer emits header key {key}, which the released codec does not declare"
+            );
+        }
+        assert_eq!(value["type"], "session");
+        assert_eq!(
+            value["version"],
+            serde_json::json!(dsh_session::types::SESSION_FORMAT_VERSION)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

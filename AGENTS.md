@@ -109,7 +109,7 @@ The current tree is intentionally not a complete port. Keep these gaps visible; 
 - **Credentials codec limits**: writes split the document with a libyaml span scanner, so comments, formatting, and unknown top-level keys survive. Reads re-read the file per call, which makes external edits visible immediately; a watcher-driven snapshot cache is deliberately not ported.
 - **Repository formatting**: `cargo fmt --check` remains non-gating because the checked-in tree predates the current rustfmt output.
 
-Model-visible strings that live in Rust constants are pinned to the upstream sources with `include_str!` contract tests: shell exit/signal markers against the upstream parser regex, the read envelope against the upstream renderer and parser, the skill envelope, the PTC flavor text, and the Cordis status/inspect/-outcome unions. A reworded upstream string fails these tests instead of drifting silently.
+Model-visible strings and durable shapes that live in Rust are pinned to the upstream sources with `include_str!` contract tests: shell exit/signal markers against the upstream parser regex, the read envelope against the upstream renderer and parser, the skill envelope, the PTC flavor text, the Cordis status/inspect/outcome unions, the `KNOWN_SESSION_EVENT_TYPES` set, the surface-eligible type set, the compaction directive and checkpoint preamble, the released JSONL header key set, and the durable `plugin:` record prefixes. A reworded upstream string or renamed durable key fails these tests instead of drifting silently.
 
 See [06 模型输入输出分布对齐复审](docs/migration-review/06-model-facing-parity-audit.md) for evidence, verification results, and the implementation order.
 
