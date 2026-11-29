@@ -6,7 +6,7 @@
 
 pub mod os;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_session::{Session, SessionEvent, SessionEventData, SessionHeader, SessionStore};
 use dsh_session_projection::{ProjectionDefinition, SessionProjectionRegistry};
 use dsh_system_prompt::SystemPromptService;
+use dsh_tools::{register_tool_approval, ToolApprovalOutcome, ToolApprovalPort};
 use dsh_util::{SessionId, ToolCallId};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -664,6 +665,7 @@ pub struct ApprovalRequest {
     pub tool_name: String,
     pub call_id: Option<ToolCallId>,
     pub reason: Option<String>,
+    pub display_reason: Option<BTreeMap<String, String>>,
     pub command_preview: Option<String>,
     pub requested_mode: Option<SandboxMode>,
 }
@@ -765,6 +767,7 @@ impl UserApprovalService {
         tool_name: &str,
         call_id: Option<&ToolCallId>,
         reason: Option<&str>,
+        display_reason: Option<&BTreeMap<String, String>>,
         command_preview: Option<&str>,
         requested_mode: Option<SandboxMode>,
     ) -> ApprovalOutcome {
@@ -804,6 +807,7 @@ impl UserApprovalService {
             tool_name: tool_name.to_string(),
             call_id: call_id.cloned(),
             reason: reason.map(str::to_string),
+            display_reason: display_reason.cloned(),
             command_preview: command_preview.map(str::to_string),
             requested_mode,
         };
@@ -868,6 +872,7 @@ impl UserApprovalService {
                 tool_name,
                 call_id,
                 justification,
+                None,
                 command_preview,
                 requested_mode,
             )
@@ -879,6 +884,37 @@ impl UserApprovalService {
                 .note
                 .unwrap_or_else(|| "User rejected tool escalation request".into()))
         }
+    }
+}
+
+struct UserApprovalToolPort;
+
+impl ToolApprovalPort for UserApprovalToolPort {
+    fn request<'a>(
+        &'a self,
+        ctx: &'a Context,
+        session_id: &'a SessionId,
+        tool_name: &'a str,
+        call_id: Option<&'a ToolCallId>,
+        reason: Option<&'a str>,
+        display_reason: Option<&'a BTreeMap<String, String>>,
+    ) -> BoxFuture<'a, Result<ToolApprovalOutcome, String>> {
+        Box::pin(async move {
+            let Some(service) = ctx.get::<UserApprovalService>() else {
+                return Ok(ToolApprovalOutcome::Unavailable);
+            };
+            let session = ctx.get::<SessionStore>().and_then(|store| store.get(session_id));
+            let outcome = service.request_approval(
+                Some(ctx), session.as_ref(), tool_name, call_id, reason,
+                display_reason, None, None,
+            ).await;
+            Ok(match outcome.decision {
+                ApprovalDecisionKind::AllowOnce | ApprovalDecisionKind::AllowAlwaysPrefix => ToolApprovalOutcome::Allow,
+                ApprovalDecisionKind::Reject => ToolApprovalOutcome::Rejected,
+                ApprovalDecisionKind::Cancelled => ToolApprovalOutcome::Cancelled,
+                ApprovalDecisionKind::Unavailable => ToolApprovalOutcome::Unavailable,
+            })
+        })
     }
 }
 
@@ -1245,6 +1281,7 @@ impl Plugin for UserApprovalPlugin {
                 serde_json::from_value(config)?
             };
             UserApprovalService::new(ctx, cfg);
+            register_tool_approval(ctx, Arc::new(UserApprovalToolPort));
             Ok(())
         })
     }
@@ -1747,6 +1784,7 @@ mod tests {
                 "bash",
                 None,
                 Some("write outside workspace"),
+                None,
                 Some("git push"),
                 Some(SandboxMode::DangerFullAccess),
             )
@@ -1767,6 +1805,7 @@ mod tests {
                 "bash",
                 None,
                 Some("allow git push"),
+                None,
                 Some("git push origin main"),
                 Some(SandboxMode::DangerFullAccess),
             )
@@ -1780,6 +1819,7 @@ mod tests {
                 None,
                 Some(&session),
                 "bash",
+                None,
                 None,
                 None,
                 Some("git push --tags"),
