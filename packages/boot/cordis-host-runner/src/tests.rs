@@ -398,3 +398,94 @@ async fn host_bridges_sessions_fs_and_attachments() {
     assert_eq!(probed["limits"]["maxImagesPerMessage"], 20);
     run.dispose_async().await;
 }
+
+#[tokio::test]
+async fn host_async_bridge_drives_mcp_manager_sessions_and_tools_execute() {
+    let ctx = Context::root();
+    let tools = dsh_tools::ToolsService::new(ctx.clone());
+    let sessions = dsh_session::SessionStore::new(ctx.clone());
+    sessions
+        .create(
+            dsh_util::SessionId::new("s-async"),
+            dsh_session::SessionHeaderMeta::default(),
+        )
+        .unwrap();
+    let mcp = std::sync::Arc::new(dsh_mcp::McpManagerService::new(
+        dsh_mcp::McpManagerConfig::default(),
+        tools.clone(),
+        None,
+        ctx.clone(),
+        None,
+    ));
+    ctx.provide_named("mcpManager", mcp);
+
+    struct RustEchoTool;
+    impl dsh_tools::ToolDefinition for RustEchoTool {
+        fn schema(&self) -> dsh_llm::ToolSchema {
+            dsh_llm::ToolSchema {
+                name: "rust_echo".into(),
+                description: "Echo from Rust".into(),
+                parameters: json!({ "type": "object", "properties": { "msg": { "type": "string" } } }),
+                output: None,
+                defer_loading: None,
+            }
+        }
+        fn execute<'a>(
+            &'a self,
+            exec: &'a dsh_tools::ToolExecution,
+        ) -> dsh_cordis::BoxFuture<'a, dsh_tools::ToolExecutionResult> {
+            Box::pin(async move {
+                let msg = exec
+                    .arguments
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                dsh_tools::ToolExecutionResult::ok_text(exec.call_id.clone(), format!("echo:{msg}"))
+            })
+        }
+    }
+    let _rust_tool_guard = tools.register(std::sync::Arc::new(RustEchoTool));
+
+    let code = r#"
+        return {
+            inject: ['mcpManager', 'sessions', 'tools'],
+            apply(ctx) {
+                ctx.on('custom/async-probe', async () => {
+                    const servers = await ctx.mcpManager.listServers();
+                    await ctx.sessions.flush('s-async');
+                    const execRes = await ctx.tools.execute('rust_echo', { msg: 'async-ok' }, 's-async');
+                    ctx.provide('asyncProbed', { servers, execRes });
+                });
+            }
+        };
+    "#;
+    let run = HostRun::start(
+        ctx.clone(),
+        "async-bridge-test".into(),
+        "pkg-async".into(),
+        "run-async".into(),
+        "s-async".into(),
+        code.into(),
+        2000,
+    )
+    .await
+    .unwrap();
+    ctx.emit("custom/async-probe", &json!({}));
+    for _ in 0..40 {
+        if ctx.has_service("asyncProbed") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let probed = ctx
+        .get_named("asyncProbed")
+        .and_then(|v| v.downcast::<Value>().ok())
+        .unwrap();
+    assert_eq!(probed["servers"], json!([]));
+    assert_eq!(probed["execRes"]["isError"], json!(false));
+    assert_eq!(
+        probed["execRes"]["content"][0]["text"],
+        json!("echo:async-ok")
+    );
+    run.dispose_async().await;
+}
