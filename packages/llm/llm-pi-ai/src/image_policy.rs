@@ -1,6 +1,6 @@
-use serde_json::Value;
-
+use dsh_attachment::AttachmentStore;
 use dsh_llm::LlmError;
+use serde_json::Value;
 
 pub const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_IMAGES: usize = 50;
@@ -128,6 +128,72 @@ impl ImageRequestBudget {
     }
 }
 
+/// Number of oldest retained image occurrences that must be offloaded so the
+/// remaining base64 payloads fit within `max_images` and `max_bytes`, matching
+/// upstream `offloadedImagePrefixCount` in `packages/llm/llm/src/request-images.ts`.
+pub fn offloaded_image_prefix_count(
+    lengths: &[usize],
+    max_images: usize,
+    max_bytes: usize,
+    count_quantum: usize,
+) -> usize {
+    let total = lengths.iter().copied().fold(0usize, usize::saturating_add);
+    let excess_count = lengths.len().saturating_sub(max_images);
+    let excess_bytes = total.saturating_sub(max_bytes);
+    if excess_count == 0 && excess_bytes == 0 {
+        return 0;
+    }
+    let quantum = count_quantum.max(1);
+    let remove_count = if excess_count == 0 {
+        0
+    } else {
+        excess_count.div_ceil(quantum) * quantum
+    };
+    let mut count = 0usize;
+    let mut removed_bytes = 0usize;
+    for &image_bytes in lengths {
+        let byte_target_met = excess_bytes == 0 || removed_bytes >= excess_bytes;
+        if count >= remove_count && byte_target_met {
+            break;
+        }
+        removed_bytes = removed_bytes.saturating_add(image_bytes);
+        count += 1;
+    }
+    count
+}
+
+/// Stable text placeholder for an offloaded image occurrence.
+pub fn offloaded_image_text(attachment: &Value) -> String {
+    let Ok(image_ref) = AttachmentStore::parse_image_ref(attachment) else {
+        return "[image omitted]".to_string();
+    };
+    let identity = match &image_ref.name {
+        Some(name) => format!(
+            "{} ({})",
+            serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()),
+            image_ref.attachment_id
+        ),
+        None => image_ref.attachment_id,
+    };
+    format!(
+        "[image omitted to fit request image limits; {identity}. No local normalized image path is available; ask the user to attach it again if needed.]"
+    )
+}
+
+/// Structured `IMAGE_OFFLOAD_REQUIRED` failure for `compaction-image-offload`.
+pub fn image_offload_required_error(offload_images: usize) -> LlmError {
+    LlmError {
+        message: format!(
+            "pi-ai request images exceed the route image budget; {offload_images} more oldest occurrence(s) must be offloaded."
+        ),
+        code: "IMAGE_OFFLOAD_REQUIRED".into(),
+        status: None,
+        provider_retry_after_ms: None,
+        request_id: None,
+        offload_images: Some(u32::try_from(offload_images).unwrap_or(u32::MAX)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +251,31 @@ mod tests {
         assert!(validate_capability(true, Some(&image), true).is_ok());
         assert_eq!(validate_capability(true, Some(&text), true).unwrap_err().code, "UNSUPPORTED_CONTENT");
         assert_eq!(validate_capability(true, Some(&image), false).unwrap_err().code, "UNSUPPORTED_CONTENT");
+    }
+
+    #[test]
+    fn offloaded_image_prefix_count_handles_byte_count_and_quantum_overflows() {
+        assert_eq!(offloaded_image_prefix_count(&[100, 100], 2, 200, 10), 0);
+        assert_eq!(offloaded_image_prefix_count(&[100, 100, 100], 5, 200, 10), 1);
+        assert_eq!(offloaded_image_prefix_count(&[10, 10, 10], 2, 1000, 10), 3);
+        assert_eq!(offloaded_image_prefix_count(&[10; 12], 10, 1000, 10), 10);
+        assert_eq!(offloaded_image_prefix_count(&[80, 40, 80], 2, 100, 1), 2);
+    }
+
+    #[test]
+    fn offloaded_image_text_formats_canonical_and_fallback_placeholders() {
+        let att = json!({
+            "attachmentId": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "mediaType": "image/png",
+            "bytes": 68,
+            "width": 1,
+            "height": 1,
+            "name": "shot.png"
+        });
+        assert_eq!(
+            offloaded_image_text(&att),
+            "[image omitted to fit request image limits; \"shot.png\" (sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef). No local normalized image path is available; ask the user to attach it again if needed.]"
+        );
+        assert_eq!(offloaded_image_text(&json!({})), "[image omitted]");
     }
 }
