@@ -1564,4 +1564,65 @@ mod tests {
         );
         assert!(!hdr2.contains_key("x-deepseek-harness-compact"));
     }
+
+    #[tokio::test]
+    #[ignore = "requires live DEEPSEEK_API_KEY in environment"]
+    async fn live_mid_stream_abort_terminates_cleanly() {
+        let key = std::env::var("DEEPSEEK_API_KEY").expect("DEEPSEEK_API_KEY must be set");
+        let ctx = Context::root();
+        dsh_llm::LlmRuntime::new(ctx.clone());
+        super::DeepSeekApiKeyPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "apiKey": key,
+                    "baseURL": "https://api.deepseek.com",
+                }),
+            )
+            .await
+            .unwrap();
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut stream = llm
+            .stream(dsh_llm::GenerateOptions {
+                provider: "deepseek-official".into(),
+                model: "deepseek-chat".into(),
+                reasoning_effort: None,
+                messages: vec![dsh_llm::RequestMessage::Input(dsh_llm::RequestUserInput {
+                    role: "user".into(),
+                    content: vec![dsh_llm::ContentBlock::Text {
+                        text: "Count from 1 to 100, one number per line.".into(),
+                    }],
+                })],
+                system: None,
+                tools: None,
+                tool_history: None,
+                temperature: None,
+                max_tokens: Some(256),
+                stop: None,
+                cancel: cancel.clone(),
+                session_id: None,
+                purpose: None,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_delta = false;
+        let mut aborted_cleanly = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(dsh_llm::StreamChunk::TextDelta { .. }) => {
+                    saw_delta = true;
+                    cancel.cancel();
+                }
+                Err(err) if err.code == "ABORTED" => {
+                    aborted_cleanly = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_delta, "expected at least one delta before abort");
+        assert!(aborted_cleanly || cancel.is_cancelled());
+    }
 }

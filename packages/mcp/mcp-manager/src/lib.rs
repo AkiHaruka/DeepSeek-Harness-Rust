@@ -942,4 +942,121 @@ done"#
 
         ctx.dispose();
     }
+
+    #[tokio::test]
+    async fn stdio_mcp_persists_image_and_attaches_durable_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let store = dsh_attachment::AttachmentStore::new(&ctx, Some(dir.path().to_path_buf()));
+        let llm = dsh_llm::LlmRuntime::new(ctx.clone());
+        struct VisionStub;
+        impl dsh_llm::LlmAdapter for VisionStub {
+            fn info(&self) -> dsh_llm::LlmProviderInfo {
+                dsh_llm::LlmProviderInfo {
+                    id: "vision-stub".into(),
+                    name: "Vision Stub".into(),
+                }
+            }
+            fn list_models<'a>(
+                &'a self,
+            ) -> dsh_cordis::BoxFuture<'a, Result<Vec<dsh_llm::LlmModelInfo>, dsh_llm::LlmError>>
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn resolve_model<'a>(
+                &'a self,
+                model: &'a str,
+            ) -> dsh_cordis::BoxFuture<'a, Result<dsh_llm::LlmResolvedModelInfo, dsh_llm::LlmError>>
+            {
+                Box::pin(async move {
+                    Ok(dsh_llm::LlmResolvedModelInfo {
+                        provider: "vision-stub".into(),
+                        id: model.into(),
+                        name: model.into(),
+                        context: None,
+                        default_max_tokens: None,
+                        system_prompt_update: None,
+                        tool_update: None,
+                        input_modalities: Some(vec!["text".into(), "image".into()]),
+                    })
+                })
+            }
+            fn stream<'a>(&'a self, _opts: dsh_llm::GenerateOptions) -> dsh_cordis::BoxFuture<'a, dsh_llm::StreamResult> {
+                Box::pin(async { Err(dsh_llm::LlmError::new("unused", "UNUSED")) })
+            }
+        }
+        let _adapter = llm.register_adapter(Arc::new(VisionStub)).unwrap();
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        #[cfg(windows)]
+        let (cmd, args) = (
+            "powershell".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                concat!(
+                    "while ($line = [Console]::In.ReadLine()) { ",
+                    "$obj = $line | ConvertFrom-Json; ",
+                    "if ($obj.method -eq 'initialize') { ",
+                    "'{\"jsonrpc\":\"2.0\",\"id\":' + $obj.id + ',\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}' ",
+                    "} elseif ($obj.method -eq 'tools/list') { ",
+                    "'{\"jsonrpc\":\"2.0\",\"id\":' + $obj.id + ',\"result\":{\"tools\":[{\"name\":\"snap\",\"description\":\"shot\"}]}}' ",
+                    "} elseif ($obj.method -eq 'tools/call') { ",
+                    "'{\"jsonrpc\":\"2.0\",\"id\":' + $obj.id + ',\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"before\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"__PNG_B64__\"},{\"type\":\"text\",\"text\":\"after\"}],\"isError\":false}}' ",
+                    "} ",
+                    "}"
+                )
+                .replace("__PNG_B64__", png_b64),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!(
+                    "while IFS= read -r line; do id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); case \"$line\" in *initialize*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{}}}}}}\\n' \"$id\";; *tools/list*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"tools\":[{{\"name\":\"snap\",\"description\":\"shot\"}}]}}}}\\n' \"$id\";; *tools/call*) printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"before\"}},{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"%s\"}},{{\"type\":\"text\",\"text\":\"after\"}}],\"isError\":false}}}}\\n' \"$id\";; esac; done",
+                    png_b64
+                ),
+            ],
+        );
+
+        let tools = ToolsService::new(ctx.clone());
+        let mut servers = HashMap::new();
+        servers.insert(
+            "img".to_string(),
+            McpServerConfig {
+                command: Some(cmd),
+                args,
+                ..Default::default()
+            },
+        );
+        let mgr = McpManagerService::new(McpManagerConfig { servers }, tools.clone(), None, ctx.clone(), None);
+        mgr.connect_eager().await;
+
+        let res = tools
+            .execute_one(dsh_tools::ToolExecution {
+                call_id: dsh_util::ToolCallId::new("c_img"),
+                name: "mcp__img__snap".into(),
+                raw_arguments: "{}".into(),
+                arguments: json!({}),
+                model_provider: Some("vision-stub".into()),
+                model_name: Some("v1".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(!res.is_error, "{:?}", res.content);
+        assert_eq!(res.content.len(), 3);
+        let dsh_llm::ContentBlock::Image { attachment, .. } = &res.content[1] else {
+            panic!("expected Image block, got {:?}", res.content);
+        };
+        let parsed = dsh_attachment::AttachmentStore::parse_image_ref(attachment).unwrap();
+        let stored = store.read_image(&parsed).unwrap();
+        assert_eq!(stored.image_ref.width, 1);
+        assert_eq!(stored.image_ref.height, 1);
+        assert_eq!(res.meta.unwrap()["content"][1]["attachment"], *attachment);
+
+        mgr.disconnect_all().await;
+        ctx.dispose();
+    }
 }
