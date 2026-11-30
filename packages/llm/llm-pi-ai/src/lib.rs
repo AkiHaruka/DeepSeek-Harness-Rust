@@ -718,13 +718,11 @@ impl PiAiRouteAdapter {
         Ok(())
     }
 
-    fn validate_replay(&self, assistant: &dsh_llm::AssistantMessage) {
+    fn validate_replay(&self, assistant: &dsh_llm::AssistantMessage) -> Option<Vec<Value>> {
         let MessageSource::Model(source) = &assistant.source else {
-            return;
+            return None;
         };
-        let Some(raw) = &source.replay_state else {
-            return;
-        };
+        let raw = source.replay_state.as_ref()?;
         let result = serde_json::from_value::<ReplayEnvelope>(raw.clone())
             .map_err(|error| {
                 LlmError::new(
@@ -740,8 +738,12 @@ impl PiAiRouteAdapter {
                     &assistant.content,
                 )
             });
-        if let Err(error) = result {
-            tracing::warn!(provider = %source.provider, model = %source.model, reason = %error, "pi-ai replay state is unavailable; using durable assistant content");
+        match result {
+            Ok(blocks) => Some(blocks),
+            Err(error) => {
+                tracing::warn!(provider = %source.provider, model = %source.model, reason = %error, "pi-ai replay state is unavailable; using durable assistant content");
+                None
+            }
         }
     }
 
@@ -948,11 +950,11 @@ impl PiAiRouteAdapter {
                 })]
             }
             RequestMessage::Durable(Message::Assistant(a)) => {
-                self.validate_replay(a);
+                let replay_blocks = self.validate_replay(a);
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut tool_calls = Vec::new();
-                for b in &a.content {
+                for (idx, b) in a.content.iter().enumerate() {
                     match b {
                         ContentBlock::Text { text: t } => text.push_str(t),
                         ContentBlock::Reasoning { text: r } => reasoning.push_str(r),
@@ -960,11 +962,24 @@ impl PiAiRouteAdapter {
                             id,
                             name,
                             arguments,
-                        } => tool_calls.push(json!({
-                            "id": id.as_str(),
-                            "type": "function",
-                            "function": { "name": name, "arguments": arguments },
-                        })),
+                        } => {
+                            let mut tc = json!({
+                                "id": id.as_str(),
+                                "type": "function",
+                                "function": { "name": name, "arguments": arguments },
+                            });
+                            if let Some(sig) = replay_blocks
+                                .as_ref()
+                                .and_then(|rb| rb.get(idx))
+                                .and_then(|entry| entry.get("thoughtSignature"))
+                                .and_then(Value::as_str)
+                            {
+                                tc["extra_content"] = json!({
+                                    "google": { "thought_signature": sig }
+                                });
+                            }
+                            tool_calls.push(tc);
+                        }
                         _ => {}
                     }
                 }
@@ -1050,12 +1065,25 @@ impl PiAiRouteAdapter {
                 })]
             }
             RequestMessage::Durable(Message::Assistant(a)) => {
-                self.validate_replay(a);
+                let replay_blocks = self.validate_replay(a);
                 let mut items = Vec::new();
                 let mut text = String::new();
-                for b in &a.content {
+                let mut text_signature: Option<String> = None;
+                for (idx, b) in a.content.iter().enumerate() {
                     match b {
-                        ContentBlock::Text { text: t } => text.push_str(t),
+                        ContentBlock::Text { text: t } => {
+                            text.push_str(t);
+                            if text_signature.is_none()
+                                && let Some(sig) = replay_blocks
+                                    .as_ref()
+                                    .and_then(|rb| rb.get(idx))
+                                    .and_then(|entry| entry.get("textSignature"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                text_signature = Some(sig.to_string());
+                            }
+                        }
                         ContentBlock::ToolCall {
                             id,
                             name,
@@ -1070,14 +1098,15 @@ impl PiAiRouteAdapter {
                     }
                 }
                 if !text.is_empty() {
-                    items.insert(
-                        0,
-                        json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{ "type": "output_text", "text": text }],
-                        }),
-                    );
+                    let mut msg = json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    });
+                    if let Some(sig) = text_signature {
+                        msg["id"] = json!(sig);
+                    }
+                    items.insert(0, msg);
                 }
                 items
             }
@@ -1133,10 +1162,29 @@ impl PiAiRouteAdapter {
                 }],
             })],
             RequestMessage::Durable(Message::Assistant(a)) => {
-                self.validate_replay(a);
+                let replay_blocks = self.validate_replay(a);
                 let mut blocks = Vec::new();
-                for b in &a.content {
+                for (idx, b) in a.content.iter().enumerate() {
                     match b {
+                        ContentBlock::Reasoning { text: r } => {
+                            if let Some(entry) = replay_blocks.as_ref().and_then(|rb| rb.get(idx))
+                                && let Some(sig) =
+                                    entry.get("thinkingSignature").and_then(Value::as_str)
+                            {
+                                if entry.get("redacted").and_then(Value::as_bool) == Some(true) {
+                                    blocks.push(json!({
+                                        "type": "redacted_thinking",
+                                        "data": sig,
+                                    }));
+                                } else {
+                                    blocks.push(json!({
+                                        "type": "thinking",
+                                        "thinking": r,
+                                        "signature": sig,
+                                    }));
+                                }
+                            }
+                        }
                         ContentBlock::Text { text } if !text.is_empty() => {
                             blocks.push(json!({ "type": "text", "text": text }));
                         }
@@ -1659,6 +1707,21 @@ where
                                     }));
                                 }
                             }
+                            "response.output_item.done" => {
+                                if let Some(item) = val.get("item")
+                                    && item.get("type").and_then(|v| v.as_str()) == Some("message")
+                                    && let Some(item_id) = item
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    && text_started
+                                    && let Some(entry) = replay_blocks
+                                        .get_mut(&text_block_idx)
+                                        .and_then(Value::as_object_mut)
+                                {
+                                    entry.insert("textSignature".into(), json!(item_id));
+                                }
+                            }
                             "response.function_call_arguments.delta" => {
                                 let out_idx =
                                     val.get("output_index")
@@ -1738,7 +1801,31 @@ where
                                 let cb = val.get("content_block").unwrap_or(&Value::Null);
                                 match cb.get("type").and_then(|v| v.as_str()) {
                                     Some("thinking") => {
-                                        replay_blocks.insert(idx, json!({"type":"reasoning"}));
+                                        let mut entry = json!({"type":"reasoning"});
+                                        if let Some(sig) =
+                                            cb.get("signature").and_then(|v| v.as_str())
+                                        {
+                                            entry["thinkingSignature"] = json!(sig);
+                                        }
+                                        replay_blocks.insert(idx, entry);
+                                        let _ = tx.send(Ok(StreamChunk::BlockStart {
+                                            index: idx,
+                                            block_type: ContentBlockType::Reasoning,
+                                        }));
+                                    }
+                                    Some("redacted_thinking") => {
+                                        let data = cb
+                                            .get("data")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        replay_blocks.insert(
+                                            idx,
+                                            json!({
+                                                "type": "reasoning",
+                                                "thinkingSignature": data,
+                                                "redacted": true,
+                                            }),
+                                        );
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: idx,
                                             block_type: ContentBlockType::Reasoning,
@@ -1800,6 +1887,23 @@ where
                                                 index: idx,
                                                 text: t.to_string(),
                                             }));
+                                        }
+                                    }
+                                    Some("signature_delta") => {
+                                        if let Some(sig) =
+                                            d.get("signature").and_then(|v| v.as_str())
+                                            && let Some(entry) = replay_blocks
+                                                .get_mut(&idx)
+                                                .and_then(Value::as_object_mut)
+                                        {
+                                            let prev = entry
+                                                .get("thinkingSignature")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            entry.insert(
+                                                "thinkingSignature".into(),
+                                                json!(format!("{prev}{sig}")),
+                                            );
                                         }
                                     }
                                     Some("input_json_delta") => {
@@ -2920,5 +3024,224 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_restores_native_signatures_and_degrades_when_mismatched() {
+        let ctx = Context::root();
+        let anthropic = PiAiRouteAdapter::new(
+            ctx.clone(),
+            "anthropic".into(),
+            serde_json::from_value(json!({
+                "protocol": "anthropic-messages",
+                "baseURL": "https://example.invalid/v1",
+                "models": [{ "id": "claude-test" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let envelope = replay::finish_state(
+            "anthropic-messages",
+            "anthropic",
+            "claude-test",
+            None,
+            None,
+            &FinishReason::Stop,
+            vec![
+                json!({ "type": "reasoning", "thinkingSignature": "sig_1" }),
+                json!({ "type": "reasoning", "thinkingSignature": "redacted_blob", "redacted": true }),
+                json!({ "type": "text" }),
+            ],
+        );
+        let assistant = dsh_llm::create_assistant_message(
+            vec![
+                ContentBlock::Reasoning {
+                    text: "hmm".into(),
+                },
+                ContentBlock::Reasoning {
+                    text: String::new(),
+                },
+                ContentBlock::Text {
+                    text: "answer".into(),
+                },
+            ],
+            "anthropic",
+            "claude-test",
+            Some(serde_json::to_value(&envelope).unwrap()),
+        );
+        let mut opts = generate_options("claude-test");
+        opts.provider = "anthropic".into();
+        opts.messages = vec![RequestMessage::Durable(Message::Assistant(assistant.clone()))];
+        let body = anthropic.build_request_body(&opts).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                { "type": "thinking", "thinking": "hmm", "signature": "sig_1" },
+                { "type": "redacted_thinking", "data": "redacted_blob" },
+                { "type": "text", "text": "answer" },
+            ])
+        );
+
+        // Mismatched provider degrades cleanly without emitting unsigned thinking blocks.
+        let mut mismatched = assistant;
+        if let MessageSource::Model(ref mut src) = mismatched.source {
+            src.provider = "other".into();
+        }
+        opts.messages = vec![RequestMessage::Durable(Message::Assistant(mismatched))];
+        let degraded = anthropic.build_request_body(&opts).unwrap();
+        assert_eq!(
+            degraded["messages"][0]["content"],
+            json!([{ "type": "text", "text": "answer" }])
+        );
+
+        // OpenAI Responses restores textSignature as message item id.
+        let responses = PiAiRouteAdapter::new(
+            ctx.clone(),
+            "openai".into(),
+            serde_json::from_value(json!({
+                "protocol": "openai-responses",
+                "baseURL": "https://example.invalid/v1",
+                "models": [{ "id": "gpt-test" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let resp_env = replay::finish_state(
+            "openai-responses",
+            "openai",
+            "gpt-test",
+            None,
+            None,
+            &FinishReason::Stop,
+            vec![json!({ "type": "text", "textSignature": "msg_123" })],
+        );
+        let mut resp_opts = generate_options("gpt-test");
+        resp_opts.provider = "openai".into();
+        resp_opts.messages = vec![RequestMessage::Durable(Message::Assistant(
+            dsh_llm::create_assistant_message(
+                vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                "openai",
+                "gpt-test",
+                Some(serde_json::to_value(&resp_env).unwrap()),
+            ),
+        ))];
+        let resp_body = responses.build_request_body(&resp_opts).unwrap();
+        assert_eq!(resp_body["input"][0]["id"], "msg_123");
+
+        // OpenAI Completions restores thoughtSignature on tool_calls.
+        let completions = PiAiRouteAdapter::new(
+            ctx,
+            "google".into(),
+            serde_json::from_value(json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://example.invalid/v1",
+                "models": [{ "id": "gemini-test" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let comp_env = replay::finish_state(
+            "openai-completions",
+            "google",
+            "gemini-test",
+            None,
+            None,
+            &FinishReason::ToolCalls,
+            vec![json!({ "type": "tool-call", "thoughtSignature": "tsig_9" })],
+        );
+        let mut comp_opts = generate_options("gemini-test");
+        comp_opts.provider = "google".into();
+        comp_opts.messages = vec![RequestMessage::Durable(Message::Assistant(
+            dsh_llm::create_assistant_message(
+                vec![ContentBlock::ToolCall {
+                    id: dsh_util::ToolCallId::new("call_1"),
+                    name: "ping".into(),
+                    arguments: "{}".into(),
+                }],
+                "google",
+                "gemini-test",
+                Some(serde_json::to_value(&comp_env).unwrap()),
+            ),
+        ))];
+        let comp_body = completions.build_request_body(&comp_opts).unwrap();
+        assert_eq!(
+            comp_body["messages"][0]["tool_calls"][0]["extra_content"]["google"]
+                ["thought_signature"],
+            "tsig_9"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_captures_anthropic_signature_delta_and_redacted_thinking() {
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_ab\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"cd\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque_1\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{addr}");
+        let adapter = PiAiRouteAdapter::new(
+            Context::root(),
+            "anthropic".into(),
+            serde_json::from_value(json!({
+                "protocol": "anthropic-messages",
+                "baseURL": base_url,
+                "apiKey": "test-key",
+                "models": [{ "id": "claude-test" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let mut opts = generate_options("claude-test");
+        opts.provider = "anthropic".into();
+        let mut stream = adapter.stream(opts).await.unwrap();
+        let mut replay = None;
+        while let Some(chunk) = stream.next().await {
+            if let Ok(StreamChunk::Finish { replay_state, .. }) = chunk {
+                replay = replay_state;
+            }
+        }
+        handle.abort();
+        let env = replay.unwrap();
+        let blocks = env.blocks.unwrap();
+        assert_eq!(blocks[0]["thinkingSignature"], "sig_abcd");
+        assert_eq!(blocks[1]["thinkingSignature"], "opaque_1");
+        assert_eq!(blocks[1]["redacted"], true);
+        assert_eq!(blocks[2]["type"], "text");
     }
 }
