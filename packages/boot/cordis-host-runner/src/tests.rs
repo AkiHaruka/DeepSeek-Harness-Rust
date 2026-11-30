@@ -285,3 +285,64 @@ async fn failed_apply_rolls_back_partial_registrations_and_guard_denies_internal
     .unwrap();
     assert!(error.to_string().contains("sandbox ctx does not expose"));
 }
+
+#[tokio::test]
+async fn host_bridges_llm_storage_workspaces_skills_credentials_and_system_prompt_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::root();
+    let _llm = LlmRuntime::new(ctx.clone());
+    let _storage = dsh_storage::StorageJsonService::new(&ctx, Some(dir.path().to_path_buf()));
+    let _workspaces = dsh_storage::WorkspaceRegistryService::new(&ctx);
+    let skills = std::sync::Arc::new(dsh_skill::SkillService::new(vec![]));
+    ctx.provide_named("skills", skills);
+    let _creds = dsh_credentials::CredentialsService::new(
+        &ctx,
+        Some(dir.path().join(".credentials.yaml")),
+        Some(dir.path().to_path_buf()),
+    );
+    let sys_prompt = SystemPromptService::new(ctx.clone(), Default::default());
+
+    let code = r#"
+        return {
+            inject: ['llm', 'storage', 'workspaceRegistry', 'skills', 'credentials', 'systemPrompt'],
+            apply(ctx) {
+                ctx.storage.writeRecord('demo', 'k1', { ok: true });
+                const readBack = ctx.storage.readRecord('demo', 'k1');
+                ctx.systemPrompt.addSection({ name: 'dyn-sec', text: 'hello-from-js', order: 50 });
+                ctx.provide('probed', {
+                    providers: ctx.llm.listProviders(),
+                    stored: readBack,
+                    workspaces: ctx.workspaceRegistry.list(),
+                    skills: ctx.skills.list(),
+                    hasCred: ctx.credentials.has('missing/id'),
+                    assembled: ctx.systemPrompt.assemble('model'),
+                });
+            }
+        };
+    "#;
+    let run = HostRun::start(
+        ctx.clone(),
+        "bridge-test".into(),
+        "pkg-bridge".into(),
+        "run-bridge".into(),
+        "session-bridge".into(),
+        code.into(),
+        2000,
+    )
+    .await
+    .unwrap();
+    let probed = ctx
+        .get_named("probed")
+        .and_then(|v| v.downcast::<Value>().ok())
+        .unwrap();
+    assert_eq!(probed["stored"], json!({ "ok": true }));
+    assert_eq!(probed["hasCred"], json!(false));
+    assert!(
+        probed["assembled"]
+            .as_str()
+            .unwrap()
+            .contains("hello-from-js")
+    );
+    run.dispose_async().await;
+    assert!(!sys_prompt.assemble("model").contains("hello-from-js"));
+}
