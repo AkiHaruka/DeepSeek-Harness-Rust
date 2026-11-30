@@ -13,6 +13,7 @@ use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
 use dsh_fs::FsLocalService;
 use dsh_llm::{LlmRuntime, ToolSchema};
+use dsh_mcp::McpManagerService;
 use dsh_preset::AgentPresetRegistry;
 use dsh_sandbox::PermissionPresetsService;
 use dsh_session::SessionStore;
@@ -22,7 +23,7 @@ use dsh_storage::{StorageJsonService, WorkspaceRegistryService};
 use dsh_system_prompt::{PromptSectionSpec, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use parking_lot::{Mutex, RwLock};
-use rquickjs::function::Func;
+use rquickjs::function::{Async, Func};
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Persistent, Promise, Value as JsValue};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -535,6 +536,14 @@ async fn install_bridges(js: &AsyncContext, state: Arc<ActorState>) -> anyhow::R
         globals.set("__cordis_service_exists", Func::from(move |name: String| service_state.ctx.has_service(&name)))?;
         let service_state = Arc::clone(&state);
         globals.set("__cordis_service_call", Func::from(move |name: String, method: String, raw: String| -> rquickjs::Result<String> { service_state.service_call(&name, &method, raw) }))?;
+        let async_service_state = Arc::clone(&state);
+        globals.set(
+            "__cordis_service_call_async",
+            Func::from(Async(move |name: String, method: String, raw: String| {
+                let st = Arc::clone(&async_service_state);
+                async move { st.service_call_async(&name, &method, raw).await }
+            })),
+        )?;
         let tools_state = Arc::clone(&state);
         globals.set("__cordis_tools_register", Func::from(move |raw: String, callback_id: String| -> rquickjs::Result<String> { tools_state.register_tool(raw, callback_id).map_err(|error| js_error(&error.to_string())) }))?;
         let handle_state = Arc::clone(&state);
@@ -1063,6 +1072,125 @@ impl ActorState {
         Ok(result.to_string())
     }
 
+    async fn service_call_async(
+        &self,
+        name: &str,
+        method: &str,
+        raw: String,
+    ) -> rquickjs::Result<String> {
+        let args: Value =
+            serde_json::from_str(&raw).map_err(|error| js_error(&error.to_string()))?;
+        let positional: Vec<Value> = args.as_array().cloned().unwrap_or_default();
+        let result = if name == "mcpManager" {
+            let service = self
+                .ctx
+                .get::<McpManagerService>()
+                .ok_or_else(|| js_error("mcpManager service not available"))?;
+            match method {
+                "listServers" => serde_json::to_value(service.list_servers().await)
+                    .map_err(|error| js_error(&error.to_string()))?,
+                "status" => {
+                    let server = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let found = service
+                        .list_servers()
+                        .await
+                        .into_iter()
+                        .find(|status| status.name == server);
+                    serde_json::to_value(found).map_err(|error| js_error(&error.to_string()))?
+                }
+                "reconnect" => {
+                    let server = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let status = service
+                        .reconnect_server(server)
+                        .await
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    serde_json::to_value(status).map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("mcpManager.{method} is not exposed"))),
+            }
+        } else if name == "sessions" {
+            let service = self
+                .ctx
+                .get::<SessionStore>()
+                .ok_or_else(|| js_error("sessions service not available"))?;
+            let id = positional
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match method {
+                "resume" => {
+                    let cwd = positional.get(1).and_then(Value::as_str);
+                    let session = service
+                        .resume(&dsh_util::SessionId::new(id), cwd)
+                        .await
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    json!({
+                        "id": session.id().to_string(),
+                        "seq": session.seq(),
+                        "header": session.header(),
+                    })
+                }
+                "flush" => {
+                    service
+                        .flush(&dsh_util::SessionId::new(id))
+                        .await
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    Value::Null
+                }
+                _ => return Err(js_error(&format!("sessions.{method} is not exposed"))),
+            }
+        } else if name == "tools" {
+            let service = self
+                .ctx
+                .get::<ToolsService>()
+                .ok_or_else(|| js_error("tools service not available"))?;
+            match method {
+                "execute" => {
+                    let tool_name = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let arguments = positional.get(1).cloned().unwrap_or_else(|| json!({}));
+                    let sid = positional
+                        .get(2)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let exec = ToolExecution {
+                        call_id: dsh_util::ToolCallId::new(format!(
+                            "dyn_{}",
+                            dsh_util::random_uuid()
+                        )),
+                        name: tool_name,
+                        raw_arguments: arguments.to_string(),
+                        arguments,
+                        session_id: dsh_util::SessionId::new(sid),
+                        cancel: self.cancel.clone(),
+                        ..ToolExecution::default()
+                    };
+                    let res = service.execute_one(exec).await;
+                    json!({
+                        "callId": res.call_id.as_str(),
+                        "content": res.content,
+                        "isError": res.is_error,
+                    })
+                }
+                _ => return Err(js_error(&format!("tools.{method} is not exposed"))),
+            }
+        } else {
+            return Err(js_error(&format!(
+                "service {name}.{method} has no async Cordis bridge"
+            )));
+        };
+        Ok(result.to_string())
+    }
+
     fn register_tool(&self, raw: String, callback_id: String) -> anyhow::Result<String> {
         let spec: Value = serde_json::from_str(&raw)?;
         let schema = ToolSchema {
@@ -1246,8 +1374,19 @@ const FACADE_PREAMBLE: &str = r#"
             throw new Error('sandbox ctx does not expose "' + name + '". Framework internals are withheld by design.');
         }
         if (!globalThis.__cordis_service_exists(name)) return undefined;
+        const asyncMethods = {
+            mcpManager: new Set(['listServers', 'status', 'reconnect']),
+            sessions: new Set(['resume', 'flush']),
+            tools: new Set(['execute']),
+        };
         return new Proxy({}, {
-            get(_, method) { return (...args) => JSON.parse(globalThis.__cordis_service_call(name, String(method), JSON.stringify(args))); },
+            get(_, method) {
+                const key = String(method);
+                if (asyncMethods[name]?.has(key)) {
+                    return async (...args) => JSON.parse(await globalThis.__cordis_service_call_async(name, key, JSON.stringify(args)));
+                }
+                return (...args) => JSON.parse(globalThis.__cordis_service_call(name, key, JSON.stringify(args)));
+            },
             set() { throw new Error('sandbox service views are read-only'); }
         });
     };
@@ -1262,6 +1401,7 @@ const FACADE_PREAMBLE: &str = r#"
         },
         schemas: () => service('tools', false).schemas(),
         get: (name) => service('tools', false).get(name),
+        execute: (name, args, sessionId) => service('tools', false).execute(name, args, sessionId),
     };
     const ctx = new Proxy({}, {
         get(_, prop) {

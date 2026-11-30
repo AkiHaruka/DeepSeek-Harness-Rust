@@ -840,6 +840,7 @@ dependencies = [
  "dsh-fs",
  "dsh-gateway",
  "dsh-llm",
+ "dsh-mcp",
  "dsh-preset",
  "dsh-sandbox",
  "dsh-session",
