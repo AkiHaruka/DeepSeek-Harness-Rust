@@ -9,11 +9,14 @@ use dsh_agent::AgentRegistry;
 use dsh_boot::ConfigEditorService;
 use dsh_commands::CommandsService;
 use dsh_cordis::{BoxFuture, Context, Disposer};
-use dsh_llm::ToolSchema;
+use dsh_credentials::CredentialsService;
+use dsh_llm::{LlmRuntime, ToolSchema};
 use dsh_preset::AgentPresetRegistry;
 use dsh_sandbox::PermissionPresetsService;
 use dsh_settings::SettingsForms;
-use dsh_system_prompt::SystemPromptService;
+use dsh_skill::SkillService;
+use dsh_storage::{StorageJsonService, WorkspaceRegistryService};
+use dsh_system_prompt::{PromptSectionSpec, SystemPromptService};
 use dsh_tools::{ToolDefinition, ToolExecution, ToolExecutionResult, ToolsService};
 use parking_lot::{Mutex, RwLock};
 use rquickjs::function::Func;
@@ -668,14 +671,194 @@ impl ActorState {
                 .ctx
                 .get::<SystemPromptService>()
                 .ok_or_else(|| js_error("systemPrompt service not available"))?;
-            let model = args
-                .as_array()
-                .and_then(|args| args.first())
+            match method {
+                "assemble" => {
+                    let model = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    json!(service.assemble(model))
+                }
+                "addSection" => {
+                    let raw_spec = positional.first().cloned().unwrap_or(Value::Null);
+                    let obj = raw_spec
+                        .as_object()
+                        .ok_or_else(|| js_error("systemPrompt.addSection expects an object"))?;
+                    let section_name = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| js_error("systemPrompt.addSection requires a non-empty name"))?
+                        .to_string();
+                    let text = obj
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| js_error("systemPrompt.addSection requires text"))?
+                        .to_string();
+                    let order = obj
+                        .get("order")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let spec = PromptSectionSpec {
+                        name: section_name,
+                        order,
+                        text,
+                        interpolate: obj
+                            .get("interpolate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        complete: obj
+                            .get("complete")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        replacement: obj
+                            .get("replacement")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        retirement: obj
+                            .get("retirement")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    };
+                    let disposer = service
+                        .add_section_spec(&self.ctx, spec)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    self.disposers.lock().push(disposer);
+                    Value::Null
+                }
+                _ => return Err(js_error(&format!("systemPrompt.{method} is not exposed"))),
+            }
+        } else if name == "llm" {
+            let service = self
+                .ctx
+                .get::<LlmRuntime>()
+                .ok_or_else(|| js_error("llm service not available"))?;
+            match method {
+                "listProviders" => serde_json::to_value(service.list_providers())
+                    .map_err(|error| js_error(&error.to_string()))?,
+                "retryPolicyFor" => {
+                    let provider = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    serde_json::to_value(service.retry_policy_for(provider))
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("llm.{method} is not exposed"))),
+            }
+        } else if name == "storage" {
+            let service = self
+                .ctx
+                .get::<StorageJsonService>()
+                .ok_or_else(|| js_error("storage service not available"))?;
+            let domain = positional
+                .first()
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             match method {
-                "assemble" => json!(service.assemble(model)),
-                _ => return Err(js_error(&format!("systemPrompt.{method} is not exposed"))),
+                "readDomain" => service
+                    .read_domain::<Value>(domain)
+                    .map_err(|error| js_error(&error.to_string()))?
+                    .unwrap_or(Value::Null),
+                "writeDomain" => {
+                    let value = positional.get(1).cloned().unwrap_or(Value::Null);
+                    service
+                        .write_domain(domain, &value)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    Value::Null
+                }
+                "readRecord" => {
+                    let key = positional
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    service
+                        .read_record::<Value>(domain, key)
+                        .map_err(|error| js_error(&error.to_string()))?
+                        .unwrap_or(Value::Null)
+                }
+                "writeRecord" => {
+                    let key = positional
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let value = positional.get(2).cloned().unwrap_or(Value::Null);
+                    service
+                        .write_record(domain, key, &value)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    Value::Null
+                }
+                "deleteRecord" => {
+                    let key = positional
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    service
+                        .delete_record(domain, key)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    Value::Null
+                }
+                _ => return Err(js_error(&format!("storage.{method} is not exposed"))),
+            }
+        } else if name == "workspaceRegistry" || name == "workspaces" {
+            let service = self
+                .ctx
+                .get::<WorkspaceRegistryService>()
+                .ok_or_else(|| js_error("workspaceRegistry service not available"))?;
+            match method {
+                "list" => serde_json::to_value(service.list())
+                    .map_err(|error| js_error(&error.to_string()))?,
+                "get" => {
+                    let id = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    serde_json::to_value(service.get(id))
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("{name}.{method} is not exposed"))),
+            }
+        } else if name == "skills" {
+            let service = self
+                .ctx
+                .get::<SkillService>()
+                .ok_or_else(|| js_error("skills service not available"))?;
+            match method {
+                "list" => serde_json::to_value(service.list())
+                    .map_err(|error| js_error(&error.to_string()))?,
+                "get" => {
+                    let skill_name = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    serde_json::to_value(service.get(skill_name))
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("skills.{method} is not exposed"))),
+            }
+        } else if name == "credentials" {
+            let service = self
+                .ctx
+                .get::<CredentialsService>()
+                .ok_or_else(|| js_error("credentials service not available"))?;
+            match method {
+                "has" => {
+                    let key = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    json!(service.read_record(key).is_some())
+                }
+                "describe" => {
+                    let ref_name = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    serde_json::to_value(service.describe(ref_name))
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("credentials.{method} is not exposed"))),
             }
         } else if name == "agentPresets" {
             let service = self
