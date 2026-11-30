@@ -4,7 +4,14 @@
 //! - OpenAI Responses API (`/responses`)
 //! - Anthropic Messages API (`/messages`)
 //!   aligned with `@deepseek-ai/dsh-llm-pi-ai`.
-// Catalog directory inheritance remains unported in this change.
+//!
+//! Route defaults come from the installed pi-ai catalog: `provider_data` carries
+//! the generated endpoint and environment metadata, and `catalog` materializes a
+//! route's models from the catalog entry under the profile's own entries. A
+//! route pi-ai has never heard of stays fully describable from configuration.
+
+pub mod catalog;
+pub mod provider_data;
 
 mod image_policy;
 mod replay;
@@ -43,6 +50,8 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
 pub const DEFAULT_MAX_TOKENS: u32 = 128_000;
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Modalities assumed for a model neither configuration nor the catalog declares.
+pub const DEFAULT_INPUT: &[&str] = &["text"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -60,7 +69,28 @@ pub enum ProtocolKind {
     AnthropicMessages,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ProtocolKind {
+    /// The pi-ai wire-protocol name this kind speaks.
+    pub fn api_name(self) -> &'static str {
+        match self {
+            ProtocolKind::OpenAiChatCompletions => "openai-completions",
+            ProtocolKind::OpenAiResponses => "openai-responses",
+            ProtocolKind::AnthropicMessages => "anthropic-messages",
+        }
+    }
+
+    /// The protocol kind a pi-ai wire-protocol name names, when this port speaks it.
+    pub fn from_api_name(api: &str) -> Option<Self> {
+        match api {
+            "openai-completions" => Some(ProtocolKind::OpenAiChatCompletions),
+            "openai-responses" => Some(ProtocolKind::OpenAiResponses),
+            "anthropic-messages" => Some(ProtocolKind::AnthropicMessages),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PiAiModelProfile {
     pub id: String,
@@ -86,6 +116,77 @@ pub struct PiAiModelProfile {
     pub input_limits: Option<Value>,
 }
 
+/// Customization of one installed catalog model, keyed by its id in the
+/// route's `modelOverrides` dict.
+///
+/// The fields are the ones a `models` entry may set, with the id living in the
+/// key. Unlike a `models` list, overrides leave the rest of the catalog serving
+/// untouched, which is what makes "correct one model, keep the other
+/// thirty-seven" a three-line edit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiAiModelOverride {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default, rename = "input", alias = "inputModalities")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    pub reasoning_efforts: Option<HashMap<String, Option<String>>>,
+    #[serde(default)]
+    pub compat: Option<Value>,
+    #[serde(default)]
+    pub system_prompt_update: Option<SystemPromptUpdate>,
+    #[serde(default)]
+    pub tool_update: Option<ToolUpdate>,
+    #[serde(default, rename = "inputLimits")]
+    pub input_limits: Option<Value>,
+    /// Keys this override does not declare, kept so one carrying its own `id` is refused.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl PiAiModelOverride {
+    /// Apply this override over a model entry, field by field.
+    pub fn apply(&self, profile: &mut PiAiModelProfile) {
+        if let Some(name) = &self.name {
+            profile.name = Some(name.clone());
+        }
+        if let Some(description) = &self.description {
+            profile.description = Some(description.clone());
+        }
+        if let Some(value) = self.context_window {
+            profile.context_window = Some(value);
+        }
+        if let Some(value) = self.max_tokens {
+            profile.max_tokens = Some(value);
+        }
+        if let Some(input) = &self.input_modalities {
+            profile.input_modalities = Some(input.clone());
+        }
+        if let Some(efforts) = &self.reasoning_efforts {
+            profile.reasoning_efforts = Some(efforts.clone());
+        }
+        if let Some(compat) = &self.compat {
+            profile.compat = Some(compat.clone());
+        }
+        if self.system_prompt_update.is_some() {
+            profile.system_prompt_update = self.system_prompt_update;
+        }
+        if self.tool_update.is_some() {
+            profile.tool_update = self.tool_update;
+        }
+        if let Some(limits) = &self.input_limits {
+            profile.input_limits = Some(limits.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PiAiProviderProfile {
@@ -106,6 +207,8 @@ pub struct PiAiProviderProfile {
     #[serde(default)]
     pub models: Vec<PiAiModelProfile>,
     #[serde(default)]
+    pub model_overrides: Option<BTreeMap<String, PiAiModelOverride>>,
+    #[serde(default)]
     pub stream_idle_timeout_ms: Option<u64>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -113,6 +216,11 @@ pub struct PiAiProviderProfile {
     pub default_context_window: Option<u64>,
     #[serde(default)]
     pub default_max_tokens: Option<u32>,
+    /// Request modalities for a model neither its entry nor the catalog declares.
+    /// A fallback like the capacities above, not an override: a catalog model
+    /// keeps the modalities the catalog records for it.
+    #[serde(default)]
+    pub default_input: Option<Vec<String>>,
     #[serde(default)]
     pub max_image_bytes: Option<usize>,
     #[serde(default)]
@@ -153,13 +261,20 @@ struct PiAiRouteAdapter {
     provider_id: String,
     profile: PiAiProviderProfile,
     client: Client,
+    /// This route's materialized catalog: the catalog entry under the profile's own.
+    models: Vec<catalog::ResolvedCatalogModel>,
 }
 
+/// The output cap a request carries: the caller's own value, then the cap the
+/// deployment configured for this model.
+///
+/// A catalog capability never lands here — materializing one would start
+/// capping every request at a number nobody picked.
 fn resolve_request_max_tokens(
     requested: Option<u32>,
-    model: Option<&PiAiModelProfile>,
+    model: Option<&catalog::ResolvedCatalogModel>,
 ) -> Option<u32> {
-    requested.or_else(|| model.and_then(|model| model.max_tokens))
+    requested.or_else(|| model.and_then(|model| model.configured_max_tokens))
 }
 
 fn insert_optional_max_tokens(body: &mut Value, field: &str, max_tokens: Option<u32>) {
@@ -168,7 +283,9 @@ fn insert_optional_max_tokens(body: &mut Value, field: &str, max_tokens: Option<
     }
 }
 
-fn openai_completions_max_tokens_field(model: Option<&PiAiModelProfile>) -> &'static str {
+fn openai_completions_max_tokens_field(
+    model: Option<&catalog::ResolvedCatalogModel>,
+) -> &'static str {
     match model
         .and_then(|model| model.compat.as_ref())
         .and_then(|compat| compat.get("maxTokensField"))
@@ -200,7 +317,7 @@ fn map_openai_finish_reason(reason: Option<&str>) -> Result<FinishReason, LlmErr
 }
 
 fn resolve_reasoning_effort<'a>(
-    model: Option<&'a PiAiModelProfile>,
+    model: Option<&'a catalog::ResolvedCatalogModel>,
     effort: &'a str,
 ) -> Option<&'a str> {
     match model.and_then(|model| model.reasoning_efforts.as_ref()) {
@@ -230,6 +347,70 @@ fn builtin_route_defaults(provider_id: &str) -> Option<(ProtocolKind, &'static s
 }
 
 impl PiAiRouteAdapter {
+    /// Register one configured route, materializing its catalog first.
+    ///
+    /// Write-path validation is strict, exactly as the upstream settings path
+    /// is: a route that cannot serve a request is refused here rather than at
+    /// the first stream call, naming the settings key at fault.
+    fn new(
+        ctx: Context,
+        provider_id: String,
+        profile: PiAiProviderProfile,
+        client: Client,
+    ) -> Result<Self, catalog::PiAiCatalogError> {
+        let default_input = profile.default_input.clone().unwrap_or_else(|| {
+            DEFAULT_INPUT
+                .iter()
+                .map(|modality| (*modality).to_string())
+                .collect()
+        });
+        // Nothing sits below the route value, so an empty list states no answer
+        // anything could take, and is refused where it is written.
+        if default_input.is_empty() {
+            return Err(catalog::PiAiCatalogError::new(format!(
+                "llm-pi-ai: provider \"{provider_id}\" defaultInput must name at least one modality"
+            )));
+        }
+        let builtin = builtin_route_defaults(&provider_id);
+        let fallback_base_url = builtin
+            .map(|(_, url)| url)
+            .or_else(|| {
+                provider_data::provider_data(&provider_id).and_then(|data| data.default_base_url)
+            });
+        let request = catalog::RouteCatalogRequest {
+            provider: &provider_id,
+            protocol: profile.protocol,
+            base_url: profile.base_url.as_deref(),
+            models: (!profile.models.is_empty()).then_some(profile.models.as_slice()),
+            model_overrides: profile.model_overrides.as_ref(),
+            default_input: &default_input,
+            default_context_window: profile
+                .default_context_window
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            default_max_tokens: profile.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            fallback_base_url,
+        };
+        let resolved = catalog::resolve_route_models(&request, catalog::CatalogValidation::Strict)?;
+        Ok(Self {
+            ctx,
+            provider_id,
+            profile,
+            client,
+            models: resolved.models,
+        })
+    }
+
+    /// The materialized catalog entry for one model id of this route.
+    fn model(&self, model_id: &str) -> Option<&catalog::ResolvedCatalogModel> {
+        self.models.iter().find(|model| model.id == model_id)
+    }
+
+    /// The wire protocol this route's requests are built for.
+    ///
+    /// One protocol per route: the port speaks three of them and dispatches per
+    /// route, while pi-ai dispatches per model. A catalog model whose own api
+    /// differs still resolves for metadata, and streams correctly once the route
+    /// names the protocol its endpoint actually speaks.
     fn resolved_protocol(&self) -> ProtocolKind {
         self.profile
             .protocol
@@ -237,7 +418,17 @@ impl PiAiRouteAdapter {
             .unwrap_or(ProtocolKind::OpenAiChatCompletions)
     }
 
-    fn resolved_base_url(&self) -> Result<String, LlmError> {
+    /// The endpoint this route's requests go to.
+    ///
+    /// The configured route value wins, then the port's built-in route default,
+    /// then the materialized model's own catalog endpoint, then the catalog
+    /// provider's, then the generated provider metadata — the same chain the
+    /// upstream resolver walks, with the port's built-in defaults kept where
+    /// they already answered.
+    fn resolved_base_url(
+        &self,
+        model: Option<&catalog::ResolvedCatalogModel>,
+    ) -> Result<String, LlmError> {
         if let Some(ref b) = self.profile.base_url
             && !b.trim().is_empty()
         {
@@ -245,6 +436,22 @@ impl PiAiRouteAdapter {
         }
         if let Some((_, b)) = builtin_route_defaults(&self.provider_id) {
             return Ok(b.to_string());
+        }
+        if let Some(model) = model
+            && !model.base_url.trim().is_empty()
+        {
+            return Ok(model.base_url.clone());
+        }
+        if let Some(base) = catalog::catalog_provider(&self.provider_id)
+            .and_then(|provider| provider.base_url.clone())
+            && !base.trim().is_empty()
+        {
+            return Ok(base);
+        }
+        if let Some(base) = provider_data::provider_data(&self.provider_id)
+            .and_then(|data| data.default_base_url)
+        {
+            return Ok(base.to_string());
         }
         Err(LlmError::new(
             format!(
@@ -365,8 +572,11 @@ impl PiAiRouteAdapter {
         Ok(hdrs)
     }
 
-    fn endpoint_url(&self) -> Result<String, LlmError> {
-        let resolved_base = self.resolved_base_url()?;
+    fn endpoint_url(
+        &self,
+        model: Option<&catalog::ResolvedCatalogModel>,
+    ) -> Result<String, LlmError> {
+        let resolved_base = self.resolved_base_url(model)?;
         let base = resolved_base.trim_end_matches('/');
         let endpoint = match self.resolved_protocol() {
             ProtocolKind::OpenAiChatCompletions => {
@@ -438,11 +648,7 @@ impl PiAiRouteAdapter {
     }
 
     fn build_request_body(&self, opts: &GenerateOptions) -> Value {
-        let model = self
-            .profile
-            .models
-            .iter()
-            .find(|model| model.id == opts.model);
+        let model = self.model(&opts.model);
         let max_tokens = resolve_request_max_tokens(opts.max_tokens, model);
         let reasoning_effort = opts
             .reasoning_effort
@@ -881,19 +1087,14 @@ impl LlmAdapter for PiAiRouteAdapter {
         Box::pin(async move {
             let _ = self.resolve_api_key()?;
             Ok(self
-                .profile
                 .models
                 .iter()
-                .map(|m| LlmModelInfo {
+                .map(|model| LlmModelInfo {
                     provider: self.provider_id.clone(),
-                    id: m.id.clone(),
-                    name: m.name.clone().unwrap_or_else(|| m.id.clone()),
-                    description: m.description.clone(),
-                    input_modalities: Some(
-                        m.input_modalities
-                            .clone()
-                            .unwrap_or_else(|| vec!["text".into()]),
-                    ),
+                    id: model.id.clone(),
+                    name: model.name.clone(),
+                    description: model.description.clone(),
+                    input_modalities: Some(model.input.clone()),
                 })
                 .collect())
         })
@@ -905,20 +1106,24 @@ impl LlmAdapter for PiAiRouteAdapter {
     ) -> BoxFuture<'a, Result<LlmResolvedModelInfo, LlmError>> {
         let model_id = model.to_string();
         Box::pin(async move {
-            let found = self.profile.models.iter().find(|m| m.id == model_id);
+            let found = self.model(&model_id);
             Ok(LlmResolvedModelInfo {
                 provider: self.provider_id.clone(),
                 id: model_id.clone(),
-                name: found.and_then(|m| m.name.clone()).unwrap_or(model_id),
+                name: found
+                    .map(|model| model.name.clone())
+                    .unwrap_or_else(|| model_id.clone()),
                 context: Some(LlmModelContext {
                     context_window: found
-                        .and_then(|m| m.context_window)
+                        .map(|model| model.context_window)
                         .or(self.profile.default_context_window)
                         .unwrap_or(DEFAULT_CONTEXT_WINDOW),
                 }),
-                default_max_tokens: found.and_then(|m| m.max_tokens),
-                system_prompt_update: found.and_then(|m| m.system_prompt_update),
-                tool_update: found.and_then(|m| m.tool_update),
+                // Only a cap the deployment configured is a request default; the
+                // catalog's maxTokens sizes the model and stops there.
+                default_max_tokens: found.and_then(|model| model.configured_max_tokens),
+                system_prompt_update: found.and_then(|model| model.system_prompt_update),
+                tool_update: found.and_then(|model| model.tool_update),
             })
         })
     }
@@ -934,14 +1139,14 @@ impl LlmAdapter for PiAiRouteAdapter {
             let has_image = options.messages.iter().any(|message| {
                 message.content().iter().any(|block| matches!(block, ContentBlock::Image { .. }))
             });
-            let input_modalities = self.profile.models.iter().find(|model| model.id == options.model)
-                .and_then(|model| model.input_modalities.as_deref());
+            let model = self.model(&options.model);
+            let input_modalities = model.map(|model| model.input.as_slice());
             image_policy::validate_capability(has_image, input_modalities, self.ctx.get::<AttachmentStore>().is_some())?;
             let api_key = self.resolve_api_key()?;
             let headers = self
                 .prepare_headers(&options.model, api_key.as_deref())
                 .await?;
-            let url = self.endpoint_url()?;
+            let url = self.endpoint_url(model)?;
             let body = self.build_request_body(&options);
             let cancel = options.cancel.clone();
             let protocol = self.resolved_protocol();
@@ -1568,12 +1773,14 @@ impl Plugin for LlmPiAiPlugin {
             let disposers: Arc<RwLock<Vec<Disposer>>> = Arc::new(RwLock::new(Vec::new()));
             let client = Client::new();
             for (provider_id, profile) in cfg.providers {
-                let adapter = Arc::new(PiAiRouteAdapter {
-                    ctx: ctx.clone(),
+                // Strict, like the upstream settings write path: a route that
+                // cannot serve a request is refused here, naming the key at fault.
+                let adapter = Arc::new(PiAiRouteAdapter::new(
+                    ctx.clone(),
                     provider_id,
                     profile,
-                    client: client.clone(),
-                });
+                    client.clone(),
+                )?);
                 let d = runtime.register_adapter(adapter)?;
                 disposers.write().push(d);
             }
@@ -1631,18 +1838,56 @@ mod tests {
         );
     }
 
+    /// Materialize one route exactly as registration does, with a chosen validation.
+    fn materialize_with(
+        provider: &str,
+        profile: Value,
+        validation: catalog::CatalogValidation,
+    ) -> Result<catalog::RouteCatalog, catalog::PiAiCatalogError> {
+        let profile: PiAiProviderProfile = serde_json::from_value(profile).unwrap();
+        let default_input: Vec<String> = profile.default_input.clone().unwrap_or_else(|| {
+            DEFAULT_INPUT
+                .iter()
+                .map(|modality| (*modality).to_string())
+                .collect()
+        });
+        let request = catalog::RouteCatalogRequest {
+            provider,
+            protocol: profile.protocol,
+            base_url: profile.base_url.as_deref(),
+            models: (!profile.models.is_empty()).then_some(profile.models.as_slice()),
+            model_overrides: profile.model_overrides.as_ref(),
+            default_input: &default_input,
+            default_context_window: profile
+                .default_context_window
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            default_max_tokens: profile.default_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            fallback_base_url: builtin_route_defaults(provider).map(|(_, url)| url),
+        };
+        catalog::resolve_route_models(&request, validation)
+    }
+
+    /// Materialize one route under strict validation.
+    fn materialize(provider: &str, profile: Value) -> catalog::RouteCatalog {
+        materialize_with(provider, profile, catalog::CatalogValidation::Strict).unwrap()
+    }
+
     #[test]
     fn provider_retry_policy_uses_configured_mode() {
         let ctx = Context::root();
-        let adapter = PiAiRouteAdapter {
+        let adapter = PiAiRouteAdapter::new(
             ctx,
-            provider_id: "test".into(),
-            profile: serde_json::from_value(json!({
+            "test".into(),
+            serde_json::from_value(json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m" }],
                 "retryPolicy": {"mode": "always"}
             }))
             .unwrap(),
-            client: Client::new(),
-        };
+            Client::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             adapter.retry_policy().unwrap().mode,
@@ -1653,11 +1898,12 @@ mod tests {
     #[test]
     fn model_reasoning_efforts_map_wire_values_and_suppress_null_efforts() {
         let ctx = Context::root();
-        let adapter = PiAiRouteAdapter {
+        let adapter = PiAiRouteAdapter::new(
             ctx,
-            provider_id: "test".into(),
-            profile: serde_json::from_value(json!({
+            "test".into(),
+            serde_json::from_value(json!({
                 "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
                 "models": [{
                     "id": "m",
                     "reasoningEfforts": {"off": null, "high": "high"},
@@ -1665,8 +1911,9 @@ mod tests {
                 }]
             }))
             .unwrap(),
-            client: Client::new(),
-        };
+            Client::new(),
+        )
+        .unwrap();
 
         let build_body = |effort: &str| {
             adapter.build_request_body(&GenerateOptions {
@@ -1691,7 +1938,7 @@ mod tests {
         let off = build_body("off");
         assert!(off.get("reasoning_effort").is_none());
         assert_eq!(
-            adapter.profile.models[0].compat,
+            adapter.models[0].compat,
             Some(json!({"supportsDeveloperRole": true}))
         );
     }
@@ -1712,63 +1959,107 @@ mod tests {
 
     #[test]
     fn request_max_tokens_uses_only_explicit_model_or_request_value() {
-        let declared_model: PiAiModelProfile =
-            serde_json::from_value(json!({"id":"m","maxTokens":4096})).unwrap();
+        let declared = materialize(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m", "maxTokens": 4096 }]
+            }),
+        );
         let mut declared_body = json!({});
         insert_optional_max_tokens(
             &mut declared_body,
             "max_tokens",
-            resolve_request_max_tokens(None, Some(&declared_model)),
+            resolve_request_max_tokens(None, declared.models.first()),
         );
         assert_eq!(declared_body, json!({"max_tokens":4096}));
 
-        let undeclared_model: PiAiModelProfile = serde_json::from_value(json!({"id":"m"})).unwrap();
+        let undeclared = materialize(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m" }]
+            }),
+        );
         let mut undeclared_body = json!({});
         insert_optional_max_tokens(
             &mut undeclared_body,
             "max_tokens",
-            resolve_request_max_tokens(None, Some(&undeclared_model)),
+            resolve_request_max_tokens(None, undeclared.models.first()),
         );
         assert_eq!(undeclared_body, json!({}));
 
-        let route_with_default = PiAiProviderProfile {
-            default_max_tokens: Some(8192),
-            models: vec![undeclared_model.clone()],
-            ..serde_json::from_value(json!({})).unwrap()
-        };
+        // The route fallback sizes the model; it is a capability, not a request
+        // default, so it never reaches the wire on its own.
+        let route_with_default = materialize(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "defaultMaxTokens": 8192,
+                "models": [{ "id": "m" }]
+            }),
+        );
+        assert_eq!(route_with_default.models[0].max_tokens, 8192);
         let mut route_default_body = json!({});
         insert_optional_max_tokens(
             &mut route_default_body,
             "max_tokens",
-            resolve_request_max_tokens(
-                None,
-                route_with_default
-                    .models
-                    .iter()
-                    .find(|model| model.id == "m"),
-            ),
+            resolve_request_max_tokens(None, route_with_default.models.first()),
         );
         assert_eq!(route_default_body, json!({}));
+
+        // A catalog capability behaves the same way: inherited, never sent.
+        let catalogued = materialize("deepseek", json!({ "models": [{ "id": "deepseek-flash" }] }));
+        assert_eq!(catalogued.models[0].max_tokens, 384_000);
+        assert_eq!(catalogued.models[0].configured_max_tokens, None);
+        assert!(catalogued.configured_max_tokens.is_empty());
+        let mut catalogued_body = json!({});
+        insert_optional_max_tokens(
+            &mut catalogued_body,
+            "max_tokens",
+            resolve_request_max_tokens(None, catalogued.models.first()),
+        );
+        assert_eq!(catalogued_body, json!({}));
     }
 
     #[test]
     fn openai_completions_uses_upstream_max_tokens_compat_field() {
-        let default_model: PiAiModelProfile = serde_json::from_value(json!({"id":"m"})).unwrap();
-        let compat_model: PiAiModelProfile = serde_json::from_value(json!({
-            "id":"m",
-            "compat":{"maxTokensField":"max_tokens"}
-        }))
-        .unwrap();
+        let plain = materialize(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m" }]
+            }),
+        );
+        let compat = materialize(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m", "compat": {"maxTokensField": "max_tokens"} }]
+            }),
+        );
 
         assert_eq!(
-            openai_completions_max_tokens_field(Some(&default_model)),
+            openai_completions_max_tokens_field(plain.models.first()),
             "max_completion_tokens"
         );
         assert_eq!(
-            openai_completions_max_tokens_field(Some(&compat_model)),
+            openai_completions_max_tokens_field(compat.models.first()),
             "max_tokens"
         );
         assert_eq!(openai_completions_max_tokens_field(None), "max_completion_tokens");
+
+        // The installed catalog entry answers when the profile stays silent.
+        let catalogued = materialize("deepseek", json!({ "models": [{ "id": "deepseek-flash" }] }));
+        assert_eq!(
+            openai_completions_max_tokens_field(catalogued.models.first()),
+            "max_tokens"
+        );
     }
 
     #[test]
@@ -1841,7 +2132,18 @@ mod tests {
             let ctx = Context::root();
             LlmRuntime::new(ctx.clone());
             LlmPiAiPlugin
-                .apply(&ctx, json!({"providers":{"p":{"protocol":protocol,"models":[{"id":"m"}]}}}))
+                .apply(
+                    &ctx,
+                    json!({
+                        "providers": {
+                            "p": {
+                                "protocol": protocol,
+                                "baseURL": "https://acme.test",
+                                "models": [{ "id": "m" }]
+                            }
+                        }
+                    }),
+                )
                 .await
                 .unwrap();
             let result = ctx
@@ -2113,4 +2415,126 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.context.unwrap().context_window, 1_000_000);
     }
+
+    #[tokio::test]
+    async fn resolve_model_reports_the_materialized_catalog_and_only_configured_caps() {
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "providers": {
+                        "deepseek": {
+                            "modelOverrides": { "deepseek-flash": { "maxTokens": 4096 } }
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+
+        let overridden = llm.resolve_model("deepseek", "deepseek-flash").await.unwrap();
+        assert_eq!(overridden.name, "DeepSeek V4.1 Flash");
+        assert_eq!(overridden.context.unwrap().context_window, 1_000_000);
+        // An explicitly configured cap is the request default.
+        assert_eq!(overridden.default_max_tokens, Some(4096));
+
+        let sibling = llm.resolve_model("deepseek", "deepseek-v4-pro").await.unwrap();
+        assert_eq!(sibling.name, "DeepSeek V4 Pro");
+        assert_eq!(sibling.context.unwrap().context_window, 1_000_000);
+        // The catalog's maxTokens sizes the model and never becomes a request cap.
+        assert_eq!(sibling.default_max_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn list_models_serves_the_installed_catalog_for_a_bare_route() {
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(&ctx, json!({ "providers": { "deepseek": { "apiKey": "test-key" } } }))
+            .await
+            .unwrap();
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        let models = llm
+            .get_adapter("deepseek")
+            .unwrap()
+            .list_models()
+            .await
+            .unwrap();
+
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["deepseek-flash", "deepseek-v4-pro"]);
+        assert_eq!(models[0].name, "DeepSeek V4.1 Flash");
+        assert_eq!(
+            models[0].input_modalities.as_deref(),
+            Some(&["text".to_owned(), "image".to_owned()][..])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renamed_catalog_provider_is_a_declared_route_without_catalog_defaults() {
+        // Catalogs are keyed by route, not by the provider a route was copied
+        // from: renaming is declaring, so the entry's own fields answer.
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({
+                    "providers": {
+                        "opencode-go-1": {
+                            "api": "openai-responses",
+                            "baseURL": "https://opencode.ai/inference/go",
+                            "models": [{ "id": "hy4-flash-free" }]
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let llm = ctx.get::<LlmRuntime>().unwrap();
+        let info = llm
+            .resolve_model("opencode-go-1", "hy4-flash-free")
+            .await
+            .unwrap();
+        assert_eq!(info.name, "hy4-flash-free");
+        assert_eq!(info.context.unwrap().context_window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(info.default_max_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn registration_refuses_an_unserviceable_route_and_an_empty_default_input() {
+        let ctx = Context::root();
+        LlmRuntime::new(ctx.clone());
+        let undeclared = LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({ "providers": { "acme-gateway": { "models": [{ "id": "m" }] } } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            undeclared
+                .to_string()
+                .contains("model \"m\" needs an api; the installed catalog does not describe it"),
+            "{undeclared}"
+        );
+
+        let empty_input = LlmPiAiPlugin
+            .apply(
+                &ctx,
+                json!({ "providers": { "deepseek": { "defaultInput": [] } } }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            empty_input
+                .to_string()
+                .contains("provider \"deepseek\" defaultInput must name at least one modality"),
+            "{empty_input}"
+        );
+    }
+
 }
