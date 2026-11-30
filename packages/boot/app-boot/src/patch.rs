@@ -35,6 +35,7 @@ pub const JS_EXPR_KEY: &str = "$dshJsExpr";
 /// Rewrite YAML `!!js` secondary tags at value positions into `!js` without touching
 /// quoted strings, comments, or literal/folded block scalars (`|` / `>`).
 pub fn normalize_js_tags(yaml: &str) -> String {
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
     let mut out = String::with_capacity(yaml.len());
     let mut block_scalar_indent: Option<usize> = None;
 
@@ -128,6 +129,10 @@ fn rewrite_line_js_tag(line: &str) -> String {
         if !in_single && b == b'"' {
             in_double = !in_double;
             i += 1;
+            continue;
+        }
+        if b >= 0x80 {
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         if !in_single && !in_double {
@@ -383,3 +388,15 @@ pub fn flatten_entries(entries: &[EntryOptions], ctx: &ContextLike) -> Vec<Entry
 }
 
 pub struct ContextLike;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_js_tags_strips_utf8_bom_and_handles_multibyte_chars() {
+        let input = "\u{feff}# 中文注释\nfoo: !!js ctx.bar # 尾部中文\nbaz: 中文\n";
+        let out = normalize_js_tags(input);
+        assert_eq!(out, "# 中文注释\nfoo: !js ctx.bar # 尾部中文\nbaz: 中文\n");
+    }
+}
