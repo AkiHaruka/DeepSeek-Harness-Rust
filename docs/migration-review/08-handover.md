@@ -36,6 +36,11 @@
 
 - `align-team-oauth-credentials`：MCP OAuth durable credential layer（merge `01c50df`）。
 - `align-team-piai-catalog`：pi-ai catalog 数据与继承合并（merge `2a5ed3e`）。
+- `align-codex-piai-compat`：typed compat gates/diagnostics 与 per-model protocol dispatch（merge `3a62de0`），53 项包测试与全量门禁通过，两条 live route 回归 `pong`。
+
+## 进行中
+
+- `align-codex-oauth-interaction`：authorization service、OAuth attempt/discovery/registration/callback/exchange/refresh、public callback、manager/transport/generation 集成；正在补本地假端点回归测试。
 
 ## 流程约定（本轮踩坑后固化）
 
