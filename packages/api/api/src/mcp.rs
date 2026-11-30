@@ -19,6 +19,18 @@ fn extract_name_param(params: &Value) -> Result<String, RpcFailure> {
         .ok_or_else(|| RpcFailure::new("invalid_params", "missing non-empty server name"))
 }
 
+fn extract_attempt_id_param(params: &Value) -> Result<String, RpcFailure> {
+    params
+        .get("id")
+        .or_else(|| params.get("args").and_then(|args| args.get(1)))
+        .or_else(|| params.as_array().and_then(|args| args.get(1)))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| RpcFailure::new("invalid_params", "missing non-empty authorization id"))
+}
+
 pub struct McpControllerPlugin;
 
 impl Plugin for McpControllerPlugin {
@@ -104,6 +116,65 @@ impl Plugin for McpControllerPlugin {
 
             {
                 let ctx_c = ctx.clone();
+                gateway.register_rpc("mcpManager/startAuthorization", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
+                        let name = extract_name_param(&params)?;
+                        let attempt = mgr.start_authorization(&name).await.map_err(|error| {
+                            RpcFailure::new("mcp_authorization_failed", error.to_string())
+                        })?;
+                        serde_json::to_value(attempt).map_err(|error| {
+                            RpcFailure::new("mcp_authorization_failed", error.to_string())
+                        })
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("mcpManager/cancelAuthorization", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
+                        let name = extract_name_param(&params)?;
+                        let id = extract_attempt_id_param(&params)?;
+                        mgr.cancel_authorization(&name, &id)
+                            .await
+                            .map_err(|error| {
+                                RpcFailure::new("mcp_authorization_failed", error.to_string())
+                            })?;
+                        Ok(Value::Null)
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
+                gateway.register_rpc("mcpManager/signOut", move |params| {
+                    let ctx_c = ctx_c.clone();
+                    Box::pin(async move {
+                        let mgr = get_service::<McpManagerService>(&ctx_c, "mcpManager")
+                            .ok_or_else(|| {
+                                RpcFailure::new("unavailable", "mcpManager not mounted")
+                            })?;
+                        let name = extract_name_param(&params)?;
+                        mgr.sign_out(&name).await.map_err(|error| {
+                            RpcFailure::new("mcp_sign_out_failed", error.to_string())
+                        })?;
+                        Ok(Value::Null)
+                    })
+                });
+            }
+
+            {
+                let ctx_c = ctx.clone();
                 gateway.register_rpc("mcpManager/probe", move |params| {
                     let ctx_c = ctx_c.clone();
                     Box::pin(async move {
@@ -164,5 +235,26 @@ impl Plugin for McpControllerPlugin {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod oauth_rpc_tests {
+    use super::{extract_attempt_id_param, extract_name_param};
+    use serde_json::json;
+
+    #[test]
+    fn extracts_oauth_rpc_parameters_from_object_and_positional_forms() {
+        let params = json!({ "name": " fixture ", "id": " attempt-1 " });
+        assert_eq!(extract_name_param(&params).unwrap(), "fixture");
+        assert_eq!(extract_attempt_id_param(&params).unwrap(), "attempt-1");
+
+        let params = json!({ "args": ["fixture", "attempt-2"] });
+        assert_eq!(extract_name_param(&params).unwrap(), "fixture");
+        assert_eq!(extract_attempt_id_param(&params).unwrap(), "attempt-2");
+
+        let params = json!(["fixture", "attempt-3"]);
+        assert_eq!(extract_name_param(&params).unwrap(), "fixture");
+        assert_eq!(extract_attempt_id_param(&params).unwrap(), "attempt-3");
     }
 }

@@ -21,9 +21,9 @@ pub use manager::{
     render_mcp_resource_result,
 };
 pub use oauth::{
-    MCP_OAUTH_CALLBACK_PATH, McpOAuthAuthorization, McpOAuthState, OAuthCallbackProtocolResult,
-    OAuthCallbackResult, OAuthProtocolError, PkcePair, handle_oauth_callback_query,
-    oauth_error_response,
+    MCP_OAUTH_CALLBACK_PATH, McpOAuthAttemptPhase, McpOAuthAttemptView, McpOAuthAuthorization,
+    McpOAuthState, OAuthCallbackProtocolResult, OAuthCallbackResult, OAuthProtocolError, PkcePair,
+    handle_oauth_callback_query, oauth_error_response,
 };
 pub use oauth_credentials::{
     CLIENT_RECORD_TYPE, ClientInformation, ClientRecord, GRANT_RECORD_TYPE, INSECURE_URL_MESSAGE,
