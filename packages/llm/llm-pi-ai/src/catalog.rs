@@ -14,11 +14,8 @@
 //! Deferred resolution retains their diagnostics so stored catalog drift does
 //! not prevent inspection, repair, or requests to independently valid models.
 //!
-//! Two upstream surfaces are deliberately not ported here: the route-level
-//! compat block with its per-protocol field gates (a model entry's own switches
-//! still override the catalog's, field by field), and per-model wire-protocol
-//! dispatch (the port speaks one protocol per route, chosen the same way it was
-//! before catalog inheritance).
+//! Route and model compatibility switches are resolved per protocol, and each
+//! model retains its own wire protocol unless the route explicitly overrides it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -28,7 +25,10 @@ use dsh_llm::{SystemPromptUpdate, ToolUpdate};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{PiAiModelOverride, PiAiModelProfile, ProtocolKind};
+use crate::{
+    PiAiModelOverride, PiAiModelProfile, ProtocolKind,
+    compat::{PiAiCompatProfile, PiAiModelCompat},
+};
 
 /// Every request modality a pi-ai model may accept.
 ///
@@ -72,7 +72,7 @@ pub struct CatalogModel {
     pub max_tokens: Option<u64>,
     /// pi-ai wire-compatibility switches declared for this model.
     #[serde(default)]
-    pub compat: Option<Value>,
+    pub compat: Option<PiAiModelCompat>,
     /// Per-model image and request limits.
     #[serde(default)]
     pub input_limits: Option<Value>,
@@ -183,6 +183,8 @@ pub struct RouteCatalogRequest<'a> {
     pub models: Option<&'a [PiAiModelProfile]>,
     /// Installed-catalog customizations by model id; only meaningful while models is absent.
     pub model_overrides: Option<&'a BTreeMap<String, PiAiModelOverride>>,
+    /// Route-level compatibility defaults filtered by each model's protocol.
+    pub compat: Option<&'a PiAiCompatProfile>,
     /// Modalities for a model neither the entry nor the catalog declares.
     pub default_input: &'a [String],
     /// Context capacity for a model neither the entry nor the catalog sizes.
@@ -220,7 +222,7 @@ pub struct ResolvedCatalogModel {
     /// Selectable reasoning efforts and their wire spellings.
     pub reasoning_efforts: Option<HashMap<String, Option<String>>>,
     /// pi-ai wire-compatibility switches for this model.
-    pub compat: Option<Value>,
+    pub compat: Option<PiAiModelCompat>,
     /// Per-model image and request limits.
     pub input_limits: Option<Value>,
     /// Harness-only display description carried by the configured entry.
@@ -265,21 +267,55 @@ fn shared_catalog_api(defaults: &'static [CatalogModel]) -> Option<&'static str>
 }
 
 /// Merge configured compat switches over the inherited catalog block, per field.
-fn merge_compat(inherited: Option<Value>, configured: Option<Value>) -> Option<Value> {
+fn merge_compat(
+    inherited: Option<PiAiModelCompat>,
+    configured: Option<&PiAiCompatProfile>,
+) -> Option<PiAiModelCompat> {
     match (inherited, configured) {
         (None, None) => None,
         (Some(block), None) => Some(block),
-        (None, Some(block)) => Some(block),
-        (Some(Value::Object(mut block)), Some(Value::Object(configured))) => {
-            for (field, value) in configured {
-                block.insert(field, value);
-            }
-            Some(Value::Object(block))
-        }
-        (_, Some(configured)) => Some(configured),
+        (None, Some(profile)) => Some(PiAiModelCompat::from_profile(profile)),
+        (Some(block), Some(profile)) => Some(block.merge_profile(profile)),
     }
 }
 
+fn validate_compat(
+    provider: &str,
+    site: &str,
+    compat: Option<&PiAiCompatProfile>,
+) -> Result<(), PiAiCatalogError> {
+    let Some(compat) = compat else {
+        return Ok(());
+    };
+    for (field, value) in compat.raw_entries() {
+        if crate::compat::compat_protocols(field).is_empty() {
+            if crate::compat::compat_field_declared(field) {
+                return Err(invalid(
+                    provider,
+                    format!(
+                        "{site} sets compat \"{field}\", which is not configurable here: pi-ai's installed catalog sets it for the vendors that need it, so name that provider as the route instead"
+                    ),
+                ));
+            }
+            return Err(invalid(
+                provider,
+                format!(
+                    "{site} sets compat \"{field}\", which no wire protocol declares; the configurable switches are {}",
+                    crate::compat::all_offered_compat_fields().join(", ")
+                ),
+            ));
+        }
+        if value.is_null() {
+            return Err(invalid(
+                provider,
+                format!(
+                    "{site} sets compat \"{field}\" with no value; give it one, or remove the key to leave the field to the next layer — the installed catalog entry, then pi-ai's own detection"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 /// Resolution facts shared by every entry of one route.
 struct RouteFacts<'a> {
     request: &'a RouteCatalogRequest<'a>,
@@ -383,6 +419,7 @@ pub fn resolve_route_models(
             "resolves no models; the installed catalog does not describe this route, so its models must be listed in configuration",
         ));
     }
+    validate_compat(provider, "route", request.compat)?;
     let facts = RouteFacts {
         request,
         provider_base_url: provider_base_url.as_deref(),
@@ -410,6 +447,23 @@ pub fn resolve_route_models(
     }
     // A later duplicate invalidates the id, including an earlier resolved entry.
     models.retain(|model| !model_errors.contains_key(&model.id));
+    if let Some(compat) = request.compat {
+        for (field, _) in compat.configured_entries() {
+            let takers = crate::compat::compat_protocols(field);
+            if !models
+                .iter()
+                .any(|model| takers.contains(&model.api.as_str()))
+            {
+                return Err(invalid(
+                    provider,
+                    format!(
+                        "sets compat \"{field}\", but no model on the route speaks a protocol that takes it; it exists on {}",
+                        takers.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
     Ok(RouteCatalog {
         models,
         model_errors,
@@ -426,6 +480,11 @@ fn resolve_entry(
     configured_max_tokens: &mut BTreeMap<String, u32>,
 ) -> Result<ResolvedCatalogModel, PiAiCatalogError> {
     let provider = facts.request.provider;
+    validate_compat(
+        provider,
+        &format!("model \"{}\"", entry.id),
+        entry.compat.as_ref(),
+    )?;
     if entry.id.is_empty() {
         return Err(invalid(provider, "has a model with an empty id"));
     }
@@ -528,9 +587,35 @@ fn resolve_entry(
     // The installed entry's compat matches the entry's OWN api - a route-level
     // api repoint leaves base.compat in the other protocol's shape, so it is
     // inherited only while the resolved api still is the entry's.
+    if let Some(compat) = entry.compat.as_ref() {
+        for (field, _) in compat.configured_entries() {
+            if crate::compat::compat_disposition(&api, field) != Some(true) {
+                let offered = crate::compat::offered_fields(&api);
+                let offered_text = if offered.is_empty() {
+                    "no configurable compat".to_string()
+                } else {
+                    offered.join(", ")
+                };
+                return Err(invalid(
+                    provider,
+                    format!(
+                        "model \"{}\" sets compat \"{field}\", but its api is \"{api}\", which does not take it; that switch exists on {}, and \"{api}\" offers {offered_text}",
+                        entry.id,
+                        crate::compat::compat_protocols(field).join(", ")
+                    ),
+                ));
+            }
+        }
+    }
     let inherited_compat = base
-        .filter(|model| route_api.is_none_or(|api| model.api == api))
+        .filter(|model| model.api == api)
         .and_then(|model| model.compat.clone());
+    let route_compat = facts.request.compat.map(|compat| compat.for_api(&api));
+    let compat = merge_compat(
+        merge_compat(inherited_compat, route_compat.as_ref()),
+        entry.compat.as_ref(),
+    )
+    .filter(|compat| !compat.is_empty());
     Ok(ResolvedCatalogModel {
         id: entry.id.clone(),
         name: entry
@@ -545,7 +630,7 @@ fn resolve_entry(
         configured_max_tokens: entry.max_tokens,
         input,
         reasoning_efforts,
-        compat: merge_compat(inherited_compat, entry.compat.clone()),
+        compat,
         input_limits: entry
             .input_limits
             .clone()
@@ -641,7 +726,7 @@ mod tests {
             out.insert("maxTokens".into(), json!(value));
         }
         if let Some(value) = &model.compat {
-            out.insert("compat".into(), value.clone());
+            out.insert("compat".into(), value.to_value());
         }
         if let Some(value) = &model.input_limits {
             out.insert("inputLimits".into(), value.clone());
@@ -757,6 +842,7 @@ mod tests {
             base_url: profile.base_url.as_deref(),
             models: (!profile.models.is_empty()).then_some(profile.models.as_slice()),
             model_overrides: profile.model_overrides.as_ref(),
+            compat: profile.compat.as_ref(),
             default_input,
             default_context_window: profile
                 .default_context_window
@@ -1059,6 +1145,86 @@ mod tests {
     }
 
     #[test]
+    fn compat_diagnostics_match_the_upstream_text() {
+        let offered = crate::compat::all_offered_compat_fields().join(", ");
+        assert_eq!(
+            message(
+                "acme-gateway",
+                json!({
+                    "protocol": "openai-completions",
+                    "baseURL": "https://acme.test",
+                    "models": [{ "id": "m" }],
+                    "compat": { "openRouterRouting": {} }
+                })
+            ),
+            "llm-pi-ai: provider \"acme-gateway\" route sets compat \"openRouterRouting\", which is not configurable here: pi-ai's installed catalog sets it for the vendors that need it, so name that provider as the route instead"
+        );
+        assert_eq!(
+            message(
+                "acme-gateway",
+                json!({
+                    "protocol": "openai-completions",
+                    "baseURL": "https://acme.test",
+                    "models": [{ "id": "m" }],
+                    "compat": { "supportsDeveloperRole": null }
+                })
+            ),
+            "llm-pi-ai: provider \"acme-gateway\" route sets compat \"supportsDeveloperRole\" with no value; give it one, or remove the key to leave the field to the next layer — the installed catalog entry, then pi-ai's own detection"
+        );
+        assert_eq!(
+            message(
+                "acme-gateway",
+                json!({
+                    "protocol": "openai-completions",
+                    "baseURL": "https://acme.test",
+                    "models": [{ "id": "m" }],
+                    "compat": { "supportsDevelopeRole": true }
+                })
+            ),
+            format!(
+                "llm-pi-ai: provider \"acme-gateway\" route sets compat \"supportsDevelopeRole\", which no wire protocol declares; the configurable switches are {offered}"
+            )
+        );
+        assert_eq!(
+            message(
+                "acme-gateway",
+                json!({
+                    "protocol": "openai-completions",
+                    "baseURL": "https://acme.test",
+                    "models": [{ "id": "m", "compat": { "supportsTemperature": true } }]
+                })
+            ),
+            "llm-pi-ai: provider \"acme-gateway\" model \"m\" sets compat \"supportsTemperature\", but its api is \"openai-completions\", which does not take it; that switch exists on anthropic-messages, and \"openai-completions\" offers supportsStore, supportsDeveloperRole, supportsReasoningEffort, supportsUsageInStreaming, supportsFinishReason, maxTokensField, requiresToolResultName, requiresAssistantAfterToolResult, requiresThinkingAsText, requiresReasoningContentOnAssistantMessages, thinkingFormat, chatTemplateKwargs, chatTemplateArgs, supportsThinkingTokenBudget, thinkingTokenBudgetField, vllmPriority, supportsStrictMode, cacheControlFormat, supportsLongCacheRetention"
+        );
+        assert_eq!(
+            message(
+                "acme-gateway",
+                json!({
+                    "protocol": "openai-completions",
+                    "baseURL": "https://acme.test",
+                    "models": [{ "id": "m" }],
+                    "compat": { "supportsTemperature": true }
+                })
+            ),
+            "llm-pi-ai: provider \"acme-gateway\" sets compat \"supportsTemperature\", but no model on the route speaks a protocol that takes it; it exists on anthropic-messages"
+        );
+    }
+
+    #[test]
+    fn empty_compat_objects_state_nothing() {
+        let resolved = resolve(
+            "acme-gateway",
+            json!({
+                "protocol": "openai-completions",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "m", "compat": { "chatTemplateKwargs": {} } }],
+                "compat": { "chatTemplateArgs": {} }
+            }),
+        );
+        assert!(model(&resolved, "m").compat.is_none());
+    }
+
+    #[test]
     fn a_duplicate_id_is_retained_as_a_diagnostic_instead_of_offered() {
         let deferred = resolve_with(
             "acme-gateway",
@@ -1091,7 +1257,7 @@ mod tests {
         let flash = model(&inherited, "deepseek-flash");
         assert_eq!(
             flash.compat.as_ref().unwrap().get("maxTokensField"),
-            Some(&json!("max_tokens"))
+            Some(json!("max_tokens"))
         );
 
         // A route-level api repoint leaves the catalog block in the other
@@ -1110,9 +1276,54 @@ mod tests {
         assert_eq!(flash.api, "openai-responses");
         assert_eq!(
             flash.compat,
-            Some(json!({ "supportsDeveloperRole": false }))
+            Some(PiAiModelCompat::from_value(json!({ "supportsDeveloperRole": false })).unwrap())
         );
         // The catalog's reasoning map is not protocol-shaped, so it stays.
         assert!(flash.reasoning_efforts.is_some());
+    }
+    #[test]
+    fn compatibility_precedence_is_catalog_then_route_then_model() {
+        let resolved = resolve(
+            "deepseek",
+            json!({
+                "compat": { "supportsDeveloperRole": true },
+                "models": [{
+                    "id": "deepseek-flash",
+                    "compat": { "supportsDeveloperRole": false }
+                }]
+            }),
+        );
+        let flash = model(&resolved, "deepseek-flash");
+        assert_eq!(
+            flash.compat.as_ref().unwrap().get("supportsDeveloperRole"),
+            Some(json!(false))
+        );
+    }
+
+    #[test]
+    fn catalog_only_compat_fields_deserialize_and_survive_resolution() {
+        let catalog_model: CatalogModel = serde_json::from_value(json!({
+            "id": "catalog-only",
+            "name": "Catalog only",
+            "api": "openai-responses",
+            "baseUrl": "https://example.test/v1",
+            "contextWindow": 1000,
+            "maxTokens": 100,
+            "compat": {
+                "supportsAdditionalTools": true,
+                "supportsToolSearch": true,
+                "supportsMidConvoSystemMessages": true,
+                "sessionAffinityFormat": "openai-nosession",
+                "zaiToolStream": true
+            }
+        }))
+        .unwrap();
+        let compat = catalog_model.compat.unwrap();
+        assert_eq!(compat.get("supportsAdditionalTools"), Some(json!(true)));
+        assert_eq!(
+            compat.get("sessionAffinityFormat"),
+            Some(json!("openai-nosession"))
+        );
+        assert_eq!(compat.get("zaiToolStream"), Some(json!(true)));
     }
 }

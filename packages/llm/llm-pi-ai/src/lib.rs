@@ -11,6 +11,7 @@
 //! route pi-ai has never heard of stays fully describable from configuration.
 
 pub mod catalog;
+pub mod compat;
 pub mod provider_data;
 
 mod image_policy;
@@ -25,17 +26,17 @@ use base64::engine::general_purpose::STANDARD;
 use dsh_attachment::AttachmentStore;
 use dsh_cordis::{BoxFuture, Context, Disposer, EventOptions, Plugin};
 use dsh_credentials::CredentialsService;
-use dsh_llm::runtime::StreamResult;
-use dsh_llm::types::ContentBlockType;
 use dsh_llm::error::{
     CONTEXT_WINDOW_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE, is_context_window_exceeded_error,
     is_quota_exceeded_error,
 };
+use dsh_llm::runtime::StreamResult;
+use dsh_llm::types::ContentBlockType;
 use dsh_llm::{
     ContentBlock, FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmModelContext,
     LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, LlmRuntime, Message, MessageSource,
-    ReplayEnvelope, RequestMessage,
-    ResolvedRetryPolicy, StreamChunk, SystemPromptUpdate, TokenUsage, ToolUpdate,
+    ReplayEnvelope, RequestMessage, ResolvedRetryPolicy, StreamChunk, SystemPromptUpdate,
+    TokenUsage, ToolUpdate,
 };
 use dsh_util::ToolCallId;
 use futures::{Stream, StreamExt};
@@ -107,7 +108,7 @@ pub struct PiAiModelProfile {
     #[serde(default)]
     pub reasoning_efforts: Option<HashMap<String, Option<String>>>,
     #[serde(default)]
-    pub compat: Option<Value>,
+    pub compat: Option<compat::PiAiCompatProfile>,
     #[serde(default)]
     pub system_prompt_update: Option<SystemPromptUpdate>,
     #[serde(default)]
@@ -139,7 +140,7 @@ pub struct PiAiModelOverride {
     #[serde(default)]
     pub reasoning_efforts: Option<HashMap<String, Option<String>>>,
     #[serde(default)]
-    pub compat: Option<Value>,
+    pub compat: Option<compat::PiAiCompatProfile>,
     #[serde(default)]
     pub system_prompt_update: Option<SystemPromptUpdate>,
     #[serde(default)]
@@ -208,6 +209,8 @@ pub struct PiAiProviderProfile {
     pub models: Vec<PiAiModelProfile>,
     #[serde(default)]
     pub model_overrides: Option<BTreeMap<String, PiAiModelOverride>>,
+    #[serde(default)]
+    pub compat: Option<compat::PiAiCompatProfile>,
     #[serde(default)]
     pub stream_idle_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -289,7 +292,8 @@ fn openai_completions_max_tokens_field(
     match model
         .and_then(|model| model.compat.as_ref())
         .and_then(|compat| compat.get("maxTokensField"))
-        .and_then(Value::as_str)
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .as_deref()
     {
         Some("max_tokens") => "max_tokens",
         _ => "max_completion_tokens",
@@ -372,17 +376,16 @@ impl PiAiRouteAdapter {
             )));
         }
         let builtin = builtin_route_defaults(&provider_id);
-        let fallback_base_url = builtin
-            .map(|(_, url)| url)
-            .or_else(|| {
-                provider_data::provider_data(&provider_id).and_then(|data| data.default_base_url)
-            });
+        let fallback_base_url = builtin.map(|(_, url)| url).or_else(|| {
+            provider_data::provider_data(&provider_id).and_then(|data| data.default_base_url)
+        });
         let request = catalog::RouteCatalogRequest {
             provider: &provider_id,
             protocol: profile.protocol,
             base_url: profile.base_url.as_deref(),
             models: (!profile.models.is_empty()).then_some(profile.models.as_slice()),
             model_overrides: profile.model_overrides.as_ref(),
+            compat: profile.compat.as_ref(),
             default_input: &default_input,
             default_context_window: profile
                 .default_context_window
@@ -418,6 +421,28 @@ impl PiAiRouteAdapter {
             .unwrap_or(ProtocolKind::OpenAiChatCompletions)
     }
 
+    fn protocol_for_model(
+        &self,
+        model: Option<&catalog::ResolvedCatalogModel>,
+    ) -> Option<ProtocolKind> {
+        model
+            .and_then(|model| ProtocolKind::from_api_name(&model.api))
+            .or_else(|| model.is_none().then(|| self.resolved_protocol()))
+    }
+
+    fn require_model_protocol(
+        &self,
+        model: Option<&catalog::ResolvedCatalogModel>,
+    ) -> Result<ProtocolKind, LlmError> {
+        self.protocol_for_model(model).ok_or_else(|| {
+            let api = model.map(|model| model.api.as_str()).unwrap_or("unknown");
+            LlmError::new(
+                format!("llm-pi-ai does not support model api \"{api}\"; supported apis are openai-completions, openai-responses, anthropic-messages"),
+                "UNSUPPORTED_PROTOCOL",
+            )
+        })
+    }
+
     /// The endpoint this route's requests go to.
     ///
     /// The configured route value wins, then the port's built-in route default,
@@ -448,8 +473,8 @@ impl PiAiRouteAdapter {
         {
             return Ok(base);
         }
-        if let Some(base) = provider_data::provider_data(&self.provider_id)
-            .and_then(|data| data.default_base_url)
+        if let Some(base) =
+            provider_data::provider_data(&self.provider_id).and_then(|data| data.default_base_url)
         {
             return Ok(base.to_string());
         }
@@ -517,7 +542,7 @@ impl PiAiRouteAdapter {
         model: &str,
         api_key: Option<&str>,
     ) -> Result<HeaderMap, LlmError> {
-        let protocol = self.resolved_protocol();
+        let protocol = self.require_model_protocol(self.model(model))?;
         let mut raw = BTreeMap::new();
         for (k, v) in &self.profile.headers {
             raw.insert(k.to_lowercase(), v.clone());
@@ -578,7 +603,7 @@ impl PiAiRouteAdapter {
     ) -> Result<String, LlmError> {
         let resolved_base = self.resolved_base_url(model)?;
         let base = resolved_base.trim_end_matches('/');
-        let endpoint = match self.resolved_protocol() {
+        let endpoint = match self.require_model_protocol(model)? {
             ProtocolKind::OpenAiChatCompletions => {
                 if base.ends_with("/chat/completions") {
                     base.to_string()
@@ -627,28 +652,45 @@ impl PiAiRouteAdapter {
         let width = att.get("width").and_then(Value::as_u64).unwrap_or(0) as usize;
         let height = att.get("height").and_then(Value::as_u64).unwrap_or(0) as usize;
         if !budget.retain(width, height, raw_bytes, b64.len()) {
-            tracing::debug!(offload_images = budget.offload_images(), "pi-ai image request budget exceeded");
+            tracing::debug!(
+                offload_images = budget.offload_images(),
+                "pi-ai image request budget exceeded"
+            );
             return None;
         }
         Some((media_type, b64))
     }
 
     fn validate_replay(&self, assistant: &dsh_llm::AssistantMessage) {
-        let MessageSource::Model(source) = &assistant.source else { return; };
-        let Some(raw) = &source.replay_state else { return; };
+        let MessageSource::Model(source) = &assistant.source else {
+            return;
+        };
+        let Some(raw) = &source.replay_state else {
+            return;
+        };
         let result = serde_json::from_value::<ReplayEnvelope>(raw.clone())
-            .map_err(|error| LlmError::new(
-                format!("invalid pi-ai replay state: expected a replay envelope ({error})"),
-                replay::INVALID_REPLAY_STATE_CODE,
-            ))
-            .and_then(|envelope| replay::validate_for_message(&envelope, &source.provider, &source.model, &assistant.content));
+            .map_err(|error| {
+                LlmError::new(
+                    format!("invalid pi-ai replay state: expected a replay envelope ({error})"),
+                    replay::INVALID_REPLAY_STATE_CODE,
+                )
+            })
+            .and_then(|envelope| {
+                replay::validate_for_message(
+                    &envelope,
+                    &source.provider,
+                    &source.model,
+                    &assistant.content,
+                )
+            });
         if let Err(error) = result {
             tracing::warn!(provider = %source.provider, model = %source.model, reason = %error, "pi-ai replay state is unavailable; using durable assistant content");
         }
     }
 
-    fn build_request_body(&self, opts: &GenerateOptions) -> Value {
+    fn build_request_body(&self, opts: &GenerateOptions) -> Result<Value, LlmError> {
         let model = self.model(&opts.model);
+        let protocol = self.require_model_protocol(model)?;
         let max_tokens = resolve_request_max_tokens(opts.max_tokens, model);
         let reasoning_effort = opts
             .reasoning_effort
@@ -656,11 +698,26 @@ impl PiAiRouteAdapter {
             .map(|effort| effort.as_str())
             .and_then(|effort| resolve_reasoning_effort(model, effort));
         let policy = image_policy::ImagePolicy {
-            max_request_image_bytes: self.profile.max_request_image_bytes.unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGE_BYTES),
-            max_request_images: self.profile.max_request_images.unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGES),
-            image_offload_count_quantum: self.profile.image_offload_count_quantum.unwrap_or(image_policy::DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM),
-            request_image_budget_count: self.profile.request_image_budget_count.unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
-            request_image_pixel_budget: self.profile.request_image_pixel_budget.unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
+            max_request_image_bytes: self
+                .profile
+                .max_request_image_bytes
+                .unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGE_BYTES),
+            max_request_images: self
+                .profile
+                .max_request_images
+                .unwrap_or(image_policy::DEFAULT_MAX_REQUEST_IMAGES),
+            image_offload_count_quantum: self
+                .profile
+                .image_offload_count_quantum
+                .unwrap_or(image_policy::DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM),
+            request_image_budget_count: self
+                .profile
+                .request_image_budget_count
+                .unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
+            request_image_pixel_budget: self
+                .profile
+                .request_image_pixel_budget
+                .unwrap_or(image_policy::DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
             request_image_max_dimension: self.profile.request_image_max_dimension,
             catalog_max_width: None,
             catalog_max_height: None,
@@ -676,7 +733,7 @@ impl PiAiRouteAdapter {
             .and_then(|value| usize::try_from(value).ok());
         let mut image_budget = image_policy::ImageRequestBudget::new(policy, catalog_max_bytes);
 
-        match self.resolved_protocol() {
+        match protocol {
             ProtocolKind::OpenAiChatCompletions => {
                 let mut msgs = Vec::new();
                 if let Some(ref sys) = opts.system
@@ -726,7 +783,7 @@ impl PiAiRouteAdapter {
                             .collect(),
                     );
                 }
-                body
+                Ok(body)
             }
             ProtocolKind::OpenAiResponses => {
                 let mut input_items = Vec::new();
@@ -768,7 +825,7 @@ impl PiAiRouteAdapter {
                             .collect(),
                     );
                 }
-                body
+                Ok(body)
             }
             ProtocolKind::AnthropicMessages => {
                 let mut msgs = Vec::new();
@@ -808,7 +865,7 @@ impl PiAiRouteAdapter {
                             .collect(),
                     );
                 }
-                body
+                Ok(body)
             }
         }
     }
@@ -883,7 +940,11 @@ impl PiAiRouteAdapter {
         }
     }
 
-    fn openai_user_parts(&self, content: &[ContentBlock], img_budget: &mut image_policy::ImageRequestBudget) -> Value {
+    fn openai_user_parts(
+        &self,
+        content: &[ContentBlock],
+        img_budget: &mut image_policy::ImageRequestBudget,
+    ) -> Value {
         let mut parts = Vec::new();
         for b in content {
             match b {
@@ -1137,19 +1198,26 @@ impl LlmAdapter for PiAiRouteAdapter {
                 ));
             }
             let has_image = options.messages.iter().any(|message| {
-                message.content().iter().any(|block| matches!(block, ContentBlock::Image { .. }))
+                message
+                    .content()
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Image { .. }))
             });
             let model = self.model(&options.model);
+            let protocol = self.require_model_protocol(model)?;
             let input_modalities = model.map(|model| model.input.as_slice());
-            image_policy::validate_capability(has_image, input_modalities, self.ctx.get::<AttachmentStore>().is_some())?;
+            image_policy::validate_capability(
+                has_image,
+                input_modalities,
+                self.ctx.get::<AttachmentStore>().is_some(),
+            )?;
             let api_key = self.resolve_api_key()?;
             let headers = self
                 .prepare_headers(&options.model, api_key.as_deref())
                 .await?;
             let url = self.endpoint_url(model)?;
-            let body = self.build_request_body(&options);
+            let body = self.build_request_body(&options)?;
             let cancel = options.cancel.clone();
-            let protocol = self.resolved_protocol();
             let idle_ms = self
                 .profile
                 .stream_idle_timeout_ms
@@ -1283,7 +1351,10 @@ where
                 let Ok(val) = serde_json::from_str::<Value>(&data_str) else {
                     continue;
                 };
-                let response = val.get("response").or_else(|| val.get("message")).unwrap_or(&val);
+                let response = val
+                    .get("response")
+                    .or_else(|| val.get("message"))
+                    .unwrap_or(&val);
                 if let Some(id) = response.get("id").and_then(Value::as_str) {
                     response_id = Some(id.to_string());
                 }
@@ -1327,7 +1398,10 @@ where
                                         reasoning_started = true;
                                         reasoning_block_idx = next_block_idx;
                                         next_block_idx += 1;
-                                        replay_blocks.insert(reasoning_block_idx, json!({"type":"reasoning"}));
+                                        replay_blocks.insert(
+                                            reasoning_block_idx,
+                                            json!({"type":"reasoning"}),
+                                        );
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: reasoning_block_idx,
                                             block_type: ContentBlockType::Reasoning,
@@ -1345,7 +1419,8 @@ where
                                         text_started = true;
                                         text_block_idx = next_block_idx;
                                         next_block_idx += 1;
-                                        replay_blocks.insert(text_block_idx, json!({"type":"text"}));
+                                        replay_blocks
+                                            .insert(text_block_idx, json!({"type":"text"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: text_block_idx,
                                             block_type: ContentBlockType::Text,
@@ -1431,7 +1506,8 @@ where
                                         text_started = true;
                                         text_block_idx = next_block_idx;
                                         next_block_idx += 1;
-                                        replay_blocks.insert(text_block_idx, json!({"type":"text"}));
+                                        replay_blocks
+                                            .insert(text_block_idx, json!({"type":"text"}));
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: text_block_idx,
                                             block_type: ContentBlockType::Text,
@@ -1449,7 +1525,10 @@ where
                                         reasoning_started = true;
                                         reasoning_block_idx = next_block_idx;
                                         next_block_idx += 1;
-                                        replay_blocks.insert(reasoning_block_idx, json!({"type":"reasoning"}));
+                                        replay_blocks.insert(
+                                            reasoning_block_idx,
+                                            json!({"type":"reasoning"}),
+                                        );
                                         let _ = tx.send(Ok(StreamChunk::BlockStart {
                                             index: reasoning_block_idx,
                                             block_type: ContentBlockType::Reasoning,
@@ -1555,7 +1634,9 @@ where
                                     .and_then(|response| response.get("error"))
                                     .and_then(|error| error.get("message"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("OpenAI Responses stream ended without a stop reason");
+                                    .unwrap_or(
+                                        "OpenAI Responses stream ended without a stop reason",
+                                    );
                                 let _ = tx.send(Err(LlmError::new(message, "TRANSPORT")));
                                 return;
                             }
@@ -1708,22 +1789,29 @@ where
         }
 
         let reason = finish_reason.unwrap_or({
-            if tool_calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls }
+            if tool_calls.is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolCalls
+            }
         });
         let replay_state = replay::finish_state(
-                match protocol {
-                    ProtocolKind::OpenAiChatCompletions => "openai-completions",
-                    ProtocolKind::OpenAiResponses => "openai-responses",
-                    ProtocolKind::AnthropicMessages => "anthropic-messages",
-                },
-                &provider,
-                &requested_model,
-                response_model.as_deref(),
-                response_id.as_deref(),
-                &reason,
-                replay_blocks.into_values().collect(),
-            );
-        let _ = tx.send(Ok(StreamChunk::Finish { reason, replay_state: Some(replay_state) }));
+            match protocol {
+                ProtocolKind::OpenAiChatCompletions => "openai-completions",
+                ProtocolKind::OpenAiResponses => "openai-responses",
+                ProtocolKind::AnthropicMessages => "anthropic-messages",
+            },
+            &provider,
+            &requested_model,
+            response_model.as_deref(),
+            response_id.as_deref(),
+            &reason,
+            replay_blocks.into_values().collect(),
+        );
+        let _ = tx.send(Ok(StreamChunk::Finish {
+            reason,
+            replay_state: Some(replay_state),
+        }));
     });
 
     Box::pin(tokio_stream_from_rx(rx))
@@ -1857,6 +1945,7 @@ mod tests {
             base_url: profile.base_url.as_deref(),
             models: (!profile.models.is_empty()).then_some(profile.models.as_slice()),
             model_overrides: profile.model_overrides.as_ref(),
+            compat: profile.compat.as_ref(),
             default_input: &default_input,
             default_context_window: profile
                 .default_context_window
@@ -1870,6 +1959,73 @@ mod tests {
     /// Materialize one route under strict validation.
     fn materialize(provider: &str, profile: Value) -> catalog::RouteCatalog {
         materialize_with(provider, profile, catalog::CatalogValidation::Strict).unwrap()
+    }
+
+    fn generate_options(model: &str) -> GenerateOptions {
+        GenerateOptions {
+            provider: "test".into(),
+            model: model.into(),
+            reasoning_effort: None,
+            messages: Vec::new(),
+            system: None,
+            tools: None,
+            tool_history: None,
+            temperature: None,
+            max_tokens: None,
+            stop: None,
+            cancel: CancellationToken::new(),
+            session_id: None,
+            purpose: None,
+        }
+    }
+
+    #[test]
+    fn route_api_overrides_the_catalog_model_api() {
+        let adapter = PiAiRouteAdapter::new(
+            Context::root(),
+            "github-copilot".into(),
+            serde_json::from_value(json!({
+                "protocol": "openai-responses",
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "claude-fable-5" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let model = adapter.model("claude-fable-5").unwrap();
+        assert_eq!(model.api, "openai-responses");
+        assert_eq!(
+            adapter.endpoint_url(Some(model)).unwrap(),
+            "https://acme.test/responses"
+        );
+        let body = adapter
+            .build_request_body(&generate_options(model.id.as_str()))
+            .unwrap();
+        assert!(body.get("input").is_some());
+        assert!(body.get("messages").is_none());
+    }
+
+    #[test]
+    fn unsupported_model_api_is_rejected_without_protocol_fallback() {
+        let adapter = PiAiRouteAdapter::new(
+            Context::root(),
+            "opencode-go".into(),
+            serde_json::from_value(json!({
+                "baseURL": "https://acme.test",
+                "models": [{ "id": "gemini-4-argon-contributor" }]
+            }))
+            .unwrap(),
+            Client::new(),
+        )
+        .unwrap();
+        let model = adapter.model("gemini-4-argon-contributor").unwrap();
+        assert_eq!(model.api, "google-generative-ai");
+        let error = adapter
+            .build_request_body(&generate_options(model.id.as_str()))
+            .unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_PROTOCOL");
+        assert!(adapter.endpoint_url(Some(model)).is_err());
     }
 
     #[test]
@@ -1916,21 +2072,23 @@ mod tests {
         .unwrap();
 
         let build_body = |effort: &str| {
-            adapter.build_request_body(&GenerateOptions {
-                provider: "test".into(),
-                model: "m".into(),
-                reasoning_effort: Some(ReasoningEffortId::new(effort)),
-                messages: Vec::new(),
-                system: None,
-                tools: None,
-                tool_history: None,
-                temperature: None,
-                max_tokens: None,
-                stop: None,
-                cancel: CancellationToken::new(),
-                session_id: None,
-                purpose: None,
-            })
+            adapter
+                .build_request_body(&GenerateOptions {
+                    provider: "test".into(),
+                    model: "m".into(),
+                    reasoning_effort: Some(ReasoningEffortId::new(effort)),
+                    messages: Vec::new(),
+                    system: None,
+                    tools: None,
+                    tool_history: None,
+                    temperature: None,
+                    max_tokens: None,
+                    stop: None,
+                    cancel: CancellationToken::new(),
+                    session_id: None,
+                    purpose: None,
+                })
+                .unwrap()
         };
 
         let high = build_body("high");
@@ -1939,7 +2097,10 @@ mod tests {
         assert!(off.get("reasoning_effort").is_none());
         assert_eq!(
             adapter.models[0].compat,
-            Some(json!({"supportsDeveloperRole": true}))
+            Some(
+                compat::PiAiModelCompat::from_value(json!({"supportsDeveloperRole": true}))
+                    .unwrap()
+            )
         );
     }
 
@@ -2012,7 +2173,10 @@ mod tests {
         assert_eq!(route_default_body, json!({}));
 
         // A catalog capability behaves the same way: inherited, never sent.
-        let catalogued = materialize("deepseek", json!({ "models": [{ "id": "deepseek-flash" }] }));
+        let catalogued = materialize(
+            "deepseek",
+            json!({ "models": [{ "id": "deepseek-flash" }] }),
+        );
         assert_eq!(catalogued.models[0].max_tokens, 384_000);
         assert_eq!(catalogued.models[0].configured_max_tokens, None);
         assert!(catalogued.configured_max_tokens.is_empty());
@@ -2052,10 +2216,16 @@ mod tests {
             openai_completions_max_tokens_field(compat.models.first()),
             "max_tokens"
         );
-        assert_eq!(openai_completions_max_tokens_field(None), "max_completion_tokens");
+        assert_eq!(
+            openai_completions_max_tokens_field(None),
+            "max_completion_tokens"
+        );
 
         // The installed catalog entry answers when the profile stays silent.
-        let catalogued = materialize("deepseek", json!({ "models": [{ "id": "deepseek-flash" }] }));
+        let catalogued = materialize(
+            "deepseek",
+            json!({ "models": [{ "id": "deepseek-flash" }] }),
+        );
         assert_eq!(
             openai_completions_max_tokens_field(catalogued.models.first()),
             "max_tokens"
@@ -2064,8 +2234,14 @@ mod tests {
 
     #[test]
     fn openai_finish_reason_matches_pi_ai_mapping() {
-        assert_eq!(map_openai_finish_reason(Some("stop")).unwrap(), FinishReason::Stop);
-        assert_eq!(map_openai_finish_reason(Some("length")).unwrap(), FinishReason::MaxTokens);
+        assert_eq!(
+            map_openai_finish_reason(Some("stop")).unwrap(),
+            FinishReason::Stop
+        );
+        assert_eq!(
+            map_openai_finish_reason(Some("length")).unwrap(),
+            FinishReason::MaxTokens
+        );
         assert_eq!(
             map_openai_finish_reason(Some("tool_calls")).unwrap(),
             FinishReason::ToolCalls
@@ -2082,9 +2258,7 @@ mod tests {
             "Provider finish_reason: content_filter"
         );
         assert_eq!(
-            map_openai_finish_reason(Some("other"))
-                .unwrap_err()
-                .message,
+            map_openai_finish_reason(Some("other")).unwrap_err().message,
             "Provider finish_reason: other"
         );
     }
@@ -2128,7 +2302,11 @@ mod tests {
 
     #[tokio::test]
     async fn configured_stop_is_rejected_before_request_for_each_protocol() {
-        for protocol in ["openai-completions", "openai-responses", "anthropic-messages"] {
+        for protocol in [
+            "openai-completions",
+            "openai-responses",
+            "anthropic-messages",
+        ] {
             let ctx = Context::root();
             LlmRuntime::new(ctx.clone());
             LlmPiAiPlugin
@@ -2170,7 +2348,10 @@ mod tests {
                 Ok(_) => panic!("configured stop unexpectedly started a stream"),
             };
             assert_eq!(err.code, "UNSUPPORTED_OPTION");
-            assert_eq!(err.message, "llm-pi-ai does not support GenerateOptions.stop");
+            assert_eq!(
+                err.message,
+                "llm-pi-ai does not support GenerateOptions.stop"
+            );
         }
     }
 
@@ -2180,7 +2361,10 @@ mod tests {
             .route(
                 "/chat/completions",
                 post(|| async {
-                    (axum::http::StatusCode::TOO_MANY_REQUESTS, "insufficient_quota")
+                    (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        "insufficient_quota",
+                    )
                 }),
             )
             .route(
@@ -2331,6 +2515,15 @@ mod tests {
                             "baseURL": base,
                             "apiKey": "sk-ant",
                             "models": [{ "id": "claude-sonnet" }]
+                        },
+                        "github-copilot": {
+                            "baseURL": base,
+                            "apiKey": "sk-copilot",
+                            "models": [
+                                { "id": "claude-fable-5" },
+                                { "id": "gemini-3.5-flash" },
+                                { "id": "gpt-5-mini" }
+                            ]
                         }
                     }
                 }),
@@ -2342,7 +2535,30 @@ mod tests {
         for (prov, model, expected, api) in [
             ("openai", "gpt-4o", "hi openai", "openai-completions"),
             ("openai-resp", "o3", "hi responses", "openai-responses"),
-            ("anthropic", "claude-sonnet", "hi anthropic", "anthropic-messages"),
+            (
+                "anthropic",
+                "claude-sonnet",
+                "hi anthropic",
+                "anthropic-messages",
+            ),
+            (
+                "github-copilot",
+                "claude-fable-5",
+                "hi anthropic",
+                "anthropic-messages",
+            ),
+            (
+                "github-copilot",
+                "gemini-3.5-flash",
+                "hi openai",
+                "openai-completions",
+            ),
+            (
+                "github-copilot",
+                "gpt-5-mini",
+                "hi responses",
+                "openai-responses",
+            ),
         ] {
             let mut stream = llm
                 .stream(GenerateOptions {
@@ -2435,13 +2651,19 @@ mod tests {
             .unwrap();
         let llm = ctx.get::<LlmRuntime>().unwrap();
 
-        let overridden = llm.resolve_model("deepseek", "deepseek-flash").await.unwrap();
+        let overridden = llm
+            .resolve_model("deepseek", "deepseek-flash")
+            .await
+            .unwrap();
         assert_eq!(overridden.name, "DeepSeek V4.1 Flash");
         assert_eq!(overridden.context.unwrap().context_window, 1_000_000);
         // An explicitly configured cap is the request default.
         assert_eq!(overridden.default_max_tokens, Some(4096));
 
-        let sibling = llm.resolve_model("deepseek", "deepseek-v4-pro").await.unwrap();
+        let sibling = llm
+            .resolve_model("deepseek", "deepseek-v4-pro")
+            .await
+            .unwrap();
         assert_eq!(sibling.name, "DeepSeek V4 Pro");
         assert_eq!(sibling.context.unwrap().context_window, 1_000_000);
         // The catalog's maxTokens sizes the model and never becomes a request cap.
@@ -2453,7 +2675,10 @@ mod tests {
         let ctx = Context::root();
         LlmRuntime::new(ctx.clone());
         LlmPiAiPlugin
-            .apply(&ctx, json!({ "providers": { "deepseek": { "apiKey": "test-key" } } }))
+            .apply(
+                &ctx,
+                json!({ "providers": { "deepseek": { "apiKey": "test-key" } } }),
+            )
             .await
             .unwrap();
         let llm = ctx.get::<LlmRuntime>().unwrap();
@@ -2536,5 +2761,4 @@ mod tests {
             "{empty_input}"
         );
     }
-
 }
