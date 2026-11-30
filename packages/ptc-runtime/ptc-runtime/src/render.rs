@@ -167,7 +167,7 @@ mod upstream_contract {
     /// The PTC tool description is model-visible text; pin its fixed clauses to
     /// the upstream source so a reworded sentence fails here.
     const UPSTREAM_PTC: &str =
-        include_str!("../../../../../deepseek-harness/packages/core/tool-executor-ptc/src/ptc.ts");
+        include_str!("../../../../../deepseek-harness/packages/core/tool-registry-ptc/src/ptc.ts");
 
     #[test]
     fn run_code_description_matches_the_upstream_flavor() {

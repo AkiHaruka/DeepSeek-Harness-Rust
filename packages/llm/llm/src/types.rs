@@ -72,7 +72,12 @@ impl LlmError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self.code.as_str(),
-            "EMPTY_RESPONSE" | "RATE_LIMIT" | "SERVER" | "TIMEOUT" | "TRANSPORT"
+            "EMPTY_RESPONSE"
+                | "INVALID_TOOL_ARGUMENTS"
+                | "RATE_LIMIT"
+                | "SERVER"
+                | "TIMEOUT"
+                | "TRANSPORT"
         )
     }
 }
@@ -103,6 +108,7 @@ impl Default for ResolvedRetryPolicy {
             max_retries: 5,
             retryable_codes: vec![
                 "EMPTY_RESPONSE".into(),
+                "INVALID_TOOL_ARGUMENTS".into(),
                 "RATE_LIMIT".into(),
                 "SERVER".into(),
                 "TIMEOUT".into(),

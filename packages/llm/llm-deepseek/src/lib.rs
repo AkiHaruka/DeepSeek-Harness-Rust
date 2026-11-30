@@ -452,6 +452,15 @@ impl DeepSeekAdapter {
         let model_id = options.model.clone();
         let idle_timeout_ms = self.connection.stream_idle_timeout_ms;
 
+        let ext_headers = if let Some(ref ext_reg) = self.extensions {
+            ext_reg.headers(&dsh_deepseek_extensions::HeaderRequest {
+                session_id: options.session_id.as_ref().map(|s| s.as_str().to_string()),
+                purpose: options.purpose.clone(),
+            })
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let mut req = self
             .client
             .post(&url)
@@ -461,6 +470,10 @@ impl DeepSeekAdapter {
             .header("accept", "text/event-stream")
             .header("content-type", "application/json");
 
+        for (hk, hv) in ext_headers {
+            req = req.header(hk, hv);
+        }
+        // Keep route credentials ahead of plugin-registered headers.
         for (hk, hv) in auth_headers {
             req = req.header(hk, hv);
         }

@@ -5,6 +5,7 @@ use regex::Regex;
 pub const CONTEXT_WINDOW_EXCEEDED_CODE: &str = "CONTEXT_WINDOW_EXCEEDED";
 pub const QUOTA_EXCEEDED_CODE: &str = "QUOTA";
 pub const EMPTY_RESPONSE_CODE: &str = "EMPTY_RESPONSE";
+pub const INVALID_TOOL_ARGUMENTS_CODE: &str = "INVALID_TOOL_ARGUMENTS";
 
 static STRUCTURED_CONTEXT_OVERFLOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])").unwrap()

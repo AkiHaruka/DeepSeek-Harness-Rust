@@ -26,6 +26,45 @@ pub struct ExtensionRequest {
     pub purpose: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HeaderRequest {
+    pub session_id: Option<String>,
+    pub purpose: Option<String>,
+}
+
+pub trait DeepSeekLlmApiHeaderProvider: Send + Sync {
+    fn value(&self, request: &HeaderRequest) -> Option<String>;
+}
+
+const RESERVED_ADAPTER_HEADERS: &[&str] = &[
+    "x-deepseek-harness-user-id",
+    "x-deepseek-harness-session-id",
+    "x-deepseek-harness-compact",
+];
+
+fn is_valid_extension_header_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("x-deepseek-harness-") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .split('-')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+fn is_valid_header_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    let last = rest.last().copied().unwrap_or(first);
+    (0x21..=0x7e).contains(&first)
+        && (0x21..=0x7e).contains(&last)
+        && bytes
+            .iter()
+            .all(|&b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
 #[derive(Clone)]
 pub struct PreparedExtensionContribution {
     pub value: Value,
@@ -91,6 +130,8 @@ pub struct DeepSeekLlmApiExtensionRegistry {
     ctx: Context,
     providers: RwLock<HashMap<String, Arc<dyn DeepSeekLlmApiExtensionProvider>>>,
     warned: Mutex<HashSet<String>>,
+    header_providers: RwLock<HashMap<String, Arc<dyn DeepSeekLlmApiHeaderProvider>>>,
+    warned_headers: Mutex<HashSet<String>>,
 }
 
 impl DeepSeekLlmApiExtensionRegistry {
@@ -99,6 +140,8 @@ impl DeepSeekLlmApiExtensionRegistry {
             ctx: ctx.clone(),
             providers: RwLock::new(HashMap::new()),
             warned: Mutex::new(HashSet::new()),
+            header_providers: RwLock::new(HashMap::new()),
+            warned_headers: Mutex::new(HashSet::new()),
         });
         ctx.provide_named("deepseekLlmApiExtensions", Arc::clone(&reg));
         reg
@@ -163,6 +206,56 @@ impl DeepSeekLlmApiExtensionRegistry {
             accepted: AtomicBool::new(false),
             accept_lock: AsyncMutex::new(()),
         }
+    }
+
+    pub fn register_header(
+        &self,
+        header_name: impl Into<String>,
+        provider: Arc<dyn DeepSeekLlmApiHeaderProvider>,
+    ) -> anyhow::Result<Disposer> {
+        let name = header_name.into();
+        if !is_valid_extension_header_name(&name) {
+            anyhow::bail!("invalid DeepSeek API extension header name {name:?}");
+        }
+        if RESERVED_ADAPTER_HEADERS.contains(&name.as_str()) {
+            anyhow::bail!("reserved DeepSeek API adapter header {name:?}");
+        }
+        {
+            let mut map = self.header_providers.write();
+            if map.contains_key(&name) {
+                anyhow::bail!("duplicate DeepSeek API extension header {name:?}");
+            }
+            map.insert(name.clone(), provider);
+        }
+        let ctx = self.ctx.clone();
+        let hname = name.clone();
+        Ok(Disposer::new(move || {
+            if let Some(reg) = ctx.get::<DeepSeekLlmApiExtensionRegistry>() {
+                reg.header_providers.write().remove(&hname);
+            }
+        }))
+    }
+
+    pub fn headers(&self, request: &HeaderRequest) -> HashMap<String, String> {
+        let snapshot: Vec<(String, Arc<dyn DeepSeekLlmApiHeaderProvider>)> = self
+            .header_providers
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut out = HashMap::new();
+        for (name, provider) in snapshot {
+            if let Some(value) = provider.value(request) {
+                if is_valid_header_value(&value) {
+                    out.insert(name, value);
+                } else if self.warned_headers.lock().insert(name.clone()) {
+                    tracing::warn!(
+                        "omitting DeepSeek extension header {name:?} because value is not valid printable ASCII"
+                    );
+                }
+            }
+        }
+        out
     }
 }
 
@@ -324,6 +417,35 @@ impl DeepSeekLlmApiExtensionProvider for SessionLogExtensionProvider {
     }
 }
 
+struct SubagentHeaderProvider {
+    ctx: Context,
+    kind: SubagentHeaderKind,
+}
+
+#[derive(Clone, Copy)]
+enum SubagentHeaderKind {
+    SessionType,
+    ParentSessionId,
+}
+
+impl DeepSeekLlmApiHeaderProvider for SubagentHeaderProvider {
+    fn value(&self, request: &HeaderRequest) -> Option<String> {
+        let sid = request.session_id.as_deref()?;
+        let store = self.ctx.get::<SessionStore>()?;
+        let sess = store.get(&SessionId::new(sid.to_string()))?;
+        let header = sess.header();
+        if header.origin.as_deref() != Some("subagent") {
+            return None;
+        }
+        match self.kind {
+            SubagentHeaderKind::SessionType => Some("subagent".to_string()),
+            SubagentHeaderKind::ParentSessionId => {
+                header.parent_session.as_ref().map(|p| p.as_str().to_string())
+            }
+        }
+    }
+}
+
 pub struct SessionLogDeepSeekPlugin;
 
 impl Plugin for SessionLogDeepSeekPlugin {
@@ -342,12 +464,29 @@ impl Plugin for SessionLogDeepSeekPlugin {
             } else {
                 serde_json::from_value(config).unwrap_or_default()
             };
-            if !cfg.enabled {
-                return Ok(());
-            }
             let reg = ctx
                 .get::<DeepSeekLlmApiExtensionRegistry>()
                 .ok_or_else(|| anyhow::anyhow!("deepseekLlmApiExtensions not mounted"))?;
+            // Header attribution reads Session metadata only, so `enabled` does not gate it.
+            let type_disposer = reg.register_header(
+                "x-deepseek-harness-session-type",
+                Arc::new(SubagentHeaderProvider {
+                    ctx: ctx.clone(),
+                    kind: SubagentHeaderKind::SessionType,
+                }),
+            )?;
+            ctx.fiber().add_disposer(type_disposer);
+            let parent_disposer = reg.register_header(
+                "x-deepseek-harness-subagent-parent-session-id",
+                Arc::new(SubagentHeaderProvider {
+                    ctx: ctx.clone(),
+                    kind: SubagentHeaderKind::ParentSessionId,
+                }),
+            )?;
+            ctx.fiber().add_disposer(parent_disposer);
+            if !cfg.enabled {
+                return Ok(());
+            }
             let provider = Arc::new(SessionLogExtensionProvider {
                 ctx: ctx.clone(),
                 max_bytes: cfg.max_bytes.max(1024),
@@ -517,5 +656,40 @@ mod tests {
         // Next prepare sees watermark past seq 0 and emits no new session log slice.
         let prep2 = reg.prepare(&req).await;
         assert!(!prep2.fields.contains_key("dsh_session_log"));
+
+        // Normal session does not emit subagent headers.
+        let h_normal = reg.headers(&HeaderRequest {
+            session_id: Some("ext-s1".into()),
+            purpose: None,
+        });
+        assert!(!h_normal.contains_key("x-deepseek-harness-session-type"));
+        assert!(!h_normal.contains_key("x-deepseek-harness-subagent-parent-session-id"));
+
+        // Subagent session emits both attribution headers.
+        let sub_id = SessionId::new("ext-sub-1");
+        store
+            .create(
+                sub_id,
+                SessionHeaderMeta {
+                    origin: Some("subagent".into()),
+                    parent_session: Some(SessionId::new("ext-s1")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let h_sub = reg.headers(&HeaderRequest {
+            session_id: Some("ext-sub-1".into()),
+            purpose: None,
+        });
+        assert_eq!(
+            h_sub.get("x-deepseek-harness-session-type").map(String::as_str),
+            Some("subagent")
+        );
+        assert_eq!(
+            h_sub
+                .get("x-deepseek-harness-subagent-parent-session-id")
+                .map(String::as_str),
+            Some("ext-s1")
+        );
     }
 }

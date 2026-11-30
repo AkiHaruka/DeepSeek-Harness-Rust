@@ -573,9 +573,14 @@ impl ToolDefinition for ShellCommandTool {
                 .map(|e| e.snapshot())
                 .unwrap_or_default();
 
-            let effective_mode = requested_mode
-                .or_else(|| standing_policy.as_ref().map(|p| p.mode))
+            let standing_mode = standing_policy
+                .as_ref()
+                .map(|p| p.mode)
                 .unwrap_or(SandboxMode::DangerFullAccess);
+            let effective_mode = match requested_mode {
+                Some(req) if mode_rank(req) > mode_rank(standing_mode) => req,
+                _ => standing_mode,
+            };
             let spec = OsConfinementSpec {
                 mode: effective_mode,
                 workspace_root: standing_policy
@@ -906,9 +911,14 @@ impl ToolDefinition for PersistentShellTool {
                 }
             }
 
-            let effective_mode = requested_mode
-                .or_else(|| standing_policy.as_ref().map(|p| p.mode))
+            let standing_mode = standing_policy
+                .as_ref()
+                .map(|p| p.mode)
                 .unwrap_or(SandboxMode::DangerFullAccess);
+            let effective_mode = match requested_mode {
+                Some(req) if mode_rank(req) > mode_rank(standing_mode) => req,
+                _ => standing_mode,
+            };
             let default_cwd = self
                 .ctx
                 .get::<WorkingDirectoryService>()
