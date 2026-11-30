@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::oauth::McpOAuthAuthorization;
+use crate::oauth::{McpOAuthAttemptView, McpOAuthAuthorization};
 use crate::oauth_credentials::{
     McpAuthorizationReason, McpAuthorizationRequired, McpOAuthCredentials, assert_oauth_url,
 };
@@ -215,6 +215,8 @@ pub struct McpServerStatus {
     pub status: String,
     pub error: Option<String>,
     pub tools: Vec<McpToolInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<McpOAuthAttemptView>,
 }
 
 #[derive(Default)]
@@ -393,6 +395,8 @@ impl McpManagerService {
             .ctx
             .get::<WebServerHandle>()
             .ok_or_else(|| anyhow::anyhow!("Web server is unavailable"))?;
+        let ctx = self.ctx.clone();
+        let server = name.to_string();
         let owner = Arc::new(McpOAuthAuthorization::new(
             &self.ctx,
             name,
@@ -400,10 +404,100 @@ impl McpManagerService {
             oauth,
             web_server.base_url(),
             runtime.config.close_timeout_ms,
-            || {},
+            move || ctx.emit("mcp-manager/status", &server),
         )?);
         runtime.oauth_owner = Some(Arc::clone(&owner));
         Ok(owner)
+    }
+
+    pub async fn start_authorization(&self, name: &str) -> anyhow::Result<McpOAuthAttemptView> {
+        self.authorize_server(name).await?.start().await
+    }
+
+    pub async fn cancel_authorization(&self, name: &str, id: &str) -> anyhow::Result<()> {
+        let owner = self
+            .servers
+            .lock()
+            .await
+            .get(name)
+            .and_then(|runtime| runtime.oauth_owner.clone());
+        if let Some(owner) = owner {
+            owner.cancel(id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn sign_out(&self, name: &str) -> anyhow::Result<()> {
+        let (owner, key, config_snapshot) = {
+            let guard = self.servers.lock().await;
+            let runtime = guard
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+            let oauth = runtime
+                .config
+                .resolved_oauth()?
+                .ok_or_else(|| anyhow::anyhow!("MCP OAuth is not configured"))?;
+            (
+                runtime.oauth_owner.clone(),
+                oauth.credential_key().to_string(),
+                serde_json::to_value(&runtime.config)?,
+            )
+        };
+        let credentials = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("mcp-manager: OAuth requires a credentials provider"))?;
+
+        if let Some(owner) = owner {
+            owner.retire();
+            let closed = owner.dispose().await;
+            if !closed.close_confirmed || closed.cleanup_error.is_some() {
+                anyhow::bail!(
+                    "mcp-manager: sign-out requires completed connection and authorization cleanup"
+                );
+            }
+        }
+        if !self.disconnect_server(name).await? {
+            anyhow::bail!(
+                "mcp-manager: sign-out requires completed connection and authorization cleanup"
+            );
+        }
+
+        let unchanged = {
+            let guard = self.servers.lock().await;
+            guard.get(name).is_some_and(|runtime| {
+                serde_json::to_value(&runtime.config)
+                    .map(|current| current == config_snapshot)
+                    .unwrap_or(false)
+            })
+        };
+        if !unchanged {
+            anyhow::bail!("mcp-manager: server configuration changed before sign-out");
+        }
+
+        credentials.remove_record(&key)?;
+
+        let mut guard = self.servers.lock().await;
+        if let Some(runtime) = guard.get_mut(name) {
+            runtime.oauth_owner = None;
+            runtime.error = None;
+            runtime.connected_at = None;
+            runtime.failed_attempts = 0;
+            runtime.status = if runtime.config.is_enabled() {
+                "disconnected".to_string()
+            } else {
+                "disabled".to_string()
+            };
+        }
+        Ok(())
+    }
+
+    pub async fn is_oauth_configured(&self, name: &str) -> bool {
+        self.servers
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|runtime| runtime.config.resolved_oauth().ok().flatten().is_some())
     }
 
     pub async fn connect_eager(&self) {
@@ -836,10 +930,46 @@ impl McpManagerService {
                 status: rt.status.clone(),
                 error: rt.error.clone(),
                 tools: rt.tools.clone(),
+                authorization: rt.oauth_owner.as_ref().and_then(|owner| owner.current()),
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    async fn disconnect_server(&self, name: &str) -> anyhow::Result<bool> {
+        let mut guard = self.servers.lock().await;
+        let Some(runtime) = guard.get_mut(name) else {
+            anyhow::bail!("MCP server not found: {name}");
+        };
+        let close_confirmed = if let Some(client) = runtime.client.as_ref() {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(runtime.config.close_timeout_ms),
+                client.close(),
+            )
+            .await
+            .unwrap_or(false)
+        } else {
+            true
+        };
+        if !close_confirmed {
+            runtime.status = "cleanup-incomplete".to_string();
+            runtime.error = Some("MCP connection cleanup was not confirmed".to_string());
+            return Ok(false);
+        }
+        runtime.client.take();
+        for disposer in runtime.disposers.drain(..) {
+            disposer.dispose();
+        }
+        *runtime.prompt.write() = McpPromptSnapshot::default();
+        runtime.tools.clear();
+        runtime.status = if runtime.config.is_enabled() {
+            "disconnected".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        runtime.error = None;
+        Ok(true)
     }
 
     pub async fn disconnect_all(&self) {
@@ -1622,13 +1752,14 @@ fn mcp_result_schema(output_schema: Option<&Value>) -> Value {
 #[cfg(test)]
 mod manager_tests {
     use super::{
-        McpRemoteTool, McpServerConfig, catalog_summary_with_limit, confirm_generation_close,
-        mcp_result_is_error, mcp_result_schema, next_failed_attempt_count, project_mcp_content,
-        public_tool_name, reconnect_delay, remote_tool_infos, supported_output_schema,
-        validate_instruction_size,
+        McpManagerConfig, McpManagerService, McpOAuthAttemptView, McpRemoteTool, McpServerConfig,
+        McpServerStatus, catalog_summary_with_limit, confirm_generation_close, mcp_result_is_error,
+        mcp_result_schema, next_failed_attempt_count, project_mcp_content, public_tool_name,
+        reconnect_delay, remote_tool_infos, supported_output_schema, validate_instruction_size,
     };
+    use crate::McpOAuthAttemptPhase;
     use dsh_llm::ContentBlock;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn remote_tool(name: &str) -> McpRemoteTool {
         McpRemoteTool {
@@ -1637,6 +1768,121 @@ mod manager_tests {
             input_schema: None,
             output_schema: None,
         }
+    }
+
+    #[test]
+    fn server_status_projects_the_oauth_attempt_view() {
+        let status = McpServerStatus {
+            name: "fixture".into(),
+            transport: "http".into(),
+            load_mode: "eager".into(),
+            status: "waiting-authorization".into(),
+            error: None,
+            tools: Vec::new(),
+            authorization: Some(McpOAuthAttemptView {
+                id: "attempt-1".into(),
+                phase: McpOAuthAttemptPhase::WaitingBrowser,
+                authorization_url: Some("https://issuer.example/authorize".into()),
+                last_error: None,
+            }),
+        };
+        let value = serde_json::to_value(status).unwrap();
+        assert_eq!(value["authorization"]["id"], "attempt-1");
+        assert_eq!(value["authorization"]["phase"], "waiting-browser");
+        assert_eq!(
+            value["authorization"]["authorizationUrl"],
+            "https://issuer.example/authorize"
+        );
+    }
+
+    fn oauth_config() -> McpManagerConfig {
+        serde_json::from_value(json!({
+            "servers": {
+                "fixture": {
+                    "enabled": false,
+                    "url": "https://mcp.example.test/server",
+                    "oauth": { "credentialKey": "mcp-client/fixture" }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sign_out_removes_only_the_grant_after_cleanup() {
+        use dsh_cordis::{Context, Plugin};
+        use dsh_credentials::CredentialsService;
+        use dsh_tools::{ToolsPlugin, ToolsService};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let credentials = CredentialsService::new(
+            &ctx,
+            Some(directory.path().join(".credentials.yaml")),
+            Some(directory.path().to_path_buf()),
+        );
+        credentials
+            .write_record(
+                "mcp-client/fixture",
+                json!({ "kind": "grant", "payload": { "token": "grant" } }),
+            )
+            .unwrap();
+        credentials
+            .write_record(
+                "mcp-client/fixture-client",
+                json!({ "kind": "grant", "payload": { "clientId": "registered" } }),
+            )
+            .unwrap();
+        let manager = McpManagerService::new(
+            oauth_config(),
+            ctx.get::<ToolsService>().unwrap(),
+            Some(credentials.clone()),
+            ctx,
+            None,
+        );
+
+        manager.sign_out("fixture").await.unwrap();
+
+        assert!(credentials.read_record("mcp-client/fixture").is_none());
+        assert!(
+            credentials
+                .read_record("mcp-client/fixture-client")
+                .is_some()
+        );
+        assert_eq!(manager.list_servers().await[0].status, "disabled");
+    }
+
+    #[tokio::test]
+    async fn sign_out_failure_preserves_the_grant() {
+        use dsh_cordis::{Context, Plugin};
+        use dsh_credentials::CredentialsService;
+        use dsh_tools::{ToolsPlugin, ToolsService};
+
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        ToolsPlugin.apply(&ctx, Value::Null).await.unwrap();
+        let credentials = CredentialsService::new(
+            &ctx,
+            Some(directory.path().join(".credentials.yaml")),
+            Some(directory.path().to_path_buf()),
+        );
+        credentials
+            .write_record(
+                "mcp-client/fixture",
+                json!({ "kind": "grant", "payload": { "token": "grant" } }),
+            )
+            .unwrap();
+        let manager = McpManagerService::new(
+            oauth_config(),
+            ctx.get::<ToolsService>().unwrap(),
+            None,
+            ctx,
+            None,
+        );
+
+        assert!(manager.sign_out("fixture").await.is_err());
+        assert!(credentials.read_record("mcp-client/fixture").is_some());
     }
 
     #[tokio::test]
