@@ -11,6 +11,7 @@ use dsh_api::{
     WebPeripheralsPlugin, WorkspaceControllerPlugin, WorkspaceFilesPlugin,
 };
 use dsh_attachment::{AttachmentLocalPlugin, FileUploadPlugin};
+use dsh_authorization::AuthorizationPlugin;
 use dsh_boot::{ConfigEditorPlugin, PluginRegistry};
 use dsh_browser_policy::BrowserPolicyPlugin;
 use dsh_commands::CommandsPlugin;
@@ -214,6 +215,7 @@ pub(crate) fn build_plugin_registry() -> PluginRegistry {
     registry.register(Arc::new(WorkspaceFilesPlugin));
     registry.register(Arc::new(CredentialsPlugin));
     registry.register(Arc::new(CredentialsLocalPlugin));
+    registry.register(Arc::new(AuthorizationPlugin));
     registry.register(Arc::new(AttachmentLocalPlugin));
     registry.register(Arc::new(FileUploadPlugin));
     registry.register(Arc::new(UserQuestionsPlugin));

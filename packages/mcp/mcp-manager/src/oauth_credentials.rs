@@ -1,11 +1,9 @@
 //! Durable MCP OAuth records, aligned with
 //! `@deepseek-ai/dsh-mcp-client/src/oauth-credentials.ts`.
 //!
-//! This round ports the durable half: the record schemas, the entry-owned
-//! registration address, `client`/`saveClient`/`invalidateClient`, and the grant
-//! binding checks. Interactive authorization (`oauth.ts`) and token refresh stay
-//! out of scope, so every operation here is synchronous; the upstream
-//! `AbortSignal` checks observe no window and are not reproduced.
+//! This module owns the durable record schemas, the entry-owned registration
+//! address, `client`/`saveClient`/`invalidateClient`, grant binding checks, and
+//! token refresh/writeback. Interactive authorization lives in `oauth.rs`.
 //!
 //! Record bodies are written in the owning plugin's own format and the shared
 //! document only ever sees `{ kind: "grant", payload }`; a payload that this
@@ -20,8 +18,10 @@ use dsh_credentials::{CredentialsService, is_credential_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
+use crate::oauth::OAuthProtocolError;
 use crate::oauth_options::McpOAuthConfig;
 
 /// Discriminant of a stored client registration (upstream `ClientRecordSchema.type`).
@@ -107,6 +107,8 @@ pub enum McpLocalErrorCode {
     CredentialsUnavailable,
     /// An OAuth step failed locally.
     OAuthFailed,
+    /// The explicit OAuth authorization deadline elapsed.
+    Timeout,
 }
 
 impl McpLocalErrorCode {
@@ -115,6 +117,7 @@ impl McpLocalErrorCode {
         match self {
             Self::CredentialsUnavailable => "MCP_CREDENTIALS_UNAVAILABLE",
             Self::OAuthFailed => "MCP_OAUTH_FAILED",
+            Self::Timeout => "MCP_TIMEOUT",
         }
     }
 }
@@ -170,7 +173,11 @@ pub struct OAuthTokens {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
     /// Lifetime in seconds, when the server stated one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_f64_coerce",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub expires_in: Option<f64>,
     /// Granted scope, when the server stated one.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +188,177 @@ pub struct OAuthTokens {
     /// Authorization-server identity stamped by the SDK.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+}
+
+fn deserialize_option_f64_coerce<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expires_in must be a finite number")),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(Some(0.0)),
+        Some(Value::String(text)) => text
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("expires_in must be a number")),
+        Some(Value::Bool(value)) => Ok(Some(if value { 1.0 } else { 0.0 })),
+        Some(Value::Null) => Ok(Some(0.0)),
+        Some(_) => Err(serde::de::Error::custom("expires_in must be a number")),
+    }
+}
+
+/// Refreshed token payload and its absolute expiration time in epoch milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefreshedOAuthTokens {
+    pub tokens: OAuthTokens,
+    pub expires_at: Option<f64>,
+}
+
+/// Refresh an OAuth grant with the upstream token form and safe error classification.
+pub async fn refresh_authorization(
+    client: &reqwest::Client,
+    discovery: &crate::oauth::OAuthDiscoveryState,
+    client_information: &ClientInformation,
+    refresh_token: &str,
+    resource: Option<&str>,
+) -> Result<RefreshedOAuthTokens, OAuthProtocolError> {
+    let mut fields = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+    if let Some(resource) = resource {
+        fields.push(("resource", resource));
+    }
+    let mut tokens = token_request(client, discovery, client_information, fields).await?;
+    if tokens.refresh_token.is_none() {
+        tokens.refresh_token = Some(refresh_token.to_string());
+    }
+    let expires_at = tokens.expires_in.map(|expires_in| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            * 1000.0
+            + expires_in * 1000.0
+    });
+    Ok(RefreshedOAuthTokens { tokens, expires_at })
+}
+
+pub(crate) async fn token_request<'a>(
+    client: &reqwest::Client,
+    discovery: &crate::oauth::OAuthDiscoveryState,
+    client_information: &ClientInformation,
+    mut fields: Vec<(&'a str, &'a str)>,
+) -> Result<OAuthTokens, OAuthProtocolError> {
+    let endpoint = match discovery.authorization_server_metadata.as_ref() {
+        Some(metadata) => metadata
+            .get("token_endpoint")
+            .and_then(Value::as_str)
+            .ok_or(OAuthProtocolError::DiscoveryFailed)?
+            .to_string(),
+        None => Url::parse(&discovery.authorization_server_url)
+            .and_then(|url| url.join("/token"))
+            .map_err(|_| OAuthProtocolError::DiscoveryFailed)?
+            .to_string(),
+    };
+    assert_oauth_url(&endpoint).map_err(|_| OAuthProtocolError::TokenRequestFailed)?;
+    let supported = discovery
+        .authorization_server_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("token_endpoint_auth_methods_supported"))
+        .and_then(Value::as_array)
+        .map(|methods| methods.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let method = select_client_auth_method(client_information, &supported);
+    fields.retain(|(key, _)| !matches!(*key, "client_id" | "client_secret"));
+    let mut request = client
+        .post(&endpoint)
+        .header(reqwest::header::ACCEPT, "application/json");
+    match method {
+        "client_secret_basic" => {
+            request = request.basic_auth(
+                &client_information.client_id,
+                client_information.client_secret.as_deref(),
+            );
+        }
+        "client_secret_post" => {
+            fields.push(("client_id", client_information.client_id.as_str()));
+            if let Some(secret) = client_information.client_secret.as_deref() {
+                fields.push(("client_secret", secret));
+            }
+        }
+        _ => fields.push(("client_id", client_information.client_id.as_str())),
+    }
+    let response = request
+        .form(&fields)
+        .send()
+        .await
+        .map_err(|_| OAuthProtocolError::TokenRequestFailed)?;
+    parse_token_response(response).await
+}
+
+fn select_client_auth_method(information: &ClientInformation, supported: &[&str]) -> &'static str {
+    let has_secret = information.client_secret.is_some();
+    if let Some(method) = information.token_endpoint_auth_method.as_deref()
+        && matches!(
+            method,
+            "client_secret_basic" | "client_secret_post" | "none"
+        )
+        && (supported.is_empty() || supported.contains(&method))
+    {
+        return match method {
+            "client_secret_basic" => "client_secret_basic",
+            "client_secret_post" => "client_secret_post",
+            _ => "none",
+        };
+    }
+    if supported.is_empty() {
+        return if has_secret {
+            "client_secret_basic"
+        } else {
+            "none"
+        };
+    }
+    if has_secret && supported.contains(&"client_secret_basic") {
+        return "client_secret_basic";
+    }
+    if has_secret && supported.contains(&"client_secret_post") {
+        return "client_secret_post";
+    }
+    if supported.contains(&"none") {
+        return "none";
+    }
+    if has_secret {
+        "client_secret_post"
+    } else {
+        "none"
+    }
+}
+
+async fn parse_token_response(
+    response: reqwest::Response,
+) -> Result<OAuthTokens, OAuthProtocolError> {
+    let status = response.status();
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|_| OAuthProtocolError::InvalidResponse)?;
+    if !status.is_success() {
+        return Err(OAuthProtocolError::from_response(
+            status,
+            &body,
+            OAuthProtocolError::TokenRequestFailed,
+        ));
+    }
+    let mut body = body;
+    if let Some(object) = body.as_object_mut() {
+        object.remove("issuer");
+    }
+    serde_json::from_value(body).map_err(|_| OAuthProtocolError::InvalidResponse)
 }
 
 /// RFC 7591 client information, the union of the registered and the full
@@ -632,6 +810,86 @@ impl McpOAuthCredentials {
     pub fn read(&self, server_url: &str) -> anyhow::Result<McpOAuthGrant> {
         let record = self.credentials()?.read_record(&self.key);
         self.parse(record.as_ref(), server_url)
+    }
+
+    /// Refresh and atomically persist a grant while preserving its binding.
+    pub async fn refresh(&self, server_url: &str) -> anyhow::Result<McpOAuthGrant> {
+        self.refresh_inner(server_url, None).await
+    }
+
+    pub async fn refresh_if_access_token(
+        &self,
+        server_url: &str,
+        access_token: &str,
+    ) -> anyhow::Result<McpOAuthGrant> {
+        self.refresh_inner(server_url, Some(access_token)).await
+    }
+
+    async fn refresh_inner(
+        &self,
+        server_url: &str,
+        expected_access_token: Option<&str>,
+    ) -> anyhow::Result<McpOAuthGrant> {
+        let current = self.read(server_url)?;
+        if expected_access_token.is_some_and(|token| token != current.tokens.access_token) {
+            return Ok(current);
+        }
+        let refresh_token = current
+            .tokens
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| authorization_required(McpAuthorizationReason::Expired))?;
+        let metadata: crate::oauth::OAuthDiscoveryState = current
+            .metadata
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .ok_or_else(|| authorization_required(McpAuthorizationReason::Binding))?;
+        let client = self
+            .client(&current.client_key, &current.issuer)?
+            .ok_or_else(|| authorization_required(McpAuthorizationReason::Binding))?;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(
+                self.config.request_timeout_ms(),
+            ))
+            .build()?;
+        let refreshed = refresh_authorization(
+            &http,
+            &metadata,
+            &client.information,
+            refresh_token,
+            current.resource.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            if matches!(
+                error,
+                OAuthProtocolError::InvalidGrant
+                    | OAuthProtocolError::InvalidClient
+                    | OAuthProtocolError::UnauthorizedClient
+            ) {
+                authorization_required(McpAuthorizationReason::Rejected)
+            } else {
+                anyhow::Error::new(McpLocalError::oauth_failed(error.to_string()))
+            }
+        })?;
+        let mut updated = current.clone();
+        updated.tokens = refreshed.tokens;
+        updated.expires_at = refreshed.expires_at;
+        let record = oauth_record(&updated)?;
+        let expected_id = current.id;
+        self.credentials()?
+            .modify_record(&self.key, move |stored| {
+                let still_current = stored
+                    .as_ref()
+                    .and_then(grant_payload)
+                    .and_then(McpOAuthGrant::from_payload)
+                    .is_some_and(|grant| grant.id == expected_id);
+                if !still_current {
+                    return Err(authorization_required(McpAuthorizationReason::Binding));
+                }
+                Ok(Some(record.clone()))
+            })?;
+        self.read(server_url)
     }
 }
 

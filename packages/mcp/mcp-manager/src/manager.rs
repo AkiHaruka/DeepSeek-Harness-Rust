@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
+use dsh_gateway::WebServerHandle;
 use dsh_llm::{ContentBlock, ToolSchema};
 use dsh_system_prompt::{
     PromptSectionProvider, SystemPromptService, compare_names, section_orders,
@@ -14,6 +15,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc};
 
+use crate::oauth::McpOAuthAuthorization;
+use crate::oauth_credentials::{
+    McpAuthorizationReason, McpAuthorizationRequired, McpOAuthCredentials, assert_oauth_url,
+};
+use crate::oauth_options::{McpOAuthConfig, McpOAuthConfigInput};
 use crate::transport::{McpClient, McpRemoteTool};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +37,8 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default, serialize_with = "serialize_mcp_oauth_config")]
+    pub oauth: Option<McpOAuthConfigInput>,
     #[serde(default)]
     pub load_mode: Option<String>,
     #[serde(default)]
@@ -62,6 +70,7 @@ impl Default for McpServerConfig {
             cwd: None,
             url: None,
             headers: HashMap::new(),
+            oauth: None,
             load_mode: None,
             tool_loading: None,
             enabled: None,
@@ -76,10 +85,18 @@ impl Default for McpServerConfig {
     }
 }
 
-fn default_tool_call_timeout_ms() -> u64 { 60_000 }
-fn default_close_timeout_ms() -> u64 { 5_000 }
-fn default_max_instruction_bytes() -> usize { 32_768 }
-fn default_catalog_description_max_length() -> usize { 160 }
+fn default_tool_call_timeout_ms() -> u64 {
+    60_000
+}
+fn default_close_timeout_ms() -> u64 {
+    5_000
+}
+fn default_max_instruction_bytes() -> usize {
+    32_768
+}
+fn default_catalog_description_max_length() -> usize {
+    160
+}
 
 fn reconnect_delay(initial_delay_ms: u64, max_delay_ms: u64, failed_attempts: usize) -> u64 {
     let exponent = u32::try_from(failed_attempts.saturating_sub(1)).unwrap_or(u32::MAX);
@@ -116,16 +133,43 @@ pub struct McpReconnectConfig {
 
 impl Default for McpReconnectConfig {
     fn default() -> Self {
-        Self { enabled: true, initial_delay_ms: 500, max_delay_ms: 30_000, max_attempts: 10 }
+        Self {
+            enabled: true,
+            initial_delay_ms: 500,
+            max_delay_ms: 30_000,
+            max_attempts: 10,
+        }
     }
 }
 
-fn default_reconnect_enabled() -> bool { true }
-fn default_reconnect_initial_delay_ms() -> u64 { 500 }
-fn default_reconnect_max_delay_ms() -> u64 { 30_000 }
-fn default_reconnect_max_attempts() -> usize { 10 }
+fn default_reconnect_enabled() -> bool {
+    true
+}
+fn default_reconnect_initial_delay_ms() -> u64 {
+    500
+}
+fn default_reconnect_max_delay_ms() -> u64 {
+    30_000
+}
+fn default_reconnect_max_attempts() -> usize {
+    10
+}
 
 impl McpServerConfig {
+    pub fn resolved_oauth(&self) -> anyhow::Result<Option<McpOAuthConfig>> {
+        let Some(input) = self.oauth.clone() else {
+            return Ok(None);
+        };
+        if self
+            .headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("authorization"))
+        {
+            anyhow::bail!("MCP OAuth cannot be configured with an Authorization header");
+        }
+        McpOAuthConfig::resolve(input).map(Some)
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
@@ -181,6 +225,34 @@ struct McpPromptSnapshot {
 
 type SharedPromptSnapshot = Arc<RwLock<McpPromptSnapshot>>;
 
+async fn confirm_generation_close<OldClose, NewClose>(
+    old_close: OldClose,
+    new_close: NewClose,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()>
+where
+    OldClose: std::future::Future<Output = bool>,
+    NewClose: std::future::Future<Output = bool>,
+{
+    if tokio::time::timeout(timeout, old_close)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let _ = tokio::time::timeout(timeout, new_close).await;
+    anyhow::bail!("MCP connection cleanup was not confirmed")
+}
+
+fn set_runtime_error(runtime: &mut ServerRuntime, error: &anyhow::Error) {
+    if error.downcast_ref::<McpAuthorizationRequired>().is_some() {
+        runtime.status = "waiting-authorization".to_string();
+        runtime.error = Some(error.to_string());
+    } else {
+        runtime.status = "error".to_string();
+        runtime.error = Some(error.to_string());
+    }
+}
 struct ServerRuntime {
     config: McpServerConfig,
     prompt: SharedPromptSnapshot,
@@ -189,6 +261,8 @@ struct ServerRuntime {
     error: Option<String>,
     tools: Vec<McpToolInfo>,
     disposers: Vec<Disposer>,
+    oauth_disposers: Vec<Disposer>,
+    oauth_owner: Option<Arc<McpOAuthAuthorization>>,
     generation: u64,
     failed_attempts: usize,
     connected_at: Option<std::time::Instant>,
@@ -212,6 +286,7 @@ impl McpManagerService {
         ctx: Context,
         system_prompt: Option<Arc<SystemPromptService>>,
     ) -> Self {
+        let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
         let mut servers = HashMap::new();
         for (name, cfg) in config.servers {
             let status = if cfg.is_enabled() {
@@ -219,6 +294,23 @@ impl McpManagerService {
             } else {
                 "disabled".to_string()
             };
+            let oauth_disposers = cfg
+                .resolved_oauth()
+                .ok()
+                .flatten()
+                .map(|oauth| {
+                    let key = oauth.credential_key().to_string();
+                    let server = name.clone();
+                    let tx = tools_changed_tx.clone();
+                    vec![
+                        ctx.on_emit("credentials/record-updated", move |updated: &String| {
+                            if updated == &key {
+                                let _ = tx.send(format!("oauth:{server}"));
+                            }
+                        }),
+                    ]
+                })
+                .unwrap_or_default();
             servers.insert(
                 name,
                 ServerRuntime {
@@ -229,13 +321,14 @@ impl McpManagerService {
                     error: None,
                     tools: Vec::new(),
                     disposers: Vec::new(),
+                    oauth_disposers,
+                    oauth_owner: None,
                     generation: 0,
                     failed_attempts: 0,
                     connected_at: None,
                 },
             );
         }
-        let (tools_changed_tx, tools_changed_rx) = mpsc::unbounded_channel();
         Self {
             ctx,
             system_prompt,
@@ -255,17 +348,62 @@ impl McpManagerService {
             && let Some(mut rx) = guard.take()
         {
             tokio::spawn(async move {
-                while let Some(server_name) = rx.recv().await {
-                    if let Err(err) = this.load_server_tools(&server_name).await {
+                while let Some(event) = rx.recv().await {
+                    let (server_name, reconnect) = event
+                        .strip_prefix("oauth:")
+                        .map(|name| (name.to_string(), true))
+                        .unwrap_or((event, false));
+                    let result = if reconnect {
+                        this.load_server_tools_internal(&server_name, true).await
+                    } else {
+                        this.load_server_tools(&server_name).await
+                    };
+                    if let Err(err) = result {
                         tracing::warn!(
                             server = %server_name,
                             error = %err,
-                            "failed reloading MCP tools after notifications/tools/list_changed"
+                            "failed reloading MCP tools after a connection change"
                         );
                     }
                 }
             });
         }
+    }
+
+    pub async fn authorize_server(&self, name: &str) -> anyhow::Result<Arc<McpOAuthAuthorization>> {
+        let mut guard = self.servers.lock().await;
+        let runtime = guard
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+        if let Some(owner) = &runtime.oauth_owner {
+            return Ok(Arc::clone(owner));
+        }
+        let oauth = runtime
+            .config
+            .resolved_oauth()?
+            .ok_or_else(|| anyhow::anyhow!("MCP OAuth is not configured"))?;
+        let url = runtime
+            .config
+            .url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MCP OAuth requires an HTTP server URL"))?;
+        let url = self.expand(url)?;
+        let web_server = self
+            .ctx
+            .get::<WebServerHandle>()
+            .ok_or_else(|| anyhow::anyhow!("Web server is unavailable"))?;
+        let owner = Arc::new(McpOAuthAuthorization::new(
+            &self.ctx,
+            name,
+            url,
+            oauth,
+            web_server.base_url(),
+            runtime.config.close_timeout_ms,
+            || {},
+        )?);
+        runtime.oauth_owner = Some(Arc::clone(&owner));
+        Ok(owner)
     }
 
     pub async fn connect_eager(&self) {
@@ -430,6 +568,9 @@ impl McpManagerService {
             match self.load_server_tools_attempt(name, reconnect).await {
                 Ok(infos) => return Ok(infos),
                 Err(error) => {
+                    if error.downcast_ref::<McpAuthorizationRequired>().is_some() {
+                        return Err(error);
+                    }
                     let (attempt, max_attempts, delay) = {
                         let mut guard = self.servers.lock().await;
                         let runtime = guard
@@ -445,15 +586,14 @@ impl McpManagerService {
                         }
                         runtime.failed_attempts = next_failed_attempt_count(
                             runtime.failed_attempts,
-                            runtime.connected_at.map(|connected_at| connected_at.elapsed()),
-                            std::time::Duration::from_millis(
-                                runtime.config.reconnect.max_delay_ms,
-                            ),
+                            runtime
+                                .connected_at
+                                .map(|connected_at| connected_at.elapsed()),
+                            std::time::Duration::from_millis(runtime.config.reconnect.max_delay_ms),
                         );
                         if runtime.failed_attempts > runtime.config.reconnect.max_attempts {
-                            let timeout = std::time::Duration::from_millis(
-                                runtime.config.close_timeout_ms,
-                            );
+                            let timeout =
+                                std::time::Duration::from_millis(runtime.config.close_timeout_ms);
                             if let Some(client) = runtime.client.as_ref() {
                                 let closed = tokio::time::timeout(timeout, client.close())
                                     .await
@@ -528,6 +668,16 @@ impl McpManagerService {
             match self.connect_client(name, &cfg).await {
                 Ok(client) => (Arc::new(client), true),
                 Err(err) => {
+                    let mut guard = self.servers.lock().await;
+                    if let Some(runtime) = guard.get_mut(name) {
+                        if err.downcast_ref::<McpAuthorizationRequired>().is_some() {
+                            runtime.status = "waiting-authorization".to_string();
+                            runtime.error = Some(err.to_string());
+                        } else {
+                            runtime.status = "error".to_string();
+                            runtime.error = Some(err.to_string());
+                        }
+                    }
                     return Err(err);
                 }
             }
@@ -541,8 +691,7 @@ impl McpManagerService {
                 }
                 let mut guard = self.servers.lock().await;
                 if let Some(rt) = guard.get_mut(name) {
-                    rt.status = "error".to_string();
-                    rt.error = Some(err.to_string());
+                    set_runtime_error(rt, &err);
                 }
                 return Err(err);
             }
@@ -617,35 +766,35 @@ impl McpManagerService {
             }
             if created_client && let Some(old_client) = rt.client.as_ref() {
                 let close_timeout = std::time::Duration::from_millis(cfg.close_timeout_ms);
-                let close_confirmed = tokio::time::timeout(close_timeout, old_client.close())
-                    .await
-                    .unwrap_or(false);
-                if !close_confirmed {
-                    let _ = tokio::time::timeout(close_timeout, client.close()).await;
+                if let Err(error) =
+                    confirm_generation_close(old_client.close(), client.close(), close_timeout)
+                        .await
+                {
                     rt.status = "cleanup-incomplete".to_string();
-                    rt.error = Some("MCP connection cleanup was not confirmed".to_string());
-                    return Err(anyhow::anyhow!("MCP connection cleanup was not confirmed"));
+                    rt.error = Some(error.to_string());
+                    return Err(error);
                 }
             }
             rt.client.take();
             for d in rt.disposers.drain(..) {
                 d.dispose();
             }
-            let prompt_disposers = match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
-                Ok(disposers) => disposers,
-                Err(error) => {
-                    if created_client {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(cfg.close_timeout_ms),
-                            client.close(),
-                        )
-                        .await;
+            let prompt_disposers =
+                match self.register_prompt_sections(name, Arc::clone(&prompt_snapshot)) {
+                    Ok(disposers) => disposers,
+                    Err(error) => {
+                        if created_client {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(cfg.close_timeout_ms),
+                                client.close(),
+                            )
+                            .await;
+                        }
+                        rt.status = "error".to_string();
+                        rt.error = Some(error.to_string());
+                        return Err(error);
                     }
-                    rt.status = "error".to_string();
-                    rt.error = Some(error.to_string());
-                    return Err(error);
-                }
-            };
+                };
             let mut new_disposers = new_tools
                 .into_iter()
                 .map(|tool| self.tools.register(tool))
@@ -709,6 +858,12 @@ impl McpManagerService {
                 rt.client.take();
                 for d in rt.disposers.drain(..) {
                     d.dispose();
+                }
+                for d in rt.oauth_disposers.drain(..) {
+                    d.dispose();
+                }
+                if let Some(owner) = rt.oauth_owner.take() {
+                    let _ = owner.dispose().await;
                 }
                 *rt.prompt.write() = McpPromptSnapshot::default();
                 rt.tools.clear();
@@ -838,6 +993,36 @@ impl McpManagerService {
             for (k, v) in &cfg.headers {
                 headers.insert(k.clone(), self.expand(v)?);
             }
+            if let Some(oauth_config) = cfg.resolved_oauth()? {
+                assert_oauth_url(&expanded_url)?;
+                let credentials = Arc::new(McpOAuthCredentials::new(&self.ctx, oauth_config)?);
+                let mut grant = credentials.read(&expanded_url)?;
+                if grant
+                    .expires_at
+                    .is_some_and(|expires_at| expires_at <= now_epoch_ms())
+                {
+                    if grant.tokens.refresh_token.is_some() {
+                        grant = credentials.refresh(&expanded_url).await?;
+                    } else {
+                        return Err(anyhow::Error::new(McpAuthorizationRequired {
+                            reason: McpAuthorizationReason::Expired,
+                        }));
+                    }
+                }
+                if !grant.tokens.token_type.eq_ignore_ascii_case("bearer") {
+                    return Err(anyhow::Error::new(McpAuthorizationRequired {
+                        reason: McpAuthorizationReason::Rejected,
+                    }));
+                }
+                return McpClient::connect_http_oauth_named(
+                    server_name,
+                    &expanded_url,
+                    headers,
+                    tx,
+                    credentials,
+                )
+                .await;
+            }
             return McpClient::connect_http_named(server_name, &expanded_url, headers, tx).await;
         }
         let command = cfg
@@ -871,6 +1056,45 @@ impl McpManagerService {
             Some(creds) => creds.expand_templates(input),
             None => Ok(input.to_string()),
         }
+    }
+}
+
+fn now_epoch_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+fn serialize_mcp_oauth_config<S>(
+    value: &Option<McpOAuthConfigInput>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OAuthInput<'a> {
+        credential_key: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_timeout_ms: &'a Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authorization_timeout_ms: &'a Option<u64>,
+    }
+    match value {
+        Some(value) => OAuthInput {
+            credential_key: &value.credential_key,
+            client_id: &value.client_id,
+            scope: &value.scope,
+            request_timeout_ms: &value.request_timeout_ms,
+            authorization_timeout_ms: &value.authorization_timeout_ms,
+        }
+        .serialize(serializer),
+        None => serializer.serialize_none(),
     }
 }
 
@@ -948,7 +1172,11 @@ fn validate_instruction_size(instructions: &str, max_bytes: usize) -> anyhow::Re
     Ok(())
 }
 
-fn render_tool_catalog(server: &str, tools: &[McpToolInfo], max_description_length: usize) -> String {
+fn render_tool_catalog(
+    server: &str,
+    tools: &[McpToolInfo],
+    max_description_length: usize,
+) -> String {
     if tools.is_empty() {
         return String::new();
     }
@@ -1363,7 +1591,10 @@ fn supported_output_schema(schema: Option<&Value>) -> Option<Value> {
     let schema_type = object.get("type");
     if schema_type.is_some_and(|value| {
         !value.as_str().is_some_and(|kind| {
-            matches!(kind, "object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
+            matches!(
+                kind,
+                "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+            )
         })
     }) {
         return None;
@@ -1391,9 +1622,10 @@ fn mcp_result_schema(output_schema: Option<&Value>) -> Value {
 #[cfg(test)]
 mod manager_tests {
     use super::{
-        McpRemoteTool, McpServerConfig, catalog_summary_with_limit, mcp_result_is_error,
-        mcp_result_schema, next_failed_attempt_count, project_mcp_content, public_tool_name,
-        reconnect_delay, remote_tool_infos, supported_output_schema, validate_instruction_size,
+        McpRemoteTool, McpServerConfig, catalog_summary_with_limit, confirm_generation_close,
+        mcp_result_is_error, mcp_result_schema, next_failed_attempt_count, project_mcp_content,
+        public_tool_name, reconnect_delay, remote_tool_infos, supported_output_schema,
+        validate_instruction_size,
     };
     use dsh_llm::ContentBlock;
     use serde_json::json;
@@ -1407,6 +1639,34 @@ mod manager_tests {
         }
     }
 
+    #[tokio::test]
+    async fn generation_close_requires_confirmation_and_closes_the_replacement() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let replacement_closed = AtomicBool::new(false);
+        let error = confirm_generation_close(
+            async { false },
+            async {
+                replacement_closed.store(true, Ordering::SeqCst);
+                true
+            },
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cleanup was not confirmed"));
+        assert!(replacement_closed.load(Ordering::SeqCst));
+
+        confirm_generation_close(
+            async { true },
+            async { panic!("a confirmed old close must not close the replacement") },
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn public_tool_name_preserves_clean_names_and_hashes_lossy_names() {
         assert_eq!(public_tool_name("server", "lookup"), "mcp__server__lookup");
@@ -1414,13 +1674,24 @@ mod manager_tests {
         let invalid = public_tool_name("server", "a.b/c");
         assert!(invalid.starts_with("mcp__server__a_b_c_"));
         assert_eq!(invalid.len(), "mcp__server__a_b_c_".len() + 12);
-        assert!(invalid[19..].chars().all(|character| character.is_ascii_hexdigit()));
+        assert!(
+            invalid[19..]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
 
         let long_raw_name = "x".repeat(100);
         let truncated = public_tool_name("server", &long_raw_name);
         assert_eq!(truncated.len(), 64);
-        assert_eq!(&truncated[..51], &format!("mcp__server__{}", "x".repeat(38)));
-        assert!(truncated[52..].chars().all(|character| character.is_ascii_hexdigit()));
+        assert_eq!(
+            &truncated[..51],
+            &format!("mcp__server__{}", "x".repeat(38))
+        );
+        assert!(
+            truncated[52..]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
 
         let other_identity = public_tool_name("server", "a?b/c");
         assert_ne!(invalid, other_identity);
@@ -1434,13 +1705,20 @@ mod manager_tests {
         assert!(truncated.chars().count() <= 64);
         let suffix = truncated.rsplit('_').next().unwrap();
         assert_eq!(suffix.len(), 12);
-        assert!(suffix.chars().all(|character| character.is_ascii_hexdigit()));
+        assert!(
+            suffix
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
     }
 
     #[test]
     fn remote_tool_infos_rejects_duplicate_public_names() {
-        let error = remote_tool_infos("server", &[remote_tool("duplicate"), remote_tool("duplicate")])
-            .unwrap_err();
+        let error = remote_tool_infos(
+            "server",
+            &[remote_tool("duplicate"), remote_tool("duplicate")],
+        )
+        .unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -1520,13 +1798,43 @@ mod manager_tests {
     }
 
     #[test]
+    fn oauth_config_is_retained_and_rejects_an_authorization_header() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "url": "https://mcp.example.test/",
+            "oauth": { "credentialKey": "mcp-client/example", "clientId": "registered" }
+        }))
+        .unwrap();
+        assert_eq!(
+            config.resolved_oauth().unwrap().unwrap().client_id(),
+            Some("registered")
+        );
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["oauth"]["credentialKey"], "mcp-client/example");
+
+        let mut conflicted = config;
+        conflicted
+            .headers
+            .insert("aUtHoRiZaTiOn".into(), "Bearer static".into());
+        assert!(
+            conflicted
+                .resolved_oauth()
+                .unwrap_err()
+                .to_string()
+                .contains("Authorization header")
+        );
+    }
+
+    #[test]
     fn eager_and_reconnect_instruction_limits_share_the_same_byte_validation() {
         let instructions = "### MCP server: example\n\n界界";
         let max_bytes = instructions.len() - 1;
         let eager_result = validate_instruction_size(instructions, max_bytes);
         let reconnect_result = validate_instruction_size(instructions, max_bytes);
 
-        assert_eq!(eager_result.unwrap_err().to_string(), reconnect_result.unwrap_err().to_string());
+        assert_eq!(
+            eager_result.unwrap_err().to_string(),
+            reconnect_result.unwrap_err().to_string()
+        );
         validate_instruction_size(instructions, instructions.len()).unwrap();
     }
 
@@ -1564,7 +1872,10 @@ mod manager_tests {
             "properties": { "count": { "type": "integer" } }
         });
         assert_eq!(supported_output_schema(Some(&schema)), Some(schema.clone()));
-        assert_eq!(supported_output_schema(Some(&json!({ "type": "record" }))), None);
+        assert_eq!(
+            supported_output_schema(Some(&json!({ "type": "record" }))),
+            None
+        );
         assert_eq!(
             mcp_result_schema(supported_output_schema(Some(&schema)).as_ref()),
             json!({

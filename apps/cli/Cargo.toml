@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 dsh-account.workspace = true
 dsh-agent.workspace = true
+dsh-authorization.workspace = true
 dsh-agent-loop.workspace = true
 dsh-acp.workspace = true
 dsh-api = { path = "../../packages/api/api" }

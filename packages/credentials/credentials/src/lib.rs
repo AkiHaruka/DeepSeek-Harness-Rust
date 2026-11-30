@@ -66,6 +66,7 @@ pub struct CredentialRefInfo {
 
 /// Layered credential provider (`ctx.credentials`).
 pub struct CredentialsService {
+    ctx: Context,
     file_path: PathBuf,
     dsh_home: PathBuf,
     lock: ReentrantMutex<()>,
@@ -76,6 +77,7 @@ impl CredentialsService {
         let home = resolve_dsh_home(dsh_home.as_deref());
         let path = file_path.unwrap_or_else(|| home.join(".credentials.yaml"));
         let svc = Arc::new(Self {
+            ctx: ctx.clone(),
             file_path: path,
             dsh_home: home,
             lock: ReentrantMutex::new(()),
@@ -188,16 +190,21 @@ impl CredentialsService {
         if value.trim().is_empty() {
             anyhow::bail!("credential value cannot be empty");
         }
-        self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
+        let result = self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
             let text = self.read_document_text()?;
             let out = yaml_patch::render_ref(text.as_deref(), ref_name, Some(value))?;
             self.write_document_text(&out)
-        })
+        });
+        if result.is_ok() {
+            self.ctx
+                .emit("credentials/reference-updated", &ref_name.to_string());
+        }
+        result
     }
 
     pub fn unset_ref(&self, ref_name: &str) -> anyhow::Result<bool> {
         validate_ref_name(ref_name)?;
-        self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
+        let result = self.with_document_lock(DEFAULT_LOCK_WAIT_MS, || {
             let text = self.read_document_text()?;
             let existed = text
                 .as_deref()
@@ -209,7 +216,12 @@ impl CredentialsService {
             let out = yaml_patch::render_ref(text.as_deref(), ref_name, None)?;
             self.write_document_text(&out)?;
             Ok(true)
-        })
+        });
+        if matches!(result, Ok(true)) {
+            self.ctx
+                .emit("credentials/reference-updated", &ref_name.to_string());
+        }
+        result
     }
 
     pub fn list_records(&self) -> Vec<Value> {
@@ -229,18 +241,23 @@ impl CredentialsService {
     pub fn write_record(&self, key: &str, value: Value) -> anyhow::Result<()> {
         validate_record_key(key)?;
         validate_record_value(key, &value)?;
-        self.with_document_lock(30_000, || {
+        let result = self.with_document_lock(30_000, || {
             let text = self.read_document_text()?;
             let out = yaml_patch::render_record(text.as_deref(), key, Some(&value))?;
             self.write_document_text(&out)
-        })
+        });
+        if result.is_ok() {
+            self.ctx
+                .emit("credentials/record-updated", &key.to_string());
+        }
+        result
     }
 
     /// Drop a record outright. Clearing a record must not leave `null` behind:
     /// the harness reads `records` strictly and rejects a non-mapping value.
     pub fn remove_record(&self, key: &str) -> anyhow::Result<bool> {
         validate_record_key(key)?;
-        self.with_document_lock(30_000, || {
+        let result = self.with_document_lock(30_000, || {
             let text = self.read_document_text()?;
             let existed = text
                 .as_deref()
@@ -252,7 +269,12 @@ impl CredentialsService {
             let out = yaml_patch::render_record(text.as_deref(), key, None)?;
             self.write_document_text(&out)?;
             Ok(true)
-        })
+        });
+        if matches!(result, Ok(true)) {
+            self.ctx
+                .emit("credentials/record-updated", &key.to_string());
+        }
+        result
     }
 
     /// Serialized read-modify-write over one record — the upstream
@@ -285,6 +307,7 @@ impl CredentialsService {
         // downcasts (an authorization failure, a refusal to overwrite a foreign
         // record). Keep the original error aside and hand it back unchanged.
         let mut failure: Option<anyhow::Error> = None;
+        let mut wrote = false;
         let locked = with_file_lock(&self.file_path, 30_000, || {
             match (|| -> anyhow::Result<Option<Value>> {
                 let text = self.read_document_text()?;
@@ -298,6 +321,7 @@ impl CredentialsService {
                 validate_record_value(key, &next)?;
                 let out = yaml_patch::render_record(text.as_deref(), key, Some(&next))?;
                 self.write_document_text(&out)?;
+                wrote = true;
                 Ok(Some(next))
             })() {
                 Ok(record) => Ok(record),
@@ -307,13 +331,19 @@ impl CredentialsService {
                 }
             }
         });
-        match locked {
+        drop(_guard);
+        let result = match locked {
             Ok(record) => Ok(record),
             Err(error) => Err(match failure {
                 Some(failure) => failure,
                 None => anyhow::Error::from(error),
             }),
+        };
+        if wrote && result.is_ok() {
+            self.ctx
+                .emit("credentials/record-updated", &key.to_string());
         }
+        result
     }
 
     /// Expand `${credential:VAR_NAME}` placeholders in a string.
@@ -528,6 +558,55 @@ mod tests {
         assert!(info.configured);
         let serialized = serde_json::to_string(&info).unwrap();
         assert!(!serialized.contains("from-yaml"));
+    }
+
+    #[test]
+    fn mutations_emit_update_events_only_after_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let creds = CredentialsService::new(
+            &ctx,
+            Some(dir.path().join(".credentials.yaml")),
+            Some(dir.path().to_path_buf()),
+        );
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let refs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record_sink = records.clone();
+        let ref_sink = refs.clone();
+        let _record_listener = ctx.on_emit("credentials/record-updated", move |key: &String| {
+            record_sink.lock().unwrap().push(key.clone())
+        });
+        let _ref_listener = ctx.on_emit("credentials/reference-updated", move |key: &String| {
+            ref_sink.lock().unwrap().push(key.clone())
+        });
+
+        creds
+            .write_record("scope/key", json!({"kind":"api-key","key":"one"}))
+            .unwrap();
+        assert_eq!(records.lock().unwrap().as_slice(), ["scope/key"]);
+        creds.modify_record("scope/key", |_| Ok(None)).unwrap();
+        assert_eq!(records.lock().unwrap().len(), 1);
+        creds
+            .modify_record("scope/key", |_| {
+                Ok(Some(json!({"kind":"api-key","key":"two"})))
+            })
+            .unwrap();
+        assert_eq!(records.lock().unwrap().len(), 2);
+        assert!(
+            creds
+                .write_record("scope/key", json!({"kind":"api-key","key":""}))
+                .is_err()
+        );
+        assert_eq!(records.lock().unwrap().len(), 2);
+        assert!(creds.remove_record("scope/key").unwrap());
+        assert_eq!(records.lock().unwrap().len(), 3);
+
+        creds.set_ref("TOKEN", "one").unwrap();
+        assert_eq!(refs.lock().unwrap().as_slice(), ["TOKEN"]);
+        assert!(creds.unset_ref("TOKEN").unwrap());
+        assert_eq!(refs.lock().unwrap().len(), 2);
+        assert!(!creds.unset_ref("TOKEN").unwrap());
+        assert_eq!(refs.lock().unwrap().len(), 2);
     }
 
     #[test]
