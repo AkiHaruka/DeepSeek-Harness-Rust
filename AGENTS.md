@@ -125,6 +125,17 @@ The current tree is intentionally not a complete port. Keep these gaps visible; 
 - **MCP OAuth live smoke**: the full OAuth lifecycle (authorization, refresh, generation rebuilds, management RPCs) is covered only by local fake-endpoint regressions; no pass against a live third-party OAuth server has been recorded.
 - **Repository formatting**: `cargo fmt --check` remains non-gating because the checked-in tree predates the current rustfmt output.
 
+### Excluded Upstream Scope
+
+The following upstream `../deepseek-harness/packages/` areas are formally out of scope for `dsh-rs` (CLI/headless target) and are not tracked as alignment gaps:
+
+- **`client/*`**: GUI client packages (~100 packages); `dsh-rs` produces only the `dsh` CLI binary.
+- **`host/*`**: Desktop-only host packages (e.g. `authentication-desktop`, `directory-picker`, `frontend-static`, `open-in-app`).
+- **`experimental/*` (unported)**: Packages such as `liveshare`, `inspector`, `timeline`, `ralph`, etc. Already-ported experimental packages (`forge`, `hooks`, `speech`, `webhook`, `worktree`) remain in scope.
+- **`computer-use` and `cua*`**: CUA / desktop computer-control drivers are excluded from CLI/headless scope.
+- **`test-support/*`**: Upstream test infrastructure (non-product code).
+- **External subagent providers**: `ACP`, `Claude Code`, `Codex`, and `DSH SDK` provider integrations remain excluded.
+
 Model-visible strings and durable shapes that live in Rust are pinned to the upstream sources with `include_str!` contract tests: shell exit/signal markers against the upstream parser regex, the read envelope against the upstream renderer and parser, the skill envelope, the PTC flavor text, the Cordis status/inspect/outcome unions, the `KNOWN_SESSION_EVENT_TYPES` set, the surface-eligible type set, the compaction directive and checkpoint preamble, the released JSONL header key set, and the durable `plugin:` record prefixes. A reworded upstream string or renamed durable key fails these tests instead of drifting silently.
 
 See [06 模型输入输出分布对齐复审](docs/migration-review/06-model-facing-parity-audit.md) for evidence, verification results, and the implementation order.
