@@ -8,7 +8,7 @@ use std::sync::Arc;
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_util::atomic_write::{DEFAULT_LOCK_WAIT_MS, atomic_write_bytes, with_file_lock};
 use dsh_util::resolve_dsh_home;
-use parking_lot::Mutex;
+use parking_lot::ReentrantMutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -68,7 +68,7 @@ pub struct CredentialRefInfo {
 pub struct CredentialsService {
     file_path: PathBuf,
     dsh_home: PathBuf,
-    lock: Mutex<()>,
+    lock: ReentrantMutex<()>,
 }
 
 impl CredentialsService {
@@ -78,7 +78,7 @@ impl CredentialsService {
         let svc = Arc::new(Self {
             file_path: path,
             dsh_home: home,
-            lock: Mutex::new(()),
+            lock: ReentrantMutex::new(()),
         });
         ctx.provide_named("credentials", Arc::clone(&svc));
         svc
@@ -255,6 +255,67 @@ impl CredentialsService {
         })
     }
 
+    /// Serialized read-modify-write over one record — the upstream
+    /// `CredentialProvider.modifyRecord` seam, and the only write path a
+    /// refresh needs because the decision depends on what is stored now.
+    ///
+    /// The callback runs under the document writer lock, sees the record as it
+    /// stands on disk (another process may have rotated it since this one last
+    /// read), and returning `None` leaves the entry untouched — no write, no
+    /// mtime change. An error from the callback propagates and writes nothing.
+    /// The returned value is the committed record, or the unchanged current
+    /// one when the callback declined.
+    ///
+    /// The in-process mutex is reentrant and stays held across the callback: the
+    /// upstream callback may read records of its own (a refresh resolves its
+    /// client registration). Every writer takes this mutex before the
+    /// cross-process `<filename>.lock`, so a concurrent writer cannot invert the
+    /// lock order while the callback re-enters a read.
+    pub fn modify_record<F>(&self, key: &str, mutate: F) -> anyhow::Result<Option<Value>>
+    where
+        F: FnOnce(Option<Value>) -> anyhow::Result<Option<Value>>,
+    {
+        validate_record_key(key)?;
+        // Keep the same lock order as every other writer (process mutex, then
+        // document lock). The mutex is reentrant because the upstream callback
+        // may read its own client record while deciding the replacement.
+        let _guard = self.lock.lock();
+        // The lock helper speaks io::Result, and boxing the callback's
+        // anyhow::Error through it would erase the concrete error type a caller
+        // downcasts (an authorization failure, a refusal to overwrite a foreign
+        // record). Keep the original error aside and hand it back unchanged.
+        let mut failure: Option<anyhow::Error> = None;
+        let locked = with_file_lock(&self.file_path, 30_000, || {
+            match (|| -> anyhow::Result<Option<Value>> {
+                let text = self.read_document_text()?;
+                let current = text
+                    .as_deref()
+                    .and_then(|text| serde_yaml_ng::from_str::<CredentialsFile>(text).ok())
+                    .and_then(|doc| doc.records.get(key).cloned());
+                let Some(next) = mutate(current.clone())? else {
+                    return Ok(current);
+                };
+                validate_record_value(key, &next)?;
+                let out = yaml_patch::render_record(text.as_deref(), key, Some(&next))?;
+                self.write_document_text(&out)?;
+                Ok(Some(next))
+            })() {
+                Ok(record) => Ok(record),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(std::io::Error::other("credential record mutation failed"))
+                }
+            }
+        });
+        match locked {
+            Ok(record) => Ok(record),
+            Err(error) => Err(match failure {
+                Some(failure) => failure,
+                None => anyhow::Error::from(error),
+            }),
+        }
+    }
+
     /// Expand `${credential:VAR_NAME}` placeholders in a string.
     pub fn expand_templates(&self, input: &str) -> anyhow::Result<String> {
         let mut out = String::with_capacity(input.len());
@@ -287,6 +348,13 @@ impl CredentialsService {
         }
         Ok(out)
     }
+}
+
+/// Whether a raw string addresses a stored record at all: exactly two
+/// lowercase-hyphenated segments joined by `/`. This is the read half of the
+/// key grammar, the counterpart of the upstream `parseCredentialKey`.
+pub fn is_credential_key(value: &str) -> bool {
+    validate_record_key(value).is_ok()
 }
 
 fn validate_record_key(key: &str) -> anyhow::Result<()> {
@@ -617,5 +685,122 @@ mod tests {
             CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
         assert!(creds.set_ref("VALID_KEY", "value").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn modify_record_is_a_serialized_read_decide_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        std::fs::write(
+            &path,
+            "version: 1\n# managed by hand\nrecords:\n  # keep this note\n  scope/one:\n    kind: grant\n    payload:\n      v: 1\nforeignTool:\n  enabled: true\n",
+        )
+        .unwrap();
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+
+        // The callback sees the record as it stands and its result is written.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let committed = creds
+            .modify_record("scope/one", |current| {
+                seen.borrow_mut().push(current.clone());
+                Ok(Some(json!({ "kind": "grant", "payload": { "v": 2 } })))
+            })
+            .unwrap();
+        assert_eq!(
+            committed,
+            Some(json!({ "kind": "grant", "payload": { "v": 2 } }))
+        );
+        assert_eq!(
+            seen.borrow().as_slice(),
+            [Some(json!({ "kind": "grant", "payload": { "v": 1 } }))]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# managed by hand"), "{text}");
+        assert!(text.contains("# keep this note"), "{text}");
+        assert!(text.contains("foreignTool:"), "{text}");
+        assert!(text.contains("v: 2"), "{text}");
+
+        // Declining leaves the bytes untouched and reports the current record.
+        let before = std::fs::read_to_string(&path).unwrap();
+        let committed = creds
+            .modify_record("scope/one", |current| {
+                assert!(current.is_some());
+                Ok(None)
+            })
+            .unwrap();
+        assert_eq!(
+            committed,
+            Some(json!({ "kind": "grant", "payload": { "v": 2 } }))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A cancelled mutation writes nothing and keeps its own error.
+        let cancelled = "the mutation was cancelled before it committed";
+        let error = creds
+            .modify_record("scope/one", |_| Err(anyhow::anyhow!(cancelled)))
+            .unwrap_err();
+        assert!(error.to_string().contains(cancelled), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // A replacement the document would refuse never reaches disk.
+        assert!(
+            creds
+                .modify_record("scope/one", |_| Ok(Some(json!({ "id": "bare" }))))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // An absent record reads as None and declining creates no entry.
+        let absent = creds
+            .modify_record("scope/absent", |current| {
+                assert!(current.is_none());
+                Ok(None)
+            })
+            .unwrap();
+        assert_eq!(absent, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // Deletion stays a separate seam, exactly as upstream deleteRecord is.
+        assert!(creds.remove_record("scope/one").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("scope/one"), "{text}");
+        assert!(text.contains("foreignTool:"), "{text}");
+    }
+
+    #[test]
+    fn modify_record_callback_may_read_records_of_its_own() {
+        // Upstream's refresh resolves the grant's client registration inside
+        // mutate, so the seam must not hold a lock its own read half needs.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let path = dir.path().join(".credentials.yaml");
+        let creds =
+            CredentialsService::new(&ctx, Some(path.clone()), Some(dir.path().to_path_buf()));
+        creds
+            .write_record(
+                "scope/one",
+                json!({ "kind": "grant", "payload": { "v": 1 } }),
+            )
+            .unwrap();
+        let committed = creds
+            .modify_record("scope/one", |current| {
+                assert_eq!(
+                    creds.read_record("scope/one"),
+                    Some(json!({ "kind": "grant", "payload": { "v": 1 } }))
+                );
+                assert!(current.is_some());
+                Ok(Some(json!({ "kind": "grant", "payload": { "v": 2 } })))
+            })
+            .unwrap();
+        assert_eq!(
+            committed,
+            Some(json!({ "kind": "grant", "payload": { "v": 2 } }))
+        );
+        assert_eq!(
+            creds.read_record("scope/one"),
+            Some(json!({ "kind": "grant", "payload": { "v": 2 } }))
+        );
     }
 }

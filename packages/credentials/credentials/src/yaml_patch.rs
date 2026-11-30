@@ -194,6 +194,44 @@ fn line_end(text: &str, offset: usize) -> usize {
         .map_or(text.len(), |index| offset + index + 1)
 }
 
+/// Byte offset just past the last line of the block entry whose key starts at
+/// `key_start`.
+///
+/// libyaml reports a block collection's `end_mark` where the parser noticed the
+/// dedent, which lands inside the *next* token, so it cannot serve as a line
+/// boundary: bounding an edit with it swallows the key that follows the entry.
+/// A block entry owns exactly the lines after its key that are indented deeper,
+/// so the first line at or above the key's own indentation ends it.
+fn entry_end(text: &str, key_start: usize) -> usize {
+    let key_line_start = line_start(text, key_start);
+    let key_indent = text[key_line_start..key_start]
+        .chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .count();
+    let mut end = line_end(text, key_start);
+    let mut cursor = end;
+    while cursor < text.len() {
+        let next_end = line_end(text, cursor);
+        let line = text[cursor..next_end].trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim();
+        // Blank and comment-only lines do not end a YAML block entry. Keep them
+        // pending until the next content line proves whether the entry continues;
+        // this both includes separators inside the value and preserves separators
+        // before the next sibling or top-level key.
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            cursor = next_end;
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if indent <= key_indent {
+            break;
+        }
+        end = next_end;
+        cursor = end;
+    }
+    end
+}
+
 fn indentation(text: &str, span: Span) -> String {
     let start = line_start(text, span.start);
     text[start..span.start]
@@ -313,7 +351,7 @@ fn insert_block_pair(
         .unwrap_or_else(|| format!("{}  ", indentation(text, section_key.span)));
     let insert = pairs
         .last()
-        .map(|pair| line_end(text, pair.value.span.end))
+        .map(|pair| entry_end(text, pair.key.span.start))
         .unwrap_or_else(|| line_end(text, section_key.span.end));
     let mut replacement = String::new();
     if insert > 0 && !text[..insert].ends_with('\n') {
@@ -381,7 +419,7 @@ fn set_value(
             let key_indent = indentation(text, pair.key.span);
             let key_text = text[pair.key.span.start..pair.key.span.end].trim_start();
             let start = line_start(text, pair.key.span.start);
-            let end = line_end(text, pair.value.span.end);
+            let end = entry_end(text, pair.key.span.start);
             let mut replacement = String::new();
             append_entry(&mut replacement, &key_indent, key_text, rendered);
             if end < text.len() || text.ends_with('\n') {
@@ -437,7 +475,7 @@ fn delete_pair(
             .map(Some);
         }
         let start = line_start(text, section_pair.key.span.start);
-        let end = line_end(text, section_pair.value.span.end);
+        let end = entry_end(text, section_pair.key.span.start);
         let indent = indentation(text, section_pair.key.span);
         let key_text = &text[section_pair.key.span.start..section_pair.key.span.end];
         let mut replacement = format!("{indent}{key_text}: {{}}");
@@ -469,7 +507,7 @@ fn delete_pair(
             break;
         }
     }
-    let end = line_end(text, pair.value.span.end);
+    let end = entry_end(text, pair.key.span.start);
     apply_edit(text, start, end, "").map(Some)
 }
 
@@ -610,5 +648,47 @@ mod tests {
         let output = render_ref(Some(input), "KEY", Some("INNER: injected")).unwrap();
         let admitted: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output).unwrap();
         assert_eq!(admitted["refs"]["KEY"].as_str(), Some("INNER: injected"));
+    }
+
+    #[test]
+    fn record_edits_include_inner_blank_lines_but_preserve_a_top_level_separator() {
+        let input = "version: 1\nrecords:\n  scope/key:\n    kind: grant\n\n    # retained inside the replaced entry\n    payload:\n      v: 1\n\n# next top-level section\nforeignTool:\n  enabled: true\n";
+        let output = render_record(
+            Some(input),
+            "scope/key",
+            Some(&json!({ "kind": "grant", "payload": { "v": 2 } })),
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            "version: 1\nrecords:\n  scope/key:\n    kind: grant\n    payload:\n      v: 2\n\n# next top-level section\nforeignTool:\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn record_edits_stop_at_the_next_top_level_key() {
+        let input = "version: 1\nrecords:\n  scope/key:\n    kind: grant\n    payload:\n      v: 1\nforeignTool:\n  enabled: true\n";
+        assert_eq!(
+            render_record(
+                Some(input),
+                "scope/key",
+                Some(&json!({ "kind": "grant", "payload": { "v": 2 } })),
+            )
+            .unwrap(),
+            "version: 1\nrecords:\n  scope/key:\n    kind: grant\n    payload:\n      v: 2\nforeignTool:\n  enabled: true\n"
+        );
+        assert_eq!(
+            render_record(
+                Some(input),
+                "scope/other",
+                Some(&json!({ "kind": "grant", "payload": { "v": 3 } })),
+            )
+            .unwrap(),
+            "version: 1\nrecords:\n  scope/key:\n    kind: grant\n    payload:\n      v: 1\n  scope/other:\n    kind: grant\n    payload:\n      v: 3\nforeignTool:\n  enabled: true\n"
+        );
+        assert_eq!(
+            render_record(Some(input), "scope/key", None).unwrap(),
+            "version: 1\nrecords: {}\nforeignTool:\n  enabled: true\n"
+        );
     }
 }
