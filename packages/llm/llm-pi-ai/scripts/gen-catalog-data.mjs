@@ -127,7 +127,7 @@ function render(doc) {
 const rendered = render(build())
 const target = join(crate, 'src/catalog.json')
 if (check) {
-  const current = existsSync(target) ? readFileSync(target, 'utf8') : undefined
+  const current = existsSync(target) ? readFileSync(target, 'utf8').replace(/\r\n/g, '\n') : undefined
   if (current !== rendered) throw new Error('src/catalog.json is stale; run node packages/llm/llm-pi-ai/scripts/gen-catalog-data.mjs')
   console.log('catalog data matches the installed pi-ai catalog.')
 } else {

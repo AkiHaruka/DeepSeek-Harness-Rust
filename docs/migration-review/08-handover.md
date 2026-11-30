@@ -26,11 +26,16 @@
 
 ## 未开工（按优先级）
 
-1. **OAuth（MCP）**：先做 `oauth_credentials.rs`（grant/client 记录 + `dsh-credentials` 存取，纯离线可测）；
-   再谈发现/动态注册/授权码交换（需假授权端点）。清单见本轮 `q-mcp-oauth2` 的回复。
-2. **pi-ai catalog 目录继承与覆盖**（需移植生成式目录数据）。
-3. MCP：图片持久化投影、服务端指令的其它边界。
+1. **MCP OAuth 交互层**：durable `oauth_credentials.rs`/`oauth_options.rs` 与 `modify_record` 已合入；
+   剩余浏览器授权、发现、动态注册、授权码交换、token refresh、凭证变化触发代际重建。
+2. **MCP 图片持久化投影**、服务端指令的其它边界。
+3. **pi-ai catalog 余项**：route-level `compat` gates 与 per-model wire-protocol dispatch。
 4. 上述之外，AGENTS.md 的 Known Limitations 已如实保留。
+
+## 新增已完成
+
+- `align-team-oauth-credentials`：MCP OAuth durable credential layer（merge `01c50df`）。
+- `align-team-piai-catalog`：pi-ai catalog 数据与继承合并（merge `2a5ed3e`）。
 
 ## 流程约定（本轮踩坑后固化）
 
