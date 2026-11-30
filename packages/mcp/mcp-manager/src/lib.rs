@@ -1,6 +1,8 @@
 pub mod account;
 pub mod manager;
 pub mod oauth;
+pub mod oauth_credentials;
+pub mod oauth_options;
 pub mod transport;
 
 use std::sync::Arc;
@@ -21,6 +23,16 @@ pub use manager::{
 pub use oauth::{
     MCP_OAUTH_CALLBACK_PATH, McpOAuthState, OAuthCallbackResult, PkcePair,
     handle_oauth_callback_query, oauth_error_response,
+};
+pub use oauth_credentials::{
+    CLIENT_RECORD_TYPE, ClientInformation, ClientRecord, GRANT_RECORD_TYPE, INSECURE_URL_MESSAGE,
+    McpAuthorizationReason, McpAuthorizationRequired, McpLocalError, McpLocalErrorCode,
+    McpOAuthCredentials, McpOAuthGrant, OAuthTokens, StoredClientInformation, assert_oauth_url,
+    oauth_record,
+};
+pub use oauth_options::{
+    DEFAULT_AUTHORIZATION_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, MAX_TIMER_DELAY_MS,
+    McpOAuthConfig, McpOAuthConfigInput,
 };
 pub use transport::{McpClient, McpRemoteTool, McpResource, McpResourceTemplate};
 
