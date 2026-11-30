@@ -40,7 +40,11 @@
 
 ## 进行中
 
-- `align-codex-oauth-interaction`：authorization service、OAuth attempt/discovery/registration/callback/exchange/refresh、public callback、manager/transport/generation 集成；正在补本地假端点回归测试。
+- `align-codex-oauth-api`：在已合入的 OAuth core 上补 manager start/cancel/sign-out、状态 authorization 投影、API RPC 与 connector account operation。
+
+## 新增已完成
+
+- `align-codex-oauth-interaction`：authorization service、OAuth attempt/discovery/registration/callback/exchange/refresh、public callback、manager/transport/generation 集成（merge `0a02d6e`）；144 个 workspace test result 全 ok，两条 live route 回归 `pong`。
 
 ## 流程约定（本轮踩坑后固化）
 
