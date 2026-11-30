@@ -1185,6 +1185,7 @@ impl LlmAdapter for PiAiRouteAdapter {
                 default_max_tokens: found.and_then(|model| model.configured_max_tokens),
                 system_prompt_update: found.and_then(|model| model.system_prompt_update),
                 tool_update: found.and_then(|model| model.tool_update),
+                input_modalities: found.map(|model| model.input.clone()),
             })
         })
     }

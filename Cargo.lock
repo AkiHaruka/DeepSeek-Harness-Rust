@@ -1206,6 +1206,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "dsh-attachment",
  "dsh-authorization",
  "dsh-connectors",
  "dsh-cordis",

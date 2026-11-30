@@ -1806,6 +1806,7 @@ mod tests {
                     default_max_tokens: None,
                     system_prompt_update: None,
                     tool_update: None,
+                    input_modalities: None,
                 })
             })
         }

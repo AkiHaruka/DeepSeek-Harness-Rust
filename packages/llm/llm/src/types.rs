@@ -303,6 +303,8 @@ pub struct LlmResolvedModelInfo {
     pub system_prompt_update: Option<SystemPromptUpdate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_update: Option<ToolUpdate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

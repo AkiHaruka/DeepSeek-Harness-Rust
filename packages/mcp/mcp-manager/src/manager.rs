@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use base64::Engine;
+use dsh_attachment::{AttachmentStore, ImageAttachmentRef, SaveImageAttachment};
 use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
 use dsh_gateway::WebServerHandle;
-use dsh_llm::{ContentBlock, ToolSchema};
+use dsh_llm::{ContentBlock, LlmRuntime, ToolSchema};
 use dsh_system_prompt::{
     PromptSectionProvider, SystemPromptService, compare_names, section_orders,
 };
@@ -819,6 +821,7 @@ impl McpManagerService {
                 input_schema: input_schema.clone(),
             };
             let proxy = Arc::new(McpProxyTool {
+                ctx: self.ctx.clone(),
                 registered_name,
                 remote_name: rt_tool.name,
                 description,
@@ -1355,6 +1358,7 @@ fn catalog_summary_with_limit(description: &str, max_length: usize) -> String {
 }
 
 struct McpProxyTool {
+    ctx: Context,
     registered_name: String,
     remote_name: String,
     description: String,
@@ -1381,9 +1385,13 @@ impl ToolDefinition for McpProxyTool {
                 .call_tool(&self.remote_name, exec.arguments.clone())
                 .await
             {
-                Ok(res) => {
+                Ok(mut res) => {
                     let is_error = mcp_result_is_error(&res);
-                    let content = project_mcp_content(res.get("content"), &self.remote_name);
+                    let content = if !is_error && contains_mcp_image(res.get("content")) {
+                        prepare_image_projection(&self.ctx, exec, &mut res, &self.remote_name).await
+                    } else {
+                        project_mcp_content(res.get("content"), &self.remote_name)
+                    };
                     ToolExecutionResult {
                         call_id: exec.call_id.clone(),
                         content,
@@ -1398,7 +1406,202 @@ impl ToolDefinition for McpProxyTool {
     }
 }
 
+fn contains_mcp_image(content: Option<&Value>) -> bool {
+    content.and_then(Value::as_array).is_some_and(|blocks| {
+        blocks.iter().any(|value| {
+            value
+                .as_object()
+                .and_then(|object| object.get("type"))
+                .and_then(Value::as_str)
+                == Some("image")
+        })
+    })
+}
+
+fn is_supported_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+fn decode_mcp_image(object: &serde_json::Map<String, Value>) -> Result<SaveImageAttachment, String> {
+    let media_type = object
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_supported_image_media_type(media_type) {
+        return Err("the declared media type is not PNG, JPEG, WebP, or GIF".to_string());
+    }
+    let data_b64 = object
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the image data is not canonical base64".to_string())?;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let decoded = engine
+        .decode(data_b64)
+        .map_err(|_| "the image data is not canonical base64".to_string())?;
+    if engine.encode(&decoded) != data_b64 {
+        return Err("the image data is not canonical base64".to_string());
+    }
+    Ok(SaveImageAttachment {
+        data: decoded,
+        media_type: media_type.to_string(),
+        name: None,
+    })
+}
+
+async fn resolve_image_admission(
+    ctx: &Context,
+    exec: &ToolExecution,
+) -> Result<Arc<AttachmentStore>, String> {
+    let attachments = ctx
+        .get::<AttachmentStore>()
+        .ok_or_else(|| "no attachment store is mounted".to_string())?;
+    let (Some(provider), Some(model), Some(llm)) = (
+        exec.model_provider.as_deref(),
+        exec.model_name.as_deref(),
+        ctx.get::<LlmRuntime>(),
+    ) else {
+        return Err("the current model route could not be resolved".to_string());
+    };
+    let info = llm
+        .resolve_model(provider, model)
+        .await
+        .map_err(|_| "the current model route could not be verified".to_string())?;
+    let supports_image = info
+        .input_modalities
+        .as_ref()
+        .is_some_and(|modalities| modalities.iter().any(|m| m == "image"));
+    if !supports_image {
+        return Err(format!("model \"{model}\" does not declare image input"));
+    }
+    if exec.cancel.is_cancelled() {
+        return Err("the tool call was canceled before image storage".to_string());
+    }
+    Ok(attachments)
+}
+
+async fn prepare_image_projection(
+    ctx: &Context,
+    exec: &ToolExecution,
+    res: &mut Value,
+    tool_name: &str,
+) -> Vec<ContentBlock> {
+    let Some(blocks) = res.get("content").and_then(Value::as_array) else {
+        return project_mcp_content(None, tool_name);
+    };
+
+    let mut decoded = Vec::new();
+    let mut validation_errors: HashMap<usize, String> = HashMap::new();
+    let mut image_indexes = Vec::new();
+
+    for (index, value) in blocks.iter().enumerate() {
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        image_indexes.push(index);
+        match decode_mcp_image(object) {
+            Ok(item) => decoded.push(item),
+            Err(reason) => {
+                validation_errors.insert(index, reason);
+            }
+        }
+    }
+
+    if !validation_errors.is_empty() {
+        return project_mcp_content_with_image(res.get("content"), tool_name, |media_type, index| {
+            let reason = validation_errors
+                .get(&index)
+                .map(String::as_str)
+                .unwrap_or("another image in the same result was invalid");
+            ContentBlock::Text {
+                text: image_unavailable_diagnostic(media_type, reason),
+            }
+        });
+    }
+
+    let attachments = match resolve_image_admission(ctx, exec).await {
+        Ok(store) => store,
+        Err(reason) => {
+            return project_mcp_content_with_image(
+                res.get("content"),
+                tool_name,
+                |media_type, _| ContentBlock::Text {
+                    text: image_unavailable_diagnostic(media_type, &reason),
+                },
+            );
+        }
+    };
+
+    match attachments.save_images(&decoded) {
+        Ok(refs) => {
+            let mut by_index: HashMap<usize, ImageAttachmentRef> = HashMap::new();
+            for (index, att_ref) in image_indexes.into_iter().zip(refs) {
+                by_index.insert(index, att_ref);
+            }
+            let projected = project_mcp_content_with_image(
+                res.get("content"),
+                tool_name,
+                |media_type, index| match by_index.get(&index) {
+                    Some(att_ref) => ContentBlock::Image {
+                        attachment: serde_json::to_value(att_ref).unwrap_or(Value::Null),
+                        offloaded: None,
+                    },
+                    None => ContentBlock::Text {
+                        text: image_unavailable_diagnostic(
+                            media_type,
+                            "durable image storage rejected the result",
+                        ),
+                    },
+                },
+            );
+            if let Some(blocks_mut) = res.get_mut("content").and_then(Value::as_array_mut) {
+                for (index, att_ref) in by_index {
+                    if let Some(object) = blocks_mut.get_mut(index).and_then(Value::as_object_mut)
+                        && let Ok(ref_val) = serde_json::to_value(&att_ref)
+                    {
+                        object.insert("attachment".to_string(), ref_val);
+                    }
+                }
+            }
+            projected
+        }
+        Err(err) => {
+            let reason = if err.is_image_admission_error() {
+                format!("image admission rejected the result: {err}")
+            } else {
+                "durable image storage rejected the result".to_string()
+            };
+            project_mcp_content_with_image(res.get("content"), tool_name, |media_type, _| {
+                ContentBlock::Text {
+                    text: image_unavailable_diagnostic(media_type, &reason),
+                }
+            })
+        }
+    }
+}
+
 fn project_mcp_content(content: Option<&Value>, tool_name: &str) -> Vec<ContentBlock> {
+    project_mcp_content_with_image(content, tool_name, |media_type, _| ContentBlock::Text {
+        text: image_unavailable_diagnostic(
+            media_type,
+            "this result was not admitted to durable model context",
+        ),
+    })
+}
+
+fn project_mcp_content_with_image<F>(
+    content: Option<&Value>,
+    tool_name: &str,
+    mut project_image: F,
+) -> Vec<ContentBlock>
+where
+    F: FnMut(&str, usize) -> ContentBlock,
+{
     let Some(blocks) = content.and_then(Value::as_array) else {
         return vec![ContentBlock::Text {
             text: format!("({tool_name} returned no model-visible content)"),
@@ -1407,7 +1610,7 @@ fn project_mcp_content(content: Option<&Value>, tool_name: &str) -> Vec<ContentB
 
     let mut projected = Vec::new();
     let mut text_run = Vec::new();
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         let Some(object) = block.as_object() else {
             text_run.push("[unsupported MCP content block: expected an object]".to_string());
             continue;
@@ -1424,12 +1627,7 @@ fn project_mcp_content(content: Option<&Value>, tool_name: &str) -> Vec<ContentB
                     .get("mimeType")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown media type");
-                projected.push(ContentBlock::Text {
-                    text: image_unavailable_diagnostic(
-                        media_type,
-                        "this result was not admitted to durable model context",
-                    ),
-                });
+                projected.push(project_image(media_type, index));
             }
             Some("resource_link") => {
                 let name = object.get("name").and_then(Value::as_str);
@@ -1752,14 +1950,17 @@ fn mcp_result_schema(output_schema: Option<&Value>) -> Value {
 #[cfg(test)]
 mod manager_tests {
     use super::{
-        McpManagerConfig, McpManagerService, McpOAuthAttemptView, McpRemoteTool, McpServerConfig,
-        McpServerStatus, catalog_summary_with_limit, confirm_generation_close, mcp_result_is_error,
-        mcp_result_schema, next_failed_attempt_count, project_mcp_content, public_tool_name,
-        reconnect_delay, remote_tool_infos, supported_output_schema, validate_instruction_size,
+        AttachmentStore, BoxFuture, Context, Engine, LlmRuntime, McpManagerConfig,
+        McpManagerService, McpOAuthAttemptView, McpRemoteTool, McpServerConfig, McpServerStatus,
+        ToolExecution, catalog_summary_with_limit, confirm_generation_close, mcp_result_is_error,
+        mcp_result_schema, next_failed_attempt_count, prepare_image_projection,
+        project_mcp_content, public_tool_name, reconnect_delay, remote_tool_infos,
+        supported_output_schema, validate_instruction_size,
     };
     use crate::McpOAuthAttemptPhase;
     use dsh_llm::ContentBlock;
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     fn remote_tool(name: &str) -> McpRemoteTool {
         McpRemoteTool {
@@ -2146,5 +2347,176 @@ mod manager_tests {
         let summary = catalog_summary_with_limit("界界界界界界界界", 6);
         assert_eq!(summary, "界界界...");
         assert_eq!(summary.encode_utf16().count(), 6);
+    }
+
+    struct FakeImageCapableAdapter;
+
+    impl dsh_llm::LlmAdapter for FakeImageCapableAdapter {
+        fn info(&self) -> dsh_llm::LlmProviderInfo {
+            dsh_llm::LlmProviderInfo {
+                id: "fake".to_string(),
+                name: "Fake".to_string(),
+            }
+        }
+
+        fn list_models<'a>(
+            &'a self,
+        ) -> BoxFuture<'a, Result<Vec<dsh_llm::LlmModelInfo>, dsh_llm::LlmError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn resolve_model<'a>(
+            &'a self,
+            model: &'a str,
+        ) -> BoxFuture<'a, Result<dsh_llm::LlmResolvedModelInfo, dsh_llm::LlmError>> {
+            let modalities = if model == "vision" {
+                Some(vec!["text".to_string(), "image".to_string()])
+            } else {
+                Some(vec!["text".to_string()])
+            };
+            Box::pin(async move {
+                Ok(dsh_llm::LlmResolvedModelInfo {
+                    provider: "fake".to_string(),
+                    id: model.to_string(),
+                    name: model.to_string(),
+                    context: None,
+                    default_max_tokens: None,
+                    system_prompt_update: None,
+                    tool_update: None,
+                    input_modalities: modalities,
+                })
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _options: dsh_llm::GenerateOptions,
+        ) -> BoxFuture<'a, dsh_llm::StreamResult> {
+            Box::pin(async {
+                Err(dsh_llm::LlmError::new("unused", "UNUSED"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_image_projection_persists_valid_images_and_attaches_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let store = AttachmentStore::new(&ctx, Some(dir.path().to_path_buf()));
+        let llm = LlmRuntime::new(ctx.clone());
+        let _adapter_guard = llm
+            .register_adapter(Arc::new(FakeImageCapableAdapter))
+            .unwrap();
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let mut res = json!({
+            "content": [
+                { "type": "text", "text": "Here is an image:" },
+                { "type": "image", "mimeType": "image/png", "data": png_b64 },
+                { "type": "text", "text": "End of image." }
+            ]
+        });
+        let exec = ToolExecution {
+            model_provider: Some("fake".to_string()),
+            model_name: Some("vision".to_string()),
+            ..ToolExecution::default()
+        };
+
+        let projected = prepare_image_projection(&ctx, &exec, &mut res, "image").await;
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected[0],
+            ContentBlock::Text {
+                text: "Here is an image:".to_string()
+            }
+        );
+        assert_eq!(
+            projected[2],
+            ContentBlock::Text {
+                text: "End of image.".to_string()
+            }
+        );
+        let ContentBlock::Image { attachment, offloaded } = &projected[1] else {
+            panic!("expected Image block, got {:?}", projected[1]);
+        };
+        assert!(offloaded.is_none());
+        let parsed = AttachmentStore::parse_image_ref(attachment).unwrap();
+        assert_eq!(parsed.media_type, "image/png");
+        assert_eq!(parsed.width, 1);
+        assert_eq!(parsed.height, 1);
+        let stored = store.read_image(&parsed).unwrap();
+        assert_eq!(stored.data.len(), parsed.bytes);
+        assert_eq!(res["content"][1]["attachment"], attachment.clone());
+    }
+
+    #[tokio::test]
+    async fn mcp_image_projection_rejects_invalid_base64_missing_store_non_vision_and_admission_error() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+        // 1. Non-canonical base64
+        let ctx = Context::root();
+        let mut res = json!({
+            "content": [{ "type": "image", "mimeType": "image/png", "data": "raw!" }]
+        });
+        let exec = ToolExecution::default();
+        let projected = prepare_image_projection(&ctx, &exec, &mut res, "image").await;
+        assert_eq!(
+            projected,
+            vec![ContentBlock::Text {
+                text: "[image unavailable: image/png; the image data is not canonical base64; raw image data remains available to programmatic callers]".to_string()
+            }]
+        );
+
+        // 2. Missing attachment store
+        let mut res = json!({
+            "content": [{ "type": "image", "mimeType": "image/png", "data": png_b64 }]
+        });
+        let projected = prepare_image_projection(&ctx, &exec, &mut res, "image").await;
+        assert_eq!(
+            projected,
+            vec![ContentBlock::Text {
+                text: "[image unavailable: image/png; no attachment store is mounted; raw image data remains available to programmatic callers]".to_string()
+            }]
+        );
+
+        // 3. Non-vision model
+        let dir = tempfile::tempdir().unwrap();
+        let _store = AttachmentStore::new(&ctx, Some(dir.path().to_path_buf()));
+        let llm = LlmRuntime::new(ctx.clone());
+        let _adapter_guard = llm
+            .register_adapter(Arc::new(FakeImageCapableAdapter))
+            .unwrap();
+        let exec_text = ToolExecution {
+            model_provider: Some("fake".to_string()),
+            model_name: Some("text-only".to_string()),
+            ..ToolExecution::default()
+        };
+        let mut res = json!({
+            "content": [{ "type": "image", "mimeType": "image/png", "data": png_b64 }]
+        });
+        let projected = prepare_image_projection(&ctx, &exec_text, &mut res, "image").await;
+        assert_eq!(
+            projected,
+            vec![ContentBlock::Text {
+                text: "[image unavailable: image/png; model \"text-only\" does not declare image input; raw image data remains available to programmatic callers]".to_string()
+            }]
+        );
+
+        // 4. Admission error (valid base64 of non-image bytes)
+        let exec_vision = ToolExecution {
+            model_provider: Some("fake".to_string()),
+            model_name: Some("vision".to_string()),
+            ..ToolExecution::default()
+        };
+        let fake_b64 = base64::engine::general_purpose::STANDARD.encode(b"not-a-png");
+        let mut res = json!({
+            "content": [{ "type": "image", "mimeType": "image/png", "data": fake_b64 }]
+        });
+        let projected = prepare_image_projection(&ctx, &exec_vision, &mut res, "image").await;
+        let ContentBlock::Text { text } = &projected[0] else {
+            panic!("expected diagnostic text");
+        };
+        assert!(text.contains("image admission rejected the result:"));
+        assert!(!dir.path().join("blobs").exists());
     }
 }
