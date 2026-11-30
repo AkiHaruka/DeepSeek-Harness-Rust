@@ -1,6 +1,6 @@
 # 08 对齐进度交接（sleeping handover）
 
-日期：2026-11-30。当前 master 干净、三项门禁全绿（test 142 个 result 全 ok、clippy -D warnings、doc tests）。
+日期：2026-11-30（晚）。当前 master 干净、三项门禁全绿（test 144 个 result 全 ok、clippy -D warnings、doc tests）。C 盘缓存已清理（34GB → 362GB 可用）。
 
 ## 本轮已合入 master
 
@@ -26,11 +26,12 @@
 
 ## 未开工（按优先级）
 
-1. **MCP OAuth 交互层**：durable `oauth_credentials.rs`/`oauth_options.rs` 与 `modify_record` 已合入；
-   剩余浏览器授权、发现、动态注册、授权码交换、token refresh、凭证变化触发代际重建。
-2. **MCP 图片持久化投影**、服务端指令的其它边界。
-3. **pi-ai catalog 余项**：route-level `compat` gates 与 per-model wire-protocol dispatch。
-4. 上述之外，AGENTS.md 的 Known Limitations 已如实保留。
+1. **MCP 图片持久化投影**：图片内容目前降级为诊断文本，无落盘链路。
+2. **pi-ai 图像超额替换**：只算卸载数量，未实现“文本占位替换最旧图片”。
+3. **pi-ai replay 签名**：native signature 字段未恢复。
+4. **Live 证据缺口**：Files API 全套、settings live-apply、流式 abort/retry-after、第三方 OAuth 真实服务器。
+5. **标准 JS 动态插件服务面**：固定 adapter 集合 vs 上游无限 Context（最大最难，需单独排期）。
+6. 上述之外，AGENTS.md 的 Known Limitations 已如实保留；另有 scope 边界待拍板（GUI client / 大部分 experimental / CUA / 桌面 host 件是否正式排除）。
 
 ## 新增已完成
 
@@ -40,11 +41,12 @@
 
 ## 进行中
 
-- `align-codex-oauth-api`：在已合入的 OAuth core 上补 manager start/cancel/sign-out、状态 authorization 投影、API RPC 与 connector account operation。
+（无。`align-codex-oauth-api` 已合入，见下。）
 
 ## 新增已完成
 
 - `align-codex-oauth-interaction`：authorization service、OAuth attempt/discovery/registration/callback/exchange/refresh、public callback、manager/transport/generation 集成（merge `0a02d6e`）；144 个 workspace test result 全 ok，两条 live route 回归 `pong`。
+- `align-codex-oauth-api`：manager start/cancel/sign-out、authorization 状态投影、connector-account 操作、三个 `mcpManager/*` RPC（merge `a14afd5`）；worktree 与 master 全量门禁均 144 ok。本轮未跑 live 回归（target 清理删掉了 e2e fixtures，且改动不触 LLM 路径）。
 
 ## 流程约定（本轮踩坑后固化）
 
