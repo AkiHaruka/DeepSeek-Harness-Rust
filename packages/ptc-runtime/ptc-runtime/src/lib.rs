@@ -9,6 +9,7 @@ pub mod render;
 pub mod scheduler;
 pub mod sdk;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -339,15 +340,15 @@ impl RetainedProvider {
 /// Dual-rail PTC code sandbox service (`ctx.ptcRuntime`).
 pub struct PtcRuntimeService {
     cfg: PtcRuntimeConfig,
-    retained: Option<RetainedProvider>,
+    retained: Mutex<HashMap<dsh_util::SessionId, Arc<RetainedProvider>>>,
 }
 
 impl PtcRuntimeService {
     pub fn new(ctx: &Context, cfg: PtcRuntimeConfig) -> Arc<Self> {
-        let retained = cfg
-            .retained_state
-            .then(|| RetainedProvider::spawn(cfg.memory_limit_mb));
-        let svc = Arc::new(Self { cfg, retained });
+        let svc = Arc::new(Self {
+            cfg,
+            retained: Mutex::new(HashMap::new()),
+        });
         ctx.provide_named("ptcRuntime", Arc::clone(&svc));
         svc
     }
@@ -356,8 +357,34 @@ impl PtcRuntimeService {
         &self.cfg
     }
 
+    fn provider_for_session(
+        &self,
+        session_id: &dsh_util::SessionId,
+    ) -> Result<Arc<RetainedProvider>, String> {
+        if !self.cfg.retained_state {
+            return Err("retained PTC provider unavailable".to_string());
+        }
+        let mut guard = self.retained.lock();
+        if let Some(existing) = guard.get(session_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let spawned = Arc::new(RetainedProvider::spawn(self.cfg.memory_limit_mb));
+        guard.insert(session_id.clone(), Arc::clone(&spawned));
+        Ok(spawned)
+    }
+
+    pub async fn release_agent(&self, session_id: &dsh_util::SessionId) -> Result<(), String> {
+        let provider = self.retained.lock().get(session_id).cloned();
+        if let Some(provider) = provider {
+            provider.reset().await?;
+        }
+        Ok(())
+    }
+
     pub async fn reset(&self) -> Result<(), String> {
-        if let Some(provider) = &self.retained {
+        let providers: Vec<Arc<RetainedProvider>> =
+            self.retained.lock().values().cloned().collect();
+        for provider in providers {
             provider.reset().await?;
         }
         Ok(())
@@ -389,15 +416,13 @@ impl PtcRuntimeService {
 
     async fn execute_quickjs_retained(
         &self,
+        session_id: &dsh_util::SessionId,
         code: &str,
         cancel: CancellationToken,
         dispatcher: SubToolDispatcher,
         timeout: Duration,
     ) -> Result<PtcRunOutput, String> {
-        let provider = self
-            .retained
-            .as_ref()
-            .ok_or_else(|| "retained PTC provider unavailable".to_string())?;
+        let provider = self.provider_for_session(session_id)?;
         let reset_cancel = cancel.clone();
         let result = tokio::time::timeout(
             timeout,
@@ -433,6 +458,24 @@ impl PtcRuntimeService {
         dispatcher: SubToolDispatcher,
         timeout_ms: Option<u64>,
     ) -> Result<PtcRunOutput, String> {
+        self.execute_program_for_session(
+            &dsh_util::SessionId::new(""),
+            code,
+            cancel,
+            dispatcher,
+            timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn execute_program_for_session(
+        &self,
+        session_id: &dsh_util::SessionId,
+        code: &str,
+        cancel: CancellationToken,
+        dispatcher: SubToolDispatcher,
+        timeout_ms: Option<u64>,
+    ) -> Result<PtcRunOutput, String> {
         let timeout = Duration::from_millis(
             timeout_ms
                 .unwrap_or(self.cfg.timeout_ms)
@@ -441,7 +484,7 @@ impl PtcRuntimeService {
         match self.resolved_backend() {
             PtcBackend::Quickjs | PtcBackend::Auto => {
                 if self.cfg.retained_state {
-                    self.execute_quickjs_retained(code, cancel, dispatcher, timeout)
+                    self.execute_quickjs_retained(session_id, code, cancel, dispatcher, timeout)
                         .await
                 } else {
                     tokio::time::timeout(
@@ -990,9 +1033,10 @@ impl PtcToolExecutor {
             });
         }
         let runtime = Arc::clone(&self.runtime);
+        let reset_sid = session_id.clone();
         let result = self.calls.reset(
             session_id,
-            move || async move { runtime.release().await },
+            move || async move { runtime.release_agent(&reset_sid).await },
             move || notify(create_user_message(
                 vec![ContentBlock::Text {
                     text: "Program environment reset; retained variables cleared. Completed tool effects remain.".into(),
@@ -1259,7 +1303,7 @@ impl PtcToolExecutor {
 
         let run_result = self
             .runtime
-            .execute_program_with_timeout(code, exec.cancel.clone(), disp, Some(timeout_ms))
+            .execute_program_for_session(&exec.session_id, code, exec.cancel.clone(), disp, Some(timeout_ms))
             .await;
         if let Some(scheduler) = &scheduler {
             scheduler.finish().await;
@@ -1438,7 +1482,7 @@ impl Plugin for PtcRuntimePlugin {
             let runtime = PtcRuntimeService::new(ctx, cfg);
             let disposal_runtime = Arc::clone(&runtime);
             ctx.fiber().add_disposer(Disposer::new(move || {
-                if let Some(provider) = &disposal_runtime.retained {
+                for provider in disposal_runtime.retained.lock().values() {
                     provider.shutdown();
                 }
             }));
@@ -1721,7 +1765,12 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.inspected, ["undefined"]);
         runtime.release().await.unwrap();
-        runtime.retained.as_ref().unwrap().shutdown();
+        runtime
+            .retained
+            .lock()
+            .get(&SessionId::new(""))
+            .unwrap()
+            .shutdown();
         let stopped = runtime
             .execute_program(
                 "inspect(1);",
@@ -1968,5 +2017,72 @@ mod tests {
             .await
             .unwrap_err();
         assert!(loop_err.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn reset_agent_clears_only_the_target_session_state() {
+        let ctx = Context::root();
+        let cfg = PtcRuntimeConfig {
+            retained_state: true,
+            ..Default::default()
+        };
+        let rt = PtcRuntimeService::new(&ctx, cfg.clone());
+        let exec = PtcToolExecutor::new(ctx, cfg, Arc::clone(&rt));
+        let noop_disp: SubToolDispatcher = Arc::new(|_, _| Box::pin(async { Ok("ok".into()) }));
+
+        let sid_a = SessionId::new("ptc-agent-a");
+        let sid_b = SessionId::new("ptc-agent-b");
+
+        rt.execute_program_for_session(
+            &sid_a,
+            "globalThis.val = 'A'; return globalThis.val;",
+            CancellationToken::new(),
+            Arc::clone(&noop_disp),
+            None,
+        )
+        .await
+        .unwrap();
+        rt.execute_program_for_session(
+            &sid_b,
+            "globalThis.val = 'B'; return globalThis.val;",
+            CancellationToken::new(),
+            Arc::clone(&noop_disp),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let notices_clone = Arc::clone(&notices);
+        exec.reset(sid_a.clone(), move |msg| {
+            notices_clone.lock().push(msg);
+        })
+        .await
+        .unwrap();
+        assert_eq!(notices.lock().len(), 1);
+
+        let after_a = rt
+            .execute_program_for_session(
+                &sid_a,
+                "return String(typeof globalThis.val);",
+                CancellationToken::new(),
+                Arc::clone(&noop_disp),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_a.return_value, Some(json!("undefined")));
+
+        let after_b = rt
+            .execute_program_for_session(
+                &sid_b,
+                "return globalThis.val;",
+                CancellationToken::new(),
+                noop_disp,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_b.return_value, Some(json!("B")));
     }
 }
