@@ -76,6 +76,82 @@ pub struct AttachmentRef {
     pub path: String,
 }
 
+/// Deployment-resolved image admission policy matching upstream `ImageAttachmentLimits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachmentLimits {
+    pub max_image_bytes: usize,
+    pub max_images_per_message: usize,
+    pub max_message_image_bytes: usize,
+    pub max_image_pixels: usize,
+    pub max_image_dimension: usize,
+    pub media_types: Vec<String>,
+}
+
+impl Default for ImageAttachmentLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+            max_images_per_message: DEFAULT_MAX_IMAGES_PER_MESSAGE,
+            max_message_image_bytes: DEFAULT_MAX_MESSAGE_IMAGE_BYTES,
+            max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS,
+            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
+            media_types: vec![
+                "image/png".to_string(),
+                "image/jpeg".to_string(),
+                "image/webp".to_string(),
+                "image/gif".to_string(),
+            ],
+        }
+    }
+}
+
+/// Encoded image input for `AttachmentStore::save_images`.
+#[derive(Debug, Clone)]
+pub struct SaveImageAttachment {
+    pub data: Vec<u8>,
+    pub media_type: String,
+    pub name: Option<String>,
+}
+
+/// Stable attachment failure matching upstream `@deepseek-ai/dsh-attachment/error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl AttachmentError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_image_admission_error(&self) -> bool {
+        matches!(
+            self.code,
+            "TOO_MANY_IMAGES"
+                | "IMAGES_TOO_LARGE"
+                | "UNSUPPORTED_IMAGE_TYPE"
+                | "INVALID_IMAGE_BASE64"
+                | "INVALID_IMAGE"
+                | "IMAGE_TYPE_MISMATCH"
+                | "IMAGE_TOO_LARGE"
+                | "IMAGE_TOO_MANY_PIXELS"
+                | "IMAGE_DIMENSION_TOO_LARGE"
+        )
+    }
+}
+
+impl std::fmt::Display for AttachmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AttachmentError {}
+
 /// Canonical durable reference to one immutable normalized image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +239,136 @@ impl AttachmentStore {
             anyhow::bail!("declared media type {decl:?} does not match detected {detected:?}");
         }
         self.persist_blob("image", bytes, detected, name)
+    }
+
+    /// Validate and durably commit one ordered image batch using default limits.
+    /// Validation failures start no writes.
+    pub fn save_images(
+        &self,
+        inputs: &[SaveImageAttachment],
+    ) -> Result<Vec<ImageAttachmentRef>, AttachmentError> {
+        self.save_images_with_limits(inputs, &ImageAttachmentLimits::default())
+    }
+
+    /// Validate and durably commit one ordered image batch under explicit `limits`.
+    /// Validation failures start no writes.
+    pub fn save_images_with_limits(
+        &self,
+        inputs: &[SaveImageAttachment],
+        limits: &ImageAttachmentLimits,
+    ) -> Result<Vec<ImageAttachmentRef>, AttachmentError> {
+        if inputs.len() > limits.max_images_per_message {
+            return Err(AttachmentError::new(
+                "TOO_MANY_IMAGES",
+                "Image batch exceeds the configured image-count limit.",
+            ));
+        }
+        let total_bytes = inputs
+            .iter()
+            .try_fold(0usize, |acc, input| acc.checked_add(input.data.len()))
+            .unwrap_or(usize::MAX);
+        if total_bytes > limits.max_message_image_bytes {
+            return Err(AttachmentError::new(
+                "IMAGES_TOO_LARGE",
+                "Image batch exceeds the configured aggregate image-byte limit.",
+            ));
+        }
+
+        let mut validated = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let media_lower = input.media_type.to_ascii_lowercase();
+            if !limits
+                .media_types
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&media_lower))
+            {
+                return Err(AttachmentError::new(
+                    "UNSUPPORTED_IMAGE_TYPE",
+                    format!(
+                        "Image type {} is not accepted by this deployment.",
+                        input.media_type
+                    ),
+                ));
+            }
+            if input.data.is_empty() {
+                return Err(AttachmentError::new(
+                    "INVALID_IMAGE",
+                    "Image data must not be empty.",
+                ));
+            }
+            if input.data.len() > limits.max_image_bytes {
+                return Err(AttachmentError::new(
+                    "IMAGE_TOO_LARGE",
+                    format!(
+                        "Image byte length {} exceeds limit {}.",
+                        input.data.len(),
+                        limits.max_image_bytes
+                    ),
+                ));
+            }
+            let detected = detect_image_mime(&input.data).ok_or_else(|| {
+                AttachmentError::new("INVALID_IMAGE", "unsupported or invalid image magic bytes")
+            })?;
+            if !detected.eq_ignore_ascii_case(&media_lower) {
+                return Err(AttachmentError::new(
+                    "IMAGE_TYPE_MISMATCH",
+                    format!(
+                        "declared media type {:?} does not match detected {:?}",
+                        input.media_type, detected
+                    ),
+                ));
+            }
+            let size = imagesize::blob_size(&input.data).map_err(|err| {
+                AttachmentError::new("INVALID_IMAGE", format!("invalid image dimensions: {err}"))
+            })?;
+            if size.width == 0 || size.height == 0 {
+                return Err(AttachmentError::new(
+                    "INVALID_IMAGE",
+                    "image dimensions must be positive",
+                ));
+            }
+            if size.width > limits.max_image_dimension || size.height > limits.max_image_dimension {
+                return Err(AttachmentError::new(
+                    "IMAGE_DIMENSION_TOO_LARGE",
+                    format!(
+                        "image dimensions {}x{} exceed max dimension {}",
+                        size.width, size.height, limits.max_image_dimension
+                    ),
+                ));
+            }
+            if size.width.saturating_mul(size.height) > limits.max_image_pixels {
+                return Err(AttachmentError::new(
+                    "IMAGE_TOO_MANY_PIXELS",
+                    format!(
+                        "image pixel count {} exceeds max pixels {}",
+                        size.width.saturating_mul(size.height),
+                        limits.max_image_pixels
+                    ),
+                ));
+            }
+            validated.push((input, detected, size.width, size.height));
+        }
+
+        let mut refs = Vec::with_capacity(validated.len());
+        for (input, detected, width, height) in validated {
+            let att = self
+                .persist_blob("image", &input.data, detected, input.name.as_deref())
+                .map_err(|err| {
+                    AttachmentError::new(
+                        "ATTACHMENT_WRITE_FAILED",
+                        format!("failed to persist image attachment: {err}"),
+                    )
+                })?;
+            refs.push(ImageAttachmentRef {
+                attachment_id: format!("sha256:{}", att.sha256),
+                media_type: att.media_type,
+                bytes: att.bytes,
+                width,
+                height,
+                name: att.name,
+            });
+        }
+        Ok(refs)
     }
 
     pub fn save_file(
@@ -786,5 +992,51 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn save_images_validates_batch_before_persisting_and_returns_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::root();
+        let store = AttachmentStore::new(&ctx, Some(dir.path().to_path_buf()));
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+
+        // Batch failure (second item invalid) must not persist the first item.
+        let err = store
+            .save_images(&[
+                SaveImageAttachment {
+                    data: png.clone(),
+                    media_type: "image/png".to_string(),
+                    name: None,
+                },
+                SaveImageAttachment {
+                    data: b"not-an-image".to_vec(),
+                    media_type: "image/png".to_string(),
+                    name: None,
+                },
+            ])
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_IMAGE");
+        assert!(err.is_image_admission_error());
+        assert!(!dir.path().join("blobs").exists());
+
+        // Valid batch persists and returns ImageAttachmentRef with dimensions.
+        let refs = store
+            .save_images(&[SaveImageAttachment {
+                data: png.clone(),
+                media_type: "image/png".to_string(),
+                name: Some("pixel.png".to_string()),
+            }])
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].media_type, "image/png");
+        assert_eq!(refs[0].bytes, png.len());
+        assert_eq!(refs[0].width, 1);
+        assert_eq!(refs[0].height, 1);
+        assert!(refs[0].attachment_id.starts_with("sha256:"));
+        let stored = store.read_image(&refs[0]).unwrap();
+        assert_eq!(stored.data, png);
     }
 }

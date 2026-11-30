@@ -38,5 +38,6 @@ pub fn model_info(
         ),
         system_prompt_update: configured.and_then(|entry| entry.system_prompt_update),
         tool_update: configured.and_then(|entry| entry.tool_update),
+        input_modalities: configured.map(|entry| entry.input_modalities.clone()),
     }
 }

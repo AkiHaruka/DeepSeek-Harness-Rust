@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
+dsh-attachment.workspace = true
 dsh-cordis.workspace = true
 dsh-authorization.workspace = true
 dsh-connectors = { path = "../../connector/connectors" }
