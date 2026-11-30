@@ -1,14 +1,17 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use dsh_acp::AcpHandle;
+use dsh_agent::AgentRegistry;
 use dsh_boot::{
     compose_profile_entries, compose_profile_entries_from_files, resolve_entries_for_dump,
 };
-use dsh_cordis::Context;
-use dsh_gateway::WebServerHandle;
+use dsh_cordis::{Context, Disposer};
+use dsh_gateway::{ReadinessHook, WebServerHandle};
 use dsh_preset::AgentPresetRegistry;
 use dsh_sandbox::SandboxMode;
 use dsh_sdk::SdkHandle;
+use dsh_session::{ResidencyConfig, SessionStore};
 use serde_json::{json, Map, Value};
 
 use crate::args::CliArgs;
@@ -97,6 +100,9 @@ pub(crate) async fn async_main(cli: CliArgs) -> anyhow::Result<()> {
                 }
                 if !cli.trusted_hosts.is_empty() {
                     obj.insert("trustedHosts".into(), json!(cli.trusted_hosts));
+                }
+                if cli.allow_wildcard_bind {
+                    obj.insert("allowWildcardBind".into(), Value::Bool(true));
                 }
                 if let Some(ref dist) = cli.frontend_dist {
                     obj.insert("frontendDist".into(), json!(dist.to_string_lossy()));
@@ -211,25 +217,150 @@ async fn run_mounted_profile(
             .ok_or_else(|| anyhow::anyhow!("ACP stdio service has no active handle"))?;
         handle.join().await?;
     } else if is_web {
+        if let Some(store) = ctx.get::<SessionStore>() {
+            let reaper_disp = store.spawn_reaper(ResidencyConfig::from_env());
+            ctx.fiber().add_disposer(reaper_disp);
+            let maint_disp = spawn_sqlite_maintenance(ctx);
+            ctx.fiber().add_disposer(maint_disp);
+        }
+        register_web_readiness_hook(ctx);
+
         let handle = ctx
             .get_named("webServer")
             .and_then(|any| any.downcast::<WebServerHandle>().ok())
             .ok_or_else(|| anyhow::anyhow!("webServer failed to mount in web profile"))?;
-        let url = handle.authenticated_url();
-        println!("dsh web listening at {url}");
-        if cli.open_browser {
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url])
-                .spawn();
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&url).spawn();
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        let has_fixed_token = std::env::var("DSH_WEB_TOKEN")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("DSH_WEB_TOKEN_FILE")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        if has_fixed_token {
+            println!("dsh web listening at {}", handle.base_url());
+        } else {
+            let url = handle.authenticated_url();
+            println!("dsh web listening at {url}");
+            if cli.open_browser {
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .spawn();
+                #[cfg(target_os = "macos")]
+                let _ = std::process::Command::new("open").arg(&url).spawn();
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            }
         }
-        tokio::signal::ctrl_c().await?;
-        handle.shutdown().await;
+        wait_for_shutdown_signal().await?;
+        graceful_drain_web(ctx, &handle).await;
     }
     Ok(())
+}
+
+fn register_web_readiness_hook(ctx: &Context) {
+    let ctx_check = ctx.clone();
+    let hook: ReadinessHook = Arc::new(move || {
+        let store = ctx_check
+            .get::<SessionStore>()
+            .ok_or_else(|| "session store not mounted".to_string())?;
+        if let Some(backend) = store.persistence() {
+            backend.check_ready().map_err(|e| e.to_string())?;
+        }
+        let active_agents = ctx_check
+            .get::<AgentRegistry>()
+            .map(|r| r.active_count())
+            .unwrap_or(0);
+        Ok(json!({
+            "residentSessions": store.resident_count(),
+            "activeAgents": active_agents,
+        }))
+    });
+    ctx.provide_named("readinessCheck", Arc::new(hook));
+}
+
+fn spawn_sqlite_maintenance(ctx: &Context) -> Disposer {
+    let interval_secs = std::env::var("DSH_SQLITE_MAINTAIN_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1800);
+    if interval_secs == 0 {
+        return Disposer::new(|| {});
+    }
+    let stopped = Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        tokio::sync::Notify::new(),
+    ));
+    let stopped_task = Arc::clone(&stopped);
+    let ctx_maint = ctx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = stopped_task.1.notified(), if stopped_task.0.load(std::sync::atomic::Ordering::Acquire) => break,
+                _ = ticker.tick() => {
+                    if stopped_task.0.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(store) = ctx_maint.get::<SessionStore>()
+                        && let Some(backend) = store.persistence()
+                        && let Err(e) = backend.maintain()
+                    {
+                        tracing_or_log_maint_err(&e);
+                    }
+                }
+            }
+        }
+    });
+    Disposer::new(move || {
+        stopped.0.store(true, std::sync::atomic::Ordering::Release);
+        stopped.1.notify_waiters();
+    })
+}
+
+async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+async fn graceful_drain_web(ctx: &Context, handle: &WebServerHandle) {
+    handle.begin_drain();
+    let drain_secs = std::env::var("DSH_DRAIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(25);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(drain_secs);
+    if let Some(agents) = ctx.get::<AgentRegistry>() {
+        while agents.active_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    if let Some(store) = ctx.get::<SessionStore>() {
+        for sess in store.list() {
+            let _ = store.flush(sess.id()).await;
+        }
+        if let Some(backend) = store.persistence() {
+            let _ = backend.maintain();
+        }
+    }
+    handle.shutdown().await;
+}
+
+fn tracing_or_log_maint_err(err: &anyhow::Error) {
+    eprintln!("sqlite maintenance failed: {err}");
 }
 

@@ -611,6 +611,7 @@ impl Plugin for CompactionBasicPlugin {
                     })
                 },
             );
+
             ctx.fiber().add_disposer(d1);
             ctx.fiber().add_disposer(d2);
             Ok(())
@@ -1410,8 +1411,17 @@ impl Plugin for RepeatToolReminderPlugin {
                 },
             );
 
+            let st_dispose = Arc::clone(&state);
+            let d3 = ctx.on_emit::<dsh_session::SessionDisposedEvent, _>(
+                "session/disposed",
+                move |ev| {
+                    st_dispose.lock().remove(&ev.session_id);
+                },
+            );
+
             ctx.fiber().add_disposer(d1);
             ctx.fiber().add_disposer(d2);
+            ctx.fiber().add_disposer(d3);
             Ok(())
         })
     }

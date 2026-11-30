@@ -351,6 +351,17 @@ impl Plugin for SessionControllerPlugin {
         Box::pin(async move {
             let gateway = require_gateway(ctx)?;
             let state = Arc::new(SessionControllerState::default());
+            let weak_dispose = Arc::downgrade(&state);
+            let d_dispose = ctx.on_emit::<dsh_session::SessionDisposedEvent, _>(
+                "session/disposed",
+                move |ev| {
+                    if let Some(st) = weak_dispose.upgrade() {
+                        st.selected_models.write().remove(&ev.session_id);
+                        st.read_statuses.write().remove(ev.session_id.as_str());
+                    }
+                },
+            );
+            ctx.fiber().add_disposer(d_dispose);
             let (stream_tx, _) = broadcast::channel::<SessionStreamPayload>(512);
 
             let has_central_remotes = ctx.get_named("apiRemotes").is_some();

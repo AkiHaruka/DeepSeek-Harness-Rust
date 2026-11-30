@@ -19,8 +19,17 @@ const AUTH_RECORD_KEY: &str = "browser-session";
 const MAX_API_TOKENS: usize = 1024;
 const DEFAULT_COOKIE_MAX_AGE_DAYS: u64 = 30;
 
-/// Validate that the configured bind host is not a wildcard address (`0.0.0.0`, `::`, etc.).
+/// Validate that the configured bind host is not a wildcard address (`0.0.0.0`, `::`, etc.)
+/// unless `allow_wildcard` is explicitly enabled with non-empty `trusted_hosts`.
 pub fn validate_bind_host(host: &str) -> anyhow::Result<()> {
+    validate_bind_host_with_options(host, false, &[])
+}
+
+pub fn validate_bind_host_with_options(
+    host: &str,
+    allow_wildcard: bool,
+    trusted_hosts: &[String],
+) -> anyhow::Result<()> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         anyhow::bail!("webserver: bind host cannot be empty");
@@ -31,18 +40,18 @@ pub fn validate_bind_host(host: &str) -> anyhow::Result<()> {
         .unwrap_or(trimmed);
     let no_zone = clean.split('%').next().unwrap_or(clean);
     if let Ok(ip) = no_zone.parse::<IpAddr>() {
-        if ip.is_unspecified() {
-            anyhow::bail!(
-                "webserver: wildcard bind address {host:?} is rejected; specify a concrete loopback or interface IP"
-            );
-        }
-        if let IpAddr::V6(v6) = ip
-            && let Some(v4) = v6.to_ipv4_mapped()
-            && v4.is_unspecified()
-        {
-            anyhow::bail!(
-                "webserver: wildcard bind address {host:?} is rejected; specify a concrete loopback or interface IP"
-            );
+        let is_mapped_unspec = matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()));
+        if ip.is_unspecified() || is_mapped_unspec {
+            if !allow_wildcard {
+                anyhow::bail!(
+                    "webserver: wildcard bind address {host:?} is rejected; specify a concrete loopback or interface IP"
+                );
+            }
+            if trusted_hosts.is_empty() {
+                anyhow::bail!(
+                    "webserver: wildcard bind address {host:?} requires at least one trustedHosts entry"
+                );
+            }
         }
         return Ok(());
     }
@@ -212,15 +221,38 @@ pub struct BrowserAuthService {
     api_token_set: RwLock<HashSet<[u8; 32]>>,
 }
 
+fn resolve_fixed_launch_token() -> Option<String> {
+    if let Ok(path) = std::env::var("DSH_WEB_TOKEN_FILE") {
+        let trimmed_path = path.trim();
+        if !trimmed_path.is_empty()
+            && let Ok(content) = std::fs::read_to_string(trimmed_path)
+        {
+            let tok = content.trim().to_string();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    if let Ok(tok) = std::env::var("DSH_WEB_TOKEN") {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 impl BrowserAuthService {
     pub fn new() -> Self {
         Self::with_storage(None, DEFAULT_COOKIE_MAX_AGE_DAYS)
     }
 
     pub fn with_storage(storage: Option<&StorageJsonService>, cookie_max_age_days: u64) -> Self {
-        let mut launch_bytes = [0u8; 32];
-        fill_random(&mut launch_bytes);
-        let launch_token = URL_SAFE_NO_PAD.encode(launch_bytes);
+        let launch_token = resolve_fixed_launch_token().unwrap_or_else(|| {
+            let mut launch_bytes = [0u8; 32];
+            fill_random(&mut launch_bytes);
+            URL_SAFE_NO_PAD.encode(launch_bytes)
+        });
         let digest = Sha256::digest(launch_token.as_bytes());
         let cookie_name = format!("dsh-auth-{}", URL_SAFE_NO_PAD.encode(digest));
 

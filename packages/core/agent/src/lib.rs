@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dsh_cordis::{BoxFuture, Context, Plugin};
 use dsh_llm::{LlmCallConfig, LlmFailure, ResolvedRetryPolicy, StreamChunk, UserMessage};
-use dsh_session::{AgentCancelCause, Session, TurnEndReason};
+use dsh_session::{AgentCancelCause, Session, SessionDisposedEvent, SessionStore, TurnEndReason};
 use dsh_util::{LlmAttemptId, ReasoningEffortId, SessionId, SessionSeq};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -222,8 +222,39 @@ impl AgentRegistry {
             factory: RwLock::new(None),
             agents: RwLock::new(HashMap::new()),
         });
+        let weak_dispose = Arc::downgrade(&reg);
+        let d_dispose = ctx.on_emit::<SessionDisposedEvent, _>("session/disposed", move |ev| {
+            if let Some(r) = weak_dispose.upgrade() {
+                r.dispose_agent(&ev.session_id);
+            }
+        });
+        ctx.fiber().add_disposer(d_dispose);
+        if let Some(store) = ctx.get::<SessionStore>() {
+            let weak_pin = Arc::downgrade(&reg);
+            let d_pin = store.register_pin(
+                "agent-active",
+                Arc::new(move |id| {
+                    let Some(r) = weak_pin.upgrade() else {
+                        return false;
+                    };
+                    let Some(agent) = r.get(id) else {
+                        return false;
+                    };
+                    agent.status() == AgentStatus::Running || agent.has_pending_input()
+                }),
+            );
+            ctx.fiber().add_disposer(d_pin);
+        }
         ctx.provide_named("agents", Arc::clone(&reg));
         reg
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.agents
+            .read()
+            .values()
+            .filter(|a| a.status() == AgentStatus::Running || a.has_pending_input())
+            .count()
     }
 
     pub fn set_factory(&self, factory: Arc<dyn AgentFactory>) {

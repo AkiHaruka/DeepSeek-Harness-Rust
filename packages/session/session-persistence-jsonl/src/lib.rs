@@ -1127,6 +1127,17 @@ impl SessionPersistence for JsonlSessionPersistence {
         })
     }
 
+    fn release<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, anyhow::Result<()>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.flush(&id).await?;
+            self.paths.lock().remove(&id);
+            let mut shared = self.queue.shared.lock().unwrap();
+            shared.sessions.remove(&id);
+            Ok(())
+        })
+    }
+
     fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {
         Box::pin(async move {
             let snapshots = self.list_snapshots().await?;

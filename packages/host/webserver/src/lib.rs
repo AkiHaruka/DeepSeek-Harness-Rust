@@ -13,7 +13,9 @@ mod upstream_boot;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -32,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
 pub use auth::{
-    BrowserAuthService, HostOriginTrustPolicy, validate_bind_host, validate_trusted_host,
+    BrowserAuthService, HostOriginTrustPolicy, validate_bind_host,
+    validate_bind_host_with_options, validate_trusted_host,
 };
 pub use remote_access::{
     PeerPrincipal, RemoteAccessBinding, RemoteAccessConditionFn, RemoteAccessConditionInput,
@@ -55,6 +58,8 @@ pub struct WebServerConfig {
     pub port: u16,
     #[serde(default)]
     pub trusted_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_wildcard_bind: bool,
     #[serde(default)]
     pub frontend_dist: Option<String>,
     #[serde(default)]
@@ -86,6 +91,7 @@ impl Default for WebServerConfig {
             host: default_host(),
             port: default_port(),
             trusted_hosts: Vec::new(),
+            allow_wildcard_bind: false,
             frontend_dist: None,
             client_packages_root: None,
             client_boot_graph: None,
@@ -95,8 +101,11 @@ impl Default for WebServerConfig {
     }
 }
 
+pub type ReadinessHook = Arc<dyn Fn() -> Result<Value, String> + Send + Sync>;
+
 #[derive(Clone)]
 struct GatewayState {
+    ctx: Context,
     auth: Arc<BrowserAuthService>,
     trust: Arc<HostOriginTrustPolicy>,
     gateway: Arc<TypertGatewayService>,
@@ -104,12 +113,14 @@ struct GatewayState {
     packages_index: ClientPackagesIndex,
     upstream_boot: Option<Arc<upstream_boot::UpstreamBoot>>,
     heartbeat_ms: u64,
+    draining: Arc<AtomicBool>,
 }
 
 /// Live HTTP + WebSocket server handle (`ctx.webServer`).
 pub struct WebServerHandle {
     addr: SocketAddr,
     auth: Arc<BrowserAuthService>,
+    draining: Arc<AtomicBool>,
     shutdown: CancellationToken,
     join: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -131,11 +142,20 @@ impl WebServerHandle {
         self.auth.launch_token()
     }
 
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
     pub async fn shutdown(&self) {
+        self.begin_drain();
         self.shutdown.cancel();
         let handle = self.join.lock().take();
         if let Some(h) = handle {
-            let _ = h.await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
         }
     }
 }
@@ -144,7 +164,11 @@ pub async fn start_webserver(
     ctx: &Context,
     cfg: WebServerConfig,
 ) -> anyhow::Result<Arc<WebServerHandle>> {
-    validate_bind_host(&cfg.host)?;
+    let allow_wildcard = cfg.allow_wildcard_bind
+        || std::env::var("DSH_ALLOW_WILDCARD_BIND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    validate_bind_host_with_options(&cfg.host, allow_wildcard, &cfg.trusted_hosts)?;
     for entry in &cfg.trusted_hosts {
         validate_trusted_host(entry)?;
     }
@@ -173,7 +197,9 @@ pub async fn start_webserver(
         })
         .transpose()?;
 
+    let draining = Arc::new(AtomicBool::new(false));
     let state = GatewayState {
+        ctx: ctx.clone(),
         auth: Arc::clone(&auth),
         trust,
         gateway,
@@ -181,9 +207,12 @@ pub async fn start_webserver(
         packages_index,
         upstream_boot,
         heartbeat_ms: cfg.websocket_heartbeat_interval_ms,
+        draining: Arc::clone(&draining),
     };
 
     let app = Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
         .route(
             "/connect",
             get(handle_connect_get).post(handle_connect_post),
@@ -232,11 +261,57 @@ pub async fn start_webserver(
     let handle = Arc::new(WebServerHandle {
         addr,
         auth,
+        draining,
         shutdown,
         join: Mutex::new(Some(join)),
     });
     ctx.provide_named("webServer", Arc::clone(&handle));
     Ok(handle)
+}
+
+async fn handle_healthz() -> Response {
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "status": "ok" })),
+    )
+        .into_response()
+}
+
+async fn handle_readyz(State(st): State<GatewayState>) -> Response {
+    if st.draining.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "status": "draining" })),
+        )
+            .into_response();
+    }
+    if let Some(hook) = st
+        .ctx
+        .get_named("readinessCheck")
+        .and_then(|any| any.downcast::<ReadinessHook>().ok())
+    {
+        match hook() {
+            Ok(details) => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(json!({ "status": "ready", "details": details })),
+                )
+                    .into_response();
+            }
+            Err(reason) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({ "status": "not_ready", "reason": reason })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "status": "ready" })),
+    )
+        .into_response()
 }
 
 async fn handle_public_oauth_callback(
@@ -793,6 +868,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 0,
                 trusted_hosts: Vec::new(),
+                allow_wildcard_bind: false,
                 frontend_dist: Some(dist_dir.to_string_lossy().into_owned()),
                 client_packages_root: Some(pkgs_dir.to_string_lossy().into_owned()),
                 client_boot_graph: None,
@@ -979,5 +1055,53 @@ mod tests {
         ctx.dispose();
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn healthz_readyz_drain_and_wildcard_bind_validation() {
+        // Wildcard bind rejected by default or without trustedHosts.
+        assert!(validate_bind_host_with_options("0.0.0.0", false, &["localhost:3080".into()]).is_err());
+        assert!(validate_bind_host_with_options("0.0.0.0", true, &[]).is_err());
+        assert!(validate_bind_host_with_options("0.0.0.0", true, &["localhost:3080".into()]).is_ok());
+
+        let ctx = Context::root();
+        let hook: ReadinessHook = Arc::new(|| Ok(json!({ "residentSessions": 0 })));
+        ctx.provide_named("readinessCheck", Arc::new(hook));
+        let handle = start_webserver(
+            &ctx,
+            WebServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let h = client
+            .get(format!("{}/healthz", handle.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h.status(), reqwest::StatusCode::OK);
+
+        let r1 = client
+            .get(format!("{}/readyz", handle.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+
+        handle.begin_drain();
+        let r2 = client
+            .get(format!("{}/readyz", handle.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        ctx.dispose();
+        handle.shutdown().await;
     }
 }

@@ -19,6 +19,8 @@ struct SurfaceNode {
     message: Message,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub struct Session {
     header: SessionHeader,
     events: RwLock<Vec<SessionEvent>>,
@@ -26,6 +28,7 @@ pub struct Session {
     seed_len: usize,
     publication: parking_lot::Mutex<Publication>,
     published: Notify,
+    last_touched: AtomicU64,
 }
 
 struct Publication {
@@ -57,7 +60,16 @@ impl Session {
                 ready,
             }),
             published: Notify::new(),
+            last_touched: AtomicU64::new(now_millis()),
         }
+    }
+
+    pub fn touch(&self) {
+        self.last_touched.store(now_millis(), Ordering::Relaxed);
+    }
+
+    pub fn idle_ms(&self) -> u64 {
+        now_millis().saturating_sub(self.last_touched.load(Ordering::Relaxed))
     }
 
     pub(crate) fn seed_events(&self) -> Vec<SessionEvent> {
@@ -116,6 +128,7 @@ impl Session {
             ev
         };
 
+        self.touch();
         self.publish_events();
         Ok(event)
     }

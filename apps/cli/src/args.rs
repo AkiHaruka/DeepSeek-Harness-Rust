@@ -47,6 +47,7 @@ pub(crate) struct CliArgs {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub trusted_hosts: Vec<String>,
+    pub allow_wildcard_bind: bool,
     pub frontend_dist: Option<PathBuf>,
     pub client_packages_root: Option<PathBuf>,
     pub client_boot_graph: Option<PathBuf>,
@@ -72,6 +73,7 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
     let mut host = None;
     let mut port = None;
     let mut trusted_hosts = Vec::new();
+    let mut allow_wildcard_bind = false;
     let mut frontend_dist = None;
     let mut client_packages_root = None;
     let mut client_boot_graph = None;
@@ -151,6 +153,7 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
                         .ok_or_else(|| anyhow::anyhow!("--trusted-host requires a value"))?,
                 );
             }
+            "--allow-wildcard-bind" => allow_wildcard_bind = true,
             "--frontend-dist" => {
                 let p = args
                     .next()
@@ -230,6 +233,7 @@ pub(crate) fn parse_args() -> anyhow::Result<CliArgs> {
         host,
         port,
         trusted_hosts,
+        allow_wildcard_bind,
         frontend_dist,
         client_packages_root,
         client_boot_graph,
@@ -260,6 +264,7 @@ pub(crate) const HELP_TEXT: &str = "dsh (Rust port of DeepSeek Harness)\n\n\
                --host <addr>                 Web server bind host (default: 127.0.0.1)\n\
                --port <port>                 Web server bind port (default: 3080)\n\
                --trusted-host <host>         Add trusted Host/Origin for web mode (repeatable)\n\
+               --allow-wildcard-bind         Allow binding 0.0.0.0/:: (requires --trusted-host)\n\
                --frontend-dist <dir>         Path to built web frontend dist directory\n\
                --client-packages-root <dir>  Path to packages root for client modules\n\
                --client-boot-graph <file>    Use a matching upstream Web boot manifest\n\

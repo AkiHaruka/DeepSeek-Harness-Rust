@@ -1,0 +1,43 @@
+services:
+  dsh:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dsh-rs:latest
+    container_name: dsh-rs
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 40s
+    ports:
+      - "3080:3080"
+    volumes:
+      - dsh_data:/data
+    environment:
+      DSH_HOME: /data
+      DSH_ALLOW_WILDCARD_BIND: "1"
+      DSH_SESSION_IDLE_TTL_SECS: "900"
+      DSH_SESSION_REAPER_INTERVAL_SECS: "60"
+      DSH_SQLITE_MAINTAIN_INTERVAL_SECS: "1800"
+      DSH_DRAIN_TIMEOUT_SECS: "25"
+      # Set your fixed web token or mount via Docker secret:
+      # DSH_WEB_TOKEN: "replace-with-strong-random-token"
+      # DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY}"
+    command:
+      - "--profile"
+      - "web"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "3080"
+      - "--allow-wildcard-bind"
+      - "--trusted-host"
+      - "localhost:3080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3080/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  dsh_data:

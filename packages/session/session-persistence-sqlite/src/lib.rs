@@ -97,6 +97,32 @@ pub struct SqliteSessionPersistence {
 }
 
 impl SqliteSessionPersistence {
+    pub fn lease_count(&self) -> usize {
+        self.inner.lock().leases.len()
+    }
+
+    /// Run a non-destructive WAL truncate checkpoint + `PRAGMA optimize`.
+    pub fn maintain(&self) -> anyhow::Result<()> {
+        let guard = self.inner.lock();
+        if guard.closed {
+            return Ok(());
+        }
+        guard
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Quick SQLite writability/health check for `/readyz`.
+    pub fn check_ready(&self) -> anyhow::Result<()> {
+        let guard = self.inner.lock();
+        if guard.closed {
+            anyhow::bail!("sqlite persistence closed");
+        }
+        let _: i64 = guard.conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
     pub fn open(config: SqlitePersistenceConfig) -> anyhow::Result<Arc<Self>> {
         let root = config.root.clone().map(PathBuf::from).unwrap_or_else(|| dsh_home_path(&["sessions"]));
         let segments_dir = root.join(".segments");
@@ -696,6 +722,25 @@ impl SessionPersistence for SqliteSessionPersistence {
             self.flush_session_sync(&id)?;
             Ok(())
         })
+    }
+
+    fn release<'a>(&'a self, id: &'a SessionId) -> BoxFuture<'a, anyhow::Result<()>> {
+        let id = id.clone();
+        Box::pin(async move {
+            self.flush_session_sync(&id)?;
+            self.pending_batches.lock().remove(&id);
+            self.inner.lock().leases.remove(&id);
+            self.legacy.release(&id).await?;
+            Ok(())
+        })
+    }
+
+    fn check_ready(&self) -> anyhow::Result<()> {
+        SqliteSessionPersistence::check_ready(self)
+    }
+
+    fn maintain(&self) -> anyhow::Result<()> {
+        SqliteSessionPersistence::maintain(self)
     }
 
     fn list_headers<'a>(&'a self) -> BoxFuture<'a, anyhow::Result<Vec<SessionHeader>>> {

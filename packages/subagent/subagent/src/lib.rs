@@ -45,6 +45,27 @@ impl SubagentService {
             depths: RwLock::new(HashMap::new()),
             children: RwLock::new(HashMap::new()),
         });
+        let weak_dispose = Arc::downgrade(&svc);
+        let d_dispose =
+            ctx.on_emit::<dsh_session::SessionDisposedEvent, _>("session/disposed", move |ev| {
+                if let Some(s) = weak_dispose.upgrade() {
+                    s.depths.write().remove(&ev.session_id);
+                    s.children.write().remove(&ev.session_id);
+                }
+            });
+        ctx.fiber().add_disposer(d_dispose);
+        if let Some(store) = ctx.get::<dsh_session::SessionStore>() {
+            let weak_pin = Arc::downgrade(&svc);
+            let d_pin = store.register_pin(
+                "subagent-child",
+                Arc::new(move |id| {
+                    weak_pin
+                        .upgrade()
+                        .is_some_and(|s| s.children.read().contains_key(id))
+                }),
+            );
+            ctx.fiber().add_disposer(d_pin);
+        }
         ctx.provide_named("subagents", Arc::clone(&svc));
         svc
     }

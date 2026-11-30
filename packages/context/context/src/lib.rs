@@ -185,8 +185,17 @@ impl Plugin for AgentInstructionsPlugin {
                 },
             );
 
+            let st_dispose = Arc::clone(&state);
+            let d3 = ctx.on_emit::<dsh_session::SessionDisposedEvent, _>(
+                "session/disposed",
+                move |ev| {
+                    st_dispose.lock().remove(&ev.session_id);
+                },
+            );
+
             ctx.fiber().add_disposer(d1);
             ctx.fiber().add_disposer(d2);
+            ctx.fiber().add_disposer(d3);
             Ok(())
         })
     }
@@ -384,6 +393,14 @@ impl Plugin for ToolTodoPlugin {
                 .ok_or_else(|| anyhow::anyhow!("tool-todo requires tools service"))?;
             let store: Arc<Mutex<HashMap<SessionId, Vec<TodoItem>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
+            let store_dispose = Arc::clone(&store);
+            let d_dispose = ctx.on_emit::<dsh_session::SessionDisposedEvent, _>(
+                "session/disposed",
+                move |ev| {
+                    store_dispose.lock().remove(&ev.session_id);
+                },
+            );
+            ctx.fiber().add_disposer(d_dispose);
             let d = tools.register(Arc::new(TodoWriteTool {
                 ctx: ctx.clone(),
                 cfg,

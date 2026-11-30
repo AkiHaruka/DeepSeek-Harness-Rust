@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dsh_boot::{ConfigEditorService, ConfigLiveApply};
 use dsh_cordis::{BoxFuture, Context, Plugin};
-use dsh_session::{Session, SessionEvent, SessionEventData, SessionHeader, SessionStore};
+use dsh_session::{Session, SessionDisposedEvent, SessionEvent, SessionEventData, SessionHeader, SessionStore};
 use dsh_session_projection::{ProjectionDefinition, SessionProjectionRegistry};
 use dsh_system_prompt::SystemPromptService;
 use dsh_tools::{register_tool_approval, ToolApprovalOutcome, ToolApprovalPort};
@@ -309,6 +309,13 @@ impl SandboxPolicyService {
             additional_writable_roots: RwLock::new(extra),
             session_overrides: RwLock::new(HashMap::new()),
         });
+        let weak = Arc::downgrade(&svc);
+        let d = ctx.on_emit::<SessionDisposedEvent, _>("session/disposed", move |ev| {
+            if let Some(s) = weak.upgrade() {
+                s.session_overrides.write().remove(&ev.session_id);
+            }
+        });
+        ctx.fiber().add_disposer(d);
         ctx.provide_named("sandboxPolicy", Arc::clone(&svc));
         Ok(svc)
     }
@@ -690,6 +697,14 @@ impl UserApprovalService {
             session_overrides: RwLock::new(HashMap::new()),
             always_allowed_prefixes: RwLock::new(HashMap::new()),
         });
+        let weak = Arc::downgrade(&svc);
+        let d = ctx.on_emit::<SessionDisposedEvent, _>("session/disposed", move |ev| {
+            if let Some(s) = weak.upgrade() {
+                s.session_overrides.write().remove(&ev.session_id);
+                s.always_allowed_prefixes.write().remove(&ev.session_id);
+            }
+        });
+        ctx.fiber().add_disposer(d);
         ctx.provide_named("approval", Arc::clone(&svc));
         svc
     }

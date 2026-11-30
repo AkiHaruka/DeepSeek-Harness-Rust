@@ -65,6 +65,30 @@ impl PtcCalls {
             },
         );
         ctx.fiber().add_disposer(listener.clone());
+        let dispose_state = Arc::clone(&state);
+        let d_dispose = ctx.on_emit::<dsh_session::SessionDisposedEvent, _>(
+            "session/disposed",
+            move |ev| {
+                dispose_state.calls.lock().remove(&ev.session_id);
+                dispose_state.resets.lock().remove(&ev.session_id);
+            },
+        );
+        ctx.fiber().add_disposer(d_dispose);
+        if let Some(store) = ctx.get::<dsh_session::SessionStore>() {
+            let pin_state = Arc::clone(&state);
+            let d_pin = store.register_pin(
+                "ptc-active",
+                Arc::new(move |id| {
+                    pin_state
+                        .calls
+                        .lock()
+                        .get(id)
+                        .is_some_and(|v| !v.is_empty())
+                        || pin_state.resets.lock().contains_key(id)
+                }),
+            );
+            ctx.fiber().add_disposer(d_pin);
+        }
         let calls = Arc::new(Self { state, _event_listener: listener });
         let disposal_state = Arc::clone(&calls.state);
         ctx.fiber().add_disposer(Disposer::new(move || {
