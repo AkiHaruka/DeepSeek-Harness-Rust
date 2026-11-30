@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dsh_agent::AgentRegistry;
+use dsh_attachment::{AttachmentStore, ImageAttachmentLimits};
 use dsh_boot::ConfigEditorService;
 use dsh_commands::CommandsService;
 use dsh_cordis::{BoxFuture, Context, Disposer};
 use dsh_credentials::CredentialsService;
+use dsh_fs::FsLocalService;
 use dsh_llm::{LlmRuntime, ToolSchema};
 use dsh_preset::AgentPresetRegistry;
 use dsh_sandbox::PermissionPresetsService;
+use dsh_session::SessionStore;
 use dsh_settings::SettingsForms;
 use dsh_skill::SkillService;
 use dsh_storage::{StorageJsonService, WorkspaceRegistryService};
@@ -859,6 +862,118 @@ impl ActorState {
                         .map_err(|error| js_error(&error.to_string()))?
                 }
                 _ => return Err(js_error(&format!("credentials.{method} is not exposed"))),
+            }
+        } else if name == "sessions" {
+            let service = self
+                .ctx
+                .get::<SessionStore>()
+                .ok_or_else(|| js_error("sessions service not available"))?;
+            match method {
+                "list" => Value::Array(
+                    service
+                        .list()
+                        .into_iter()
+                        .map(|session| {
+                            json!({
+                                "id": session.id().to_string(),
+                                "seq": session.seq(),
+                                "header": session.header(),
+                            })
+                        })
+                        .collect(),
+                ),
+                "get" => {
+                    let id = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    match service.get(&dsh_util::SessionId::new(id)) {
+                        Some(session) => json!({
+                            "id": session.id().to_string(),
+                            "seq": session.seq(),
+                            "header": session.header(),
+                        }),
+                        None => Value::Null,
+                    }
+                }
+                "events" => {
+                    let id = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let start_seq = positional.get(1).and_then(Value::as_u64).unwrap_or(0);
+                    let session = service
+                        .get(&dsh_util::SessionId::new(id))
+                        .ok_or_else(|| js_error(&format!("session {id:?} not found")))?;
+                    serde_json::to_value(session.events_from(start_seq))
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                "messages" => {
+                    let id = positional
+                        .first()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let session = service
+                        .get(&dsh_util::SessionId::new(id))
+                        .ok_or_else(|| js_error(&format!("session {id:?} not found")))?;
+                    serde_json::to_value(session.derive_messages())
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("sessions.{method} is not exposed"))),
+            }
+        } else if name == "fs" {
+            let service = self
+                .ctx
+                .get::<FsLocalService>()
+                .ok_or_else(|| js_error("fs service not available"))?;
+            let sid = positional
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match method {
+                "resolveCwd" => json!(
+                    service
+                        .resolve_cwd(&dsh_util::SessionId::new(sid))
+                        .to_string_lossy()
+                ),
+                "resolvePath" => {
+                    let raw = positional
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let resolved = service
+                        .resolve_path(&dsh_util::SessionId::new(sid), raw)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    json!(resolved.to_string_lossy())
+                }
+                _ => return Err(js_error(&format!("fs.{method} is not exposed"))),
+            }
+        } else if name == "attachments" {
+            let service = self
+                .ctx
+                .get::<AttachmentStore>()
+                .ok_or_else(|| js_error("attachments service not available"))?;
+            match method {
+                "imageLimits" => {
+                    let limits = ImageAttachmentLimits::default();
+                    json!({
+                        "maxImageBytes": limits.max_image_bytes,
+                        "maxImagesPerMessage": limits.max_images_per_message,
+                        "maxMessageImageBytes": limits.max_message_image_bytes,
+                        "maxImagePixels": limits.max_image_pixels,
+                        "maxImageDimension": limits.max_image_dimension,
+                        "mediaTypes": limits.media_types,
+                    })
+                }
+                "readImageMeta" => {
+                    let ref_val = positional.first().unwrap_or(&Value::Null);
+                    let stored = service
+                        .read_image_value(ref_val)
+                        .map_err(|error| js_error(&error.to_string()))?;
+                    serde_json::to_value(stored.image_ref)
+                        .map_err(|error| js_error(&error.to_string()))?
+                }
+                _ => return Err(js_error(&format!("attachments.{method} is not exposed"))),
             }
         } else if name == "agentPresets" {
             let service = self

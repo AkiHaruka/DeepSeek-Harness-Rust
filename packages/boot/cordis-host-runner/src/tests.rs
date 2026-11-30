@@ -346,3 +346,55 @@ async fn host_bridges_llm_storage_workspaces_skills_credentials_and_system_promp
     run.dispose_async().await;
     assert!(!sys_prompt.assemble("model").contains("hello-from-js"));
 }
+
+#[tokio::test]
+async fn host_bridges_sessions_fs_and_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::root();
+    let sessions = dsh_session::SessionStore::new(ctx.clone());
+    sessions
+        .create(
+            dsh_util::SessionId::new("s-dyn"),
+            dsh_session::SessionHeaderMeta {
+                cwd: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _fs = dsh_fs::FsLocalService::new(&ctx);
+    let _att = dsh_attachment::AttachmentStore::new(&ctx, Some(dir.path().to_path_buf()));
+
+    let code = r#"
+        return {
+            inject: ['sessions', 'fs', 'attachments'],
+            apply(ctx) {
+                ctx.provide('probed2', {
+                    sessions: ctx.sessions.list(),
+                    one: ctx.sessions.get('s-dyn'),
+                    cwd: ctx.fs.resolveCwd('s-dyn'),
+                    limits: ctx.attachments.imageLimits(),
+                });
+            }
+        };
+    "#;
+    let run = HostRun::start(
+        ctx.clone(),
+        "bridge-test-2".into(),
+        "pkg-bridge-2".into(),
+        "run-bridge-2".into(),
+        "s-dyn".into(),
+        code.into(),
+        2000,
+    )
+    .await
+    .unwrap();
+    let probed = ctx
+        .get_named("probed2")
+        .and_then(|v| v.downcast::<Value>().ok())
+        .unwrap();
+    assert_eq!(probed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(probed["one"]["id"], "s-dyn");
+    assert!(!probed["cwd"].as_str().unwrap().is_empty());
+    assert_eq!(probed["limits"]["maxImagesPerMessage"], 20);
+    run.dispose_async().await;
+}
