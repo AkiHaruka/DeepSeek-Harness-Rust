@@ -10,6 +10,7 @@ anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
 dsh-cordis.workspace = true
+dsh-authorization.workspace = true
 dsh-connectors = { path = "../../connector/connectors" }
 dsh-credentials.workspace = true
 dsh-gateway = { path = "../../host/webserver" }
@@ -22,9 +23,12 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

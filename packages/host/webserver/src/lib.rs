@@ -31,7 +31,9 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 
-pub use auth::{BrowserAuthService, HostOriginTrustPolicy, validate_bind_host, validate_trusted_host};
+pub use auth::{
+    BrowserAuthService, HostOriginTrustPolicy, validate_bind_host, validate_trusted_host,
+};
 pub use remote_access::{
     PeerPrincipal, RemoteAccessBinding, RemoteAccessConditionFn, RemoteAccessConditionInput,
     RemoteAccessDecision, RemoteAccessFrame, RemoteAccessGrant, RemoteAccessPlugin,
@@ -40,8 +42,7 @@ pub use remote_access::{
 };
 pub use rpc::{
     ClientRequest, HttpEndpointContext, HttpEndpointHandlerFn, RpcFailure, ServerResponse,
-    StreamingHttpEndpointContext,
-    TypertGatewayService,
+    StreamingHttpEndpointContext, TypertGatewayService,
 };
 pub use static_files::{ClientPackagesIndex, WebBootGraph, scan_client_packages};
 
@@ -163,9 +164,14 @@ pub async fn start_webserver(
     let frontend_dist = cfg.frontend_dist.map(PathBuf::from);
     let client_packages_root = cfg.client_packages_root.map(PathBuf::from);
     let packages_index = scan_client_packages(client_packages_root.as_deref());
-    let upstream_boot = cfg.client_boot_graph.as_deref().map(|path| {
-        upstream_boot::UpstreamBoot::load(std::path::Path::new(path), &packages_index).map(Arc::new)
-    }).transpose()?;
+    let upstream_boot = cfg
+        .client_boot_graph
+        .as_deref()
+        .map(|path| {
+            upstream_boot::UpstreamBoot::load(std::path::Path::new(path), &packages_index)
+                .map(Arc::new)
+        })
+        .transpose()?;
 
     let state = GatewayState {
         auth: Arc::clone(&auth),
@@ -178,8 +184,15 @@ pub async fn start_webserver(
     };
 
     let app = Router::new()
-        .route("/connect", get(handle_connect_get).post(handle_connect_post))
+        .route(
+            "/connect",
+            get(handle_connect_get).post(handle_connect_post),
+        )
         .route("/api/remote.mux", get(handle_ws_mux))
+        .route(
+            "/mcp/oauth/callback/{key}",
+            get(handle_public_oauth_callback),
+        )
         .route("/api/file-upload", post(handle_file_upload_route))
         .route("/api/session.export", get(handle_session_export_route))
         .route("/api/session.markdown", get(handle_session_markdown_route))
@@ -224,6 +237,19 @@ pub async fn start_webserver(
     });
     ctx.provide_named("webServer", Arc::clone(&handle));
     Ok(handle)
+}
+
+async fn handle_public_oauth_callback(
+    State(st): State<GatewayState>,
+    headers: HeaderMap,
+    uri: Uri,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Response {
+    let path = format!("/mcp/oauth/callback/{key}");
+    let Some(handler) = st.gateway.match_public_http_route(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    handler(path, uri.query().unwrap_or_default().to_string(), headers).await
 }
 
 async fn handle_root(
@@ -506,7 +532,10 @@ async fn handle_api_rpc(
             req.rpc_id,
             RpcFailure::new(
                 "gateway/bad-request",
-                format!("method {:?} does not match endpoint {:?}", req.method, endpoint),
+                format!(
+                    "method {:?} does not match endpoint {:?}",
+                    req.method, endpoint
+                ),
             ),
         ))
         .into_response();
@@ -530,7 +559,10 @@ async fn handle_api_rpc(
             StatusCode::NOT_FOUND,
             axum::Json(ServerResponse::err(
                 req.rpc_id,
-                RpcFailure::new("gateway/not-found", format!("unknown endpoint {endpoint:?}")),
+                RpcFailure::new(
+                    "gateway/not-found",
+                    format!("unknown endpoint {endpoint:?}"),
+                ),
             )),
         )
             .into_response();
@@ -588,11 +620,7 @@ async fn handle_plugin_batch(
     boot.serve_batch(query, &headers)
 }
 
-async fn handle_fallback(
-    State(st): State<GatewayState>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
+async fn handle_fallback(State(st): State<GatewayState>, headers: HeaderMap, uri: Uri) -> Response {
     if !st.trust.is_trusted_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -647,6 +675,64 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    #[tokio::test]
+    async fn public_oauth_callback_bypasses_cookie_auth_but_api_does_not() {
+        let context = Context::root();
+        let gateway = TypertGatewayService::new(&context);
+        gateway.register_public_http_route(
+            "/mcp/oauth/callback/",
+            |_path, query, _headers| {
+                Box::pin(async move {
+                    (StatusCode::OK, format!("callback:{query}")).into_response()
+                })
+            },
+        );
+        gateway.register_rpc("ping/echo", |payload| {
+            Box::pin(async move { Ok(payload) })
+        });
+        let handle = start_webserver(
+            &context,
+            WebServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+
+        let callback = client
+            .get(format!(
+                "{}/mcp/oauth/callback/test-key?code=one-time&state=opaque",
+                handle.base_url()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::OK);
+        assert_eq!(
+            callback.text().await.unwrap(),
+            "callback:code=one-time&state=opaque"
+        );
+
+        let api = client
+            .post(format!("{}/api/ping/echo", handle.base_url()))
+            .json(&json!({
+                "type": "client-request",
+                "rpcId": "unauthenticated",
+                "method": "ping/echo",
+                "payload": {}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
+
+        context.dispose();
+        handle.shutdown().await;
+    }
 
     #[tokio::test]
     async fn gateway_enforces_auth_origin_rpc_ws_mux_and_static_bounds() {
@@ -737,7 +823,11 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(evil.status(), StatusCode::FORBIDDEN, "expected 403 for {hdr_k}: {hdr_v}");
+            assert_eq!(
+                evil.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {hdr_k}: {hdr_v}"
+            );
         }
 
         // 2. Unauthenticated RPC rejected with 401.
@@ -750,11 +840,7 @@ mod tests {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         // 3. GET /?token= mints cookie and 303 redirects to ./; POST /connect with cookie mints Bearer token.
-        let root_auth = client
-            .get(handle.authenticated_url())
-            .send()
-            .await
-            .unwrap();
+        let root_auth = client.get(handle.authenticated_url()).send().await.unwrap();
         assert_eq!(root_auth.status(), StatusCode::SEE_OTHER);
         let cookie = root_auth
             .headers()
@@ -818,7 +904,13 @@ mod tests {
         // 5. Static ETag + 304 + plugin assets + traversal 403.
         let js1 = client.get(format!("{base}/app.js")).send().await.unwrap();
         assert_eq!(js1.status(), StatusCode::OK);
-        let etag = js1.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let etag = js1
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         let js2 = client
             .get(format!("{base}/app.js"))
             .header("If-None-Match", etag)
@@ -828,7 +920,9 @@ mod tests {
         assert_eq!(js2.status(), StatusCode::NOT_MODIFIED);
 
         let plug_js = client
-            .get(format!("{base}/plugins/@deepseek-ai/dsh-client-demo/client.js"))
+            .get(format!(
+                "{base}/plugins/@deepseek-ai/dsh-client-demo/client.js"
+            ))
             .send()
             .await
             .unwrap();
@@ -836,7 +930,9 @@ mod tests {
         assert!(plug_js.text().await.unwrap().contains("export default"));
 
         let plug_asset = client
-            .get(format!("{base}/plugins/@deepseek-ai/dsh-client-demo/assets/logo.svg"))
+            .get(format!(
+                "{base}/plugins/@deepseek-ai/dsh-client-demo/assets/logo.svg"
+            ))
             .send()
             .await
             .unwrap();

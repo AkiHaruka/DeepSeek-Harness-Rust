@@ -21,8 +21,9 @@ pub use manager::{
     render_mcp_resource_result,
 };
 pub use oauth::{
-    MCP_OAUTH_CALLBACK_PATH, McpOAuthState, OAuthCallbackResult, PkcePair,
-    handle_oauth_callback_query, oauth_error_response,
+    MCP_OAUTH_CALLBACK_PATH, McpOAuthAuthorization, McpOAuthState, OAuthCallbackProtocolResult,
+    OAuthCallbackResult, OAuthProtocolError, PkcePair, handle_oauth_callback_query,
+    oauth_error_response,
 };
 pub use oauth_credentials::{
     CLIENT_RECORD_TYPE, ClientInformation, ClientRecord, GRANT_RECORD_TYPE, INSECURE_URL_MESSAGE,
@@ -90,6 +91,29 @@ impl Plugin for McpManagerPlugin {
                 .get_named("typertGateway")
                 .and_then(|v| v.downcast::<TypertGatewayService>().ok())
             {
+                gw.register_public_http_route("/mcp/oauth/callback/", |path, query, headers| {
+                    Box::pin(async move {
+                        let host = headers
+                            .get(axum::http::header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("127.0.0.1");
+                        let request_url = format!("http://{host}{path}?{query}");
+                        match McpOAuthAuthorization::submit_callback(&path, "GET", &request_url) {
+                            Ok(result) => McpOAuthAuthorization::callback_response(Some(&result)),
+                            Err(OAuthProtocolError::CallbackConsumed) => {
+                                let mut response = McpOAuthAuthorization::callback_response(None);
+                                *response.status_mut() = StatusCode::GONE;
+                                response
+                            }
+                            Err(_) => {
+                                let mut response = McpOAuthAuthorization::callback_response(None);
+                                *response.status_mut() = StatusCode::BAD_REQUEST;
+                                response
+                            }
+                        }
+                    })
+                });
+
                 let oauth_c = Arc::clone(&oauth);
                 let creds_c = credentials.clone();
                 gw.register_http_endpoint(
@@ -246,6 +270,373 @@ mod tests {
         assert!(!res.is_error);
         let txt = format!("{:?}", res.content);
         assert!(txt.contains("pong:hi"), "unexpected output: {txt}");
+    }
+
+    #[tokio::test]
+    async fn oauth_without_a_grant_waits_for_authorization_without_leaking_secrets() {
+        let app = Router::new().route("/mcp", post(|| async { Json(json!({})) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::root();
+        let credentials = CredentialsService::new(
+            &context,
+            Some(directory.path().join(".credentials.yaml")),
+            Some(directory.path().to_path_buf()),
+        );
+        let _authorization =
+            dsh_authorization::AuthorizationService::new(&context, credentials.clone());
+        let tools = ToolsService::new(context.clone());
+        let mut servers = HashMap::new();
+        servers.insert(
+            "oauth".to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{address}/mcp")),
+                oauth: Some(crate::McpOAuthConfigInput {
+                    credential_key: "mcp-client/integration".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let manager = McpManagerService::new(
+            McpManagerConfig { servers },
+            tools,
+            Some(credentials),
+            context,
+            None,
+        );
+
+        manager.connect_eager().await;
+        let status = manager.list_servers().await.pop().unwrap();
+        assert_eq!(status.status, "waiting-authorization");
+        let error = status.error.unwrap();
+        assert!(error.to_ascii_lowercase().contains("missing"), "{error}");
+        assert!(!error.contains("private-access"));
+        assert!(!error.contains("private-refresh"));
+
+        manager.disconnect_all().await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn oauth_record_update_rebuilds_the_connection_generation() {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct Fixture {
+            initializes: AtomicUsize,
+            tool_lists: AtomicUsize,
+            authorizations: Mutex<Vec<String>>,
+        }
+
+        let fixture = Arc::new(Fixture::default());
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(move |State(state): State<Arc<Fixture>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    state.authorizations.lock().unwrap().push(
+                        headers.get("authorization").and_then(|value| value.to_str().ok()).unwrap_or("").to_string()
+                    );
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "initialize" {
+                        state.initializes.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": body.get("id").cloned().unwrap_or(Value::Null),
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "serverInfo": { "name": "oauth-generation", "version": "1" }
+                            }
+                        })).into_response();
+                    }
+                    if method == "notifications/initialized" {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    if method == "tools/list" {
+                        state.tool_lists.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body.get("id").cloned().unwrap_or(Value::Null),
+                        "result": if method == "tools/list" { json!({"tools": []}) } else { json!({}) }
+                    })).into_response()
+                }),
+            )
+            .with_state(fixture.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::root();
+        let credentials = CredentialsService::new(
+            &context,
+            Some(directory.path().join(".credentials.yaml")),
+            Some(directory.path().to_path_buf()),
+        );
+        let server_url = format!("http://{address}/mcp");
+        let issuer = format!("http://{address}");
+        let grant = json!({
+            "version": 1,
+            "type": "mcp-oauth-grant",
+            "id": "6f1c3c1e-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "serverUrl": server_url,
+            "issuer": issuer,
+            "clientKey": "mcp-client/integration-client-00000000000000000000000000000000",
+            "clientId": "fixture-client",
+            "configuredClientId": "fixture-client",
+            "tokens": { "access_token": "access-one", "token_type": "Bearer" }
+        });
+        credentials
+            .write_record("mcp-client/integration", oauth_record(&grant).unwrap())
+            .unwrap();
+
+        let tools = ToolsService::new(context.clone());
+        let mut servers = HashMap::new();
+        servers.insert(
+            "oauth".to_string(),
+            McpServerConfig {
+                url: Some(server_url.clone()),
+                oauth: Some(McpOAuthConfigInput {
+                    credential_key: "mcp-client/integration".to_string(),
+                    client_id: Some("fixture-client".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let manager = Arc::new(McpManagerService::new(
+            McpManagerConfig { servers },
+            tools,
+            Some(credentials.clone()),
+            context,
+            None,
+        ));
+        manager.spawn_notification_listener();
+        manager.connect_eager().await;
+        assert_eq!(fixture.initializes.load(Ordering::SeqCst), 1);
+
+        let mut updated = grant;
+        updated["tokens"]["access_token"] = json!("access-two");
+        credentials
+            .write_record("mcp-client/integration", oauth_record(&updated).unwrap())
+            .unwrap();
+
+        let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if fixture.initializes.load(Ordering::SeqCst) >= 2
+                    && fixture.tool_lists.load(Ordering::SeqCst) >= 2
+                    && manager
+                        .list_servers()
+                        .await
+                        .iter()
+                        .all(|status| status.status == "connected")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "initializes={} tool_lists={} statuses={:?}",
+            fixture.initializes.load(Ordering::SeqCst),
+            fixture.tool_lists.load(Ordering::SeqCst),
+            manager.list_servers().await
+        );
+        let authorizations = fixture.authorizations.lock().unwrap().clone();
+        assert_eq!(
+            authorizations.last().map(String::as_str),
+            Some("Bearer access-two")
+        );
+
+        manager.disconnect_all().await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn oauth_transport_refreshes_after_401_and_retries_once() {
+        use axum::{Form, extract::State, http::HeaderMap};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct Fixture {
+            requests: AtomicUsize,
+            authorization: Mutex<Vec<String>>,
+            reject_all: AtomicBool,
+        }
+
+        let fixture = Arc::new(Fixture {
+            requests: AtomicUsize::new(0),
+            authorization: Mutex::new(Vec::new()),
+            reject_all: AtomicBool::new(false),
+        });
+        let mcp_fixture = Arc::clone(&fixture);
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(
+                    move |State(state): State<Arc<Fixture>>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        state.authorization.lock().unwrap().push(
+                            headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                        let count = state.requests.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 || state.reject_all.load(Ordering::SeqCst) {
+                            return (axum::http::StatusCode::UNAUTHORIZED, "").into_response();
+                        }
+                        let id = body.get("id").cloned().unwrap_or(Value::Null);
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {},
+                                "serverInfo": {"name": "oauth-fixture", "version": "1"}
+                            }
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/token",
+                post(|Form(_fields): Form<HashMap<String, String>>| async {
+                    Json(json!({
+                        "access_token": "rotated-access-secret",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "rotated-refresh-secret"
+                    }))
+                }),
+            )
+            .with_state(mcp_fixture);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let context = Context::root();
+        let credentials = CredentialsService::new(
+            &context,
+            Some(directory.path().join(".credentials.yaml")),
+            Some(directory.path().to_path_buf()),
+        );
+        let _authorization =
+            dsh_authorization::AuthorizationService::new(&context, credentials.clone());
+        let server_url = format!("http://{address}/mcp");
+        let issuer = format!("http://{address}");
+        let config = crate::McpOAuthConfig::resolve(crate::McpOAuthConfigInput {
+            credential_key: "mcp-client/integration".to_string(),
+            client_id: Some("fixture-client".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = McpOAuthCredentials::new(&context, config.clone()).unwrap();
+        let redirect_uri = "http://127.0.0.1:3080/api/mcp/oauth/callback/test";
+        let client_key = store.client_key(&server_url, &issuer, redirect_uri);
+        credentials
+            .write_record(
+                &client_key,
+                oauth_record(&ClientRecord::new(
+                    issuer.clone(),
+                    ClientInformation {
+                        client_id: "fixture-client".to_string(),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let grant = json!({
+            "version": 1,
+            "type": "mcp-oauth-grant",
+            "id": "6f1c3c1e-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "serverUrl": server_url,
+            "issuer": issuer,
+            "clientKey": client_key,
+            "clientId": "fixture-client",
+            "configuredClientId": "fixture-client",
+            "tokens": {
+                "access_token": "initial-access-secret",
+                "token_type": "Bearer",
+                "refresh_token": "initial-refresh-secret"
+            },
+            "expiresAt": 1,
+            "metadata": {
+                "authorizationServerUrl": issuer,
+                "authorizationServerMetadata": {
+                    "issuer": issuer,
+                    "token_endpoint": format!("http://{address}/token")
+                }
+            }
+        });
+        credentials
+            .write_record("mcp-client/integration", oauth_record(&grant).unwrap())
+            .unwrap();
+
+        let client = McpClient::connect_http_oauth_named(
+            "oauth",
+            &server_url,
+            HashMap::new(),
+            None,
+            Arc::new(store),
+        )
+        .await
+        .unwrap();
+        fixture.reject_all.store(true, Ordering::SeqCst);
+        let rejected = client.list_tools().await.unwrap_err();
+        assert_eq!(
+            rejected
+                .downcast_ref::<McpAuthorizationRequired>()
+                .map(|required| required.reason),
+            Some(McpAuthorizationReason::Rejected)
+        );
+        assert!(!rejected.to_string().contains("initial-access-secret"));
+        assert!(!rejected.to_string().contains("rotated-access-secret"));
+        let sent = fixture.authorization.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                "Bearer rotated-access-secret",
+                "Bearer rotated-access-secret",
+                "Bearer rotated-access-secret",
+                "Bearer rotated-access-secret",
+                "Bearer rotated-access-secret"
+            ]
+        );
+        let stored: Value = credentials.read_record("mcp-client/integration").unwrap();
+        assert_eq!(
+            stored["payload"]["tokens"]["access_token"],
+            "rotated-access-secret"
+        );
+        assert_eq!(
+            stored["payload"]["tokens"]["refresh_token"],
+            "rotated-refresh-secret"
+        );
+        client.close().await;
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

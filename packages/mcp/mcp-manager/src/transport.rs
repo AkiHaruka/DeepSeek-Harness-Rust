@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use crate::oauth_credentials::{McpAuthorizationReason, McpAuthorizationRequired, McpOAuthCredentials};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +56,7 @@ enum TransportInner {
         headers: HashMap<String, String>,
         client: Client,
         session_id: Mutex<Option<String>>,
+        oauth: Option<Arc<McpOAuthCredentials>>,
     },
 }
 
@@ -184,6 +186,7 @@ impl McpClient {
                 headers,
                 client: Client::new(),
                 session_id: Mutex::new(None),
+                oauth: None,
             },
             tools_changed_tx,
             server_name: server_name.to_string(),
@@ -195,6 +198,33 @@ impl McpClient {
         Ok(client)
     }
 
+    pub async fn connect_http_oauth_named(
+        server_name: &str,
+        url: &str,
+        headers: HashMap<String, String>,
+        tools_changed_tx: Option<mpsc::UnboundedSender<String>>,
+        oauth: Arc<McpOAuthCredentials>,
+    ) -> anyhow::Result<Self> {
+        let (cancelled, _) = watch::channel(false);
+        let client = Self {
+            next_id: AtomicU64::new(1),
+            closed_notified: AtomicBool::new(false),
+            inner: TransportInner::Http {
+                url: url.to_string(),
+                headers,
+                client: Client::new(),
+                session_id: Mutex::new(None),
+                oauth: Some(oauth),
+            },
+            tools_changed_tx,
+            server_name: server_name.to_string(),
+            instructions: Mutex::new(None),
+            protocol_version: Mutex::new(None),
+            cancelled,
+        };
+        client.initialize().await?;
+        Ok(client)
+    }
     async fn initialize(&self) -> anyhow::Result<()> {
         let result = self
             .request(
@@ -266,15 +296,18 @@ impl McpClient {
     }
 
     pub async fn call_tool(&self, name: &str, arguments: Value) -> anyhow::Result<Value> {
-        let result = self.request(
-            "tools/call",
-            json!({
-                "name": name,
-                "arguments": arguments,
-            }),
-        )
-        .await;
-        if result.as_ref().is_err_and(|error| error.to_string() == "MCP stdio transport closed")
+        let result = self
+            .request(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments,
+                }),
+            )
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.to_string() == "MCP stdio transport closed")
             && !self.closed_notified.swap(true, Ordering::AcqRel)
             && let Some(tx) = &self.tools_changed_tx
             && !self.server_name.is_empty()
@@ -366,13 +399,31 @@ impl McpClient {
                 headers,
                 client,
                 session_id,
+                oauth,
+                ..
             } => {
                 let mut req = client
                     .post(url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
                 for (k, v) in headers {
-                    req = req.header(k, v);
+                    if oauth.is_none() || !k.eq_ignore_ascii_case("authorization") {
+                        req = req.header(k, v);
+                    }
+                }
+                if let Some(credentials) = oauth {
+                    let mut grant = credentials.read(url)?;
+                    if grant.expires_at.is_some_and(|expiry| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs_f64()
+                            * 1000.0
+                            >= expiry
+                    }) {
+                        grant = credentials.refresh(url).await?;
+                    }
+                    req = req.bearer_auth(grant.tokens.access_token);
                 }
                 if let Some(sid) = session_id.lock().await.as_ref() {
                     req = req.header("Mcp-Session-Id", sid);
@@ -426,18 +477,67 @@ impl McpClient {
                 headers,
                 client,
                 session_id,
+                oauth,
             } => {
-                let mut req = client
-                    .post(url)
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json, text/event-stream");
-                for (k, v) in headers {
-                    req = req.header(k, v);
-                }
-                if let Some(sid) = session_id.lock().await.as_ref() {
-                    req = req.header("Mcp-Session-Id", sid);
-                }
-                let resp = req.json(&payload).send().await?;
+                let mut unauthorized_retry = false;
+                let mut sent_token: Option<String> = None;
+                let resp = loop {
+                    let mut req = client
+                        .post(url)
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json, text/event-stream");
+                    for (k, v) in headers {
+                        if oauth.is_none() || !k.eq_ignore_ascii_case("authorization") {
+                            req = req.header(k, v);
+                        }
+                    }
+                    if let Some(credentials) = oauth {
+                        let mut grant = credentials.read(url)?;
+                        if grant.expires_at.is_some_and(|expiry| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs_f64() * 1000.0 >= expiry
+                        }) {
+                            grant = credentials.refresh(url).await?;
+                        }
+                        sent_token = Some(grant.tokens.access_token.clone());
+                        req = req.bearer_auth(grant.tokens.access_token);
+                    }
+                    if let Some(sid) = session_id.lock().await.as_ref() {
+                        req = req.header("Mcp-Session-Id", sid);
+                    }
+                    let response = req.json(&payload).send().await?;
+                    if response.status() == reqwest::StatusCode::FORBIDDEN
+                        && oauth.is_some()
+                        && response
+                            .headers()
+                            .get(reqwest::header::WWW_AUTHENTICATE)
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| value.to_ascii_lowercase().contains("insufficient_scope"))
+                    {
+                        return Err(anyhow::Error::new(McpAuthorizationRequired {
+                            reason: McpAuthorizationReason::Scope,
+                        }));
+                    }
+                    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+                        && let Some(credentials) = oauth
+                    {
+                        if unauthorized_retry {
+                            return Err(anyhow::Error::new(McpAuthorizationRequired {
+                                reason: McpAuthorizationReason::Rejected,
+                            }));
+                        }
+                        unauthorized_retry = true;
+                        if let Some(token) = sent_token.as_deref() {
+                            credentials.refresh_if_access_token(url, token).await?;
+                        } else {
+                            credentials.refresh(url).await?;
+                        }
+                        continue;
+                    }
+                    break response;
+                };
                 if let Some(sid) = resp
                     .headers()
                     .get("mcp-session-id")

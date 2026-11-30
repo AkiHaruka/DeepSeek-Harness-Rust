@@ -121,6 +121,15 @@ pub type HttpRouteHandlerFn = Arc<
         + Sync,
 >;
 
+/// Unauthenticated route used only by browser redirect callbacks. The handler
+/// receives the exact path, raw query and headers so it can validate the
+/// redirect authority itself before admitting the response.
+pub type PublicHttpRouteHandlerFn = Arc<
+    dyn Fn(String, String, axum::http::HeaderMap) -> BoxFuture<'static, axum::response::Response>
+        + Send
+        + Sync,
+>;
+
 #[derive(Debug, Clone)]
 pub struct HttpEndpointContext {
     pub principal: crate::remote_access::PeerPrincipal,
@@ -169,6 +178,7 @@ pub struct TypertGatewayService {
     rpc_handlers: RwLock<HashMap<String, RpcHandlerFn>>,
     stream_openers: RwLock<HashMap<String, StreamOpenerFn>>,
     http_routes: RwLock<HashMap<String, HttpRouteHandlerFn>>,
+    public_http_routes: RwLock<HashMap<String, PublicHttpRouteHandlerFn>>,
     http_endpoints: RwLock<Vec<RegisteredHttpEndpoint>>,
     streaming_http_endpoints: RwLock<Vec<RegisteredStreamingHttpEndpoint>>,
     remote_access: RwLock<Option<Arc<crate::remote_access::RemoteAccessService>>>,
@@ -182,6 +192,7 @@ impl TypertGatewayService {
             rpc_handlers: RwLock::new(HashMap::new()),
             stream_openers: RwLock::new(HashMap::new()),
             http_routes: RwLock::new(HashMap::new()),
+            public_http_routes: RwLock::new(HashMap::new()),
             http_endpoints: RwLock::new(Vec::new()),
             streaming_http_endpoints: RwLock::new(Vec::new()),
             remote_access: RwLock::new(None),
@@ -304,6 +315,33 @@ impl TypertGatewayService {
         self.http_routes
             .write()
             .insert(path.into(), Arc::new(handler));
+    }
+
+    /// Register an unauthenticated GET route. The longest matching prefix
+    /// wins, and registration replaces the previous handler for that prefix.
+    pub fn register_public_http_route<F>(&self, path: impl Into<String>, handler: F)
+    where
+        F: Fn(
+                String,
+                String,
+                axum::http::HeaderMap,
+            ) -> BoxFuture<'static, axum::response::Response>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.public_http_routes
+            .write()
+            .insert(path.into(), Arc::new(handler));
+    }
+
+    pub fn match_public_http_route(&self, path: &str) -> Option<PublicHttpRouteHandlerFn> {
+        self.public_http_routes
+            .read()
+            .iter()
+            .filter(|(prefix, _)| path.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, handler)| Arc::clone(handler))
     }
 
     pub fn get_http_route(&self, path: &str) -> Option<HttpRouteHandlerFn> {

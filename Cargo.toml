@@ -44,6 +44,7 @@ members = [
     "packages/host/webserver",
     "packages/api/api",
     "packages/credentials/credentials",
+    "packages/credentials/authorization",
     "packages/attachment/attachment",
     "packages/interaction/interaction",
     "packages/terminal/terminal",
@@ -125,6 +126,7 @@ dsh-storage-domain = { path = "packages/storage/storage-domain" }
 dsh-gateway = { path = "packages/host/webserver" }
 dsh-api = { path = "packages/api/api" }
 dsh-credentials = { path = "packages/credentials/credentials" }
+dsh-authorization = { path = "packages/credentials/authorization" }
 dsh-attachment = { path = "packages/attachment/attachment" }
 dsh-interaction = { path = "packages/interaction/interaction" }
 dsh-terminal = { path = "packages/terminal/terminal" }
