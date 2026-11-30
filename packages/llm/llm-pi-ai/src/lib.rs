@@ -637,10 +637,11 @@ impl PiAiRouteAdapter {
         budget: &mut image_policy::ImageRequestBudget,
     ) -> Option<(String, String)> {
         let store = self.ctx.get::<AttachmentStore>()?;
-        let att_id = att
+        let raw_id = att
             .get("attachmentId")
             .or_else(|| att.get("id"))
             .and_then(|v| v.as_str())?;
+        let att_id = raw_id.strip_prefix("sha256:").unwrap_or(raw_id);
         let media_type = att
             .get("mediaType")
             .and_then(|v| v.as_str())
@@ -659,6 +660,62 @@ impl PiAiRouteAdapter {
             return None;
         }
         Some((media_type, b64))
+    }
+
+    fn preflight_request_images(
+        &self,
+        messages: &[RequestMessage],
+        policy: &image_policy::ImagePolicy,
+    ) -> Result<(), LlmError> {
+        let mut lengths = Vec::new();
+        let mut encoded_by_id: HashMap<String, usize> = HashMap::new();
+        let store = self.ctx.get::<AttachmentStore>();
+
+        for message in messages {
+            for block in message.content() {
+                let ContentBlock::Image {
+                    attachment,
+                    offloaded,
+                } = block
+                else {
+                    continue;
+                };
+                if *offloaded == Some(true) {
+                    continue;
+                }
+                let Some(raw_id) = attachment
+                    .get("attachmentId")
+                    .or_else(|| attachment.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let att_id = raw_id.strip_prefix("sha256:").unwrap_or(raw_id);
+                let b64_len = if let Some(&cached) = encoded_by_id.get(att_id) {
+                    cached
+                } else if let Some(ref store) = store
+                    && let Ok(bytes) = store.read_blob(att_id)
+                {
+                    let len = bytes.len().div_ceil(3) * 4;
+                    encoded_by_id.insert(att_id.to_string(), len);
+                    len
+                } else {
+                    0
+                };
+                lengths.push(b64_len);
+            }
+        }
+
+        let offload = image_policy::offloaded_image_prefix_count(
+            &lengths,
+            policy.max_request_images,
+            policy.max_request_image_bytes,
+            policy.image_offload_count_quantum,
+        );
+        if offload > 0 {
+            return Err(image_policy::image_offload_required_error(offload));
+        }
+        Ok(())
     }
 
     fn validate_replay(&self, assistant: &dsh_llm::AssistantMessage) {
@@ -732,6 +789,7 @@ impl PiAiRouteAdapter {
             .and_then(Value::as_u64)
             .and_then(|value| usize::try_from(value).ok());
         let mut image_budget = image_policy::ImageRequestBudget::new(policy, catalog_max_bytes);
+        self.preflight_request_images(&opts.messages, &policy)?;
 
         match protocol {
             ProtocolKind::OpenAiChatCompletions => {
@@ -956,7 +1014,10 @@ impl PiAiRouteAdapter {
                     offloaded,
                 } => {
                     if *offloaded == Some(true) {
-                        parts.push(json!({ "type": "text", "text": "[image omitted]" }));
+                        parts.push(json!({
+                            "type": "text",
+                            "text": image_policy::offloaded_image_text(attachment),
+                        }));
                     } else if let Some((mime, b64)) =
                         self.inline_image_base64(attachment, img_budget)
                     {
@@ -1030,13 +1091,20 @@ impl PiAiRouteAdapter {
                         attachment,
                         offloaded,
                     } = b
-                        && *offloaded != Some(true)
-                        && let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget)
                     {
-                        parts.push(json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{mime};base64,{b64}")
-                        }));
+                        if *offloaded == Some(true) {
+                            parts.push(json!({
+                                "type": "input_text",
+                                "text": image_policy::offloaded_image_text(attachment),
+                            }));
+                        } else if let Some((mime, b64)) =
+                            self.inline_image_base64(attachment, img_budget)
+                        {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{mime};base64,{b64}")
+                            }));
+                        }
                     }
                 }
                 vec![json!({ "type": "message", "role": role, "content": parts })]
@@ -1102,13 +1170,20 @@ impl PiAiRouteAdapter {
                         attachment,
                         offloaded,
                     } = b
-                        && *offloaded != Some(true)
-                        && let Some((mime, b64)) = self.inline_image_base64(attachment, img_budget)
                     {
-                        blocks.push(json!({
-                            "type": "image",
-                            "source": { "type": "base64", "media_type": mime, "data": b64 },
-                        }));
+                        if *offloaded == Some(true) {
+                            blocks.push(json!({
+                                "type": "text",
+                                "text": image_policy::offloaded_image_text(attachment),
+                            }));
+                        } else if let Some((mime, b64)) =
+                            self.inline_image_base64(attachment, img_budget)
+                        {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": { "type": "base64", "media_type": mime, "data": b64 },
+                            }));
+                        }
                     }
                 }
                 vec![json!({ "role": "user", "content": blocks })]
@@ -1121,7 +1196,11 @@ fn extract_text(blocks: &[ContentBlock]) -> String {
     blocks
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text } => Some(text.clone()),
+            ContentBlock::Image {
+                attachment,
+                offloaded: Some(true),
+            } => Some(image_policy::offloaded_image_text(attachment)),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -2761,5 +2840,85 @@ mod tests {
                 .contains("provider \"deepseek\" defaultInput must name at least one modality"),
             "{empty_input}"
         );
+    }
+
+    #[tokio::test]
+    async fn build_request_body_requests_offload_when_image_bytes_exceed_budget_and_projects_offloaded_placeholders()
+    {
+        let dir = std::env::temp_dir().join(format!("dsh_piai_img_test_{}", dsh_util::random_uuid()));
+        let ctx = Context::root();
+        let store = AttachmentStore::new(&ctx, Some(dir.clone()));
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+        let refs = store
+            .save_images(&[dsh_attachment::SaveImageAttachment {
+                data: png.clone(),
+                media_type: "image/png".to_string(),
+                name: Some("pixel.png".to_string()),
+            }])
+            .unwrap();
+        let att_val = serde_json::to_value(&refs[0]).unwrap();
+        let b64_len = png.len().div_ceil(3) * 4;
+
+        for api in ["openai-completions", "openai-responses", "anthropic-messages"] {
+            let adapter = PiAiRouteAdapter::new(
+                ctx.clone(),
+                "fake".into(),
+                serde_json::from_value(json!({
+                    "protocol": api,
+                    "baseURL": "https://example.invalid/v1",
+                    "maxRequestImageBytes": b64_len,
+                    "requestImageBudgetCount": 1,
+                    "models": [{ "id": "vision", "input": ["text", "image"] }]
+                }))
+                .unwrap(),
+                Client::new(),
+            )
+            .unwrap();
+
+            let mut overflow_opts = generate_options("vision");
+            overflow_opts.provider = "fake".to_string();
+            overflow_opts.messages = vec![
+                RequestMessage::Input(RequestUserInput {
+                    role: "user".to_string(),
+                    content: vec![ContentBlock::Image {
+                        attachment: att_val.clone(),
+                        offloaded: None,
+                    }],
+                }),
+                RequestMessage::Input(RequestUserInput {
+                    role: "user".to_string(),
+                    content: vec![ContentBlock::Image {
+                        attachment: att_val.clone(),
+                        offloaded: None,
+                    }],
+                }),
+            ];
+            let err = adapter.build_request_body(&overflow_opts).unwrap_err();
+            assert_eq!(err.code, "IMAGE_OFFLOAD_REQUIRED");
+            assert_eq!(err.offload_images, Some(1));
+
+            let mut offloaded_opts = overflow_opts.clone();
+            offloaded_opts.messages[0] = RequestMessage::Input(RequestUserInput {
+                role: "user".to_string(),
+                content: vec![ContentBlock::Image {
+                    attachment: att_val.clone(),
+                    offloaded: Some(true),
+                }],
+            });
+            let body = adapter.build_request_body(&offloaded_opts).unwrap();
+            let serialized = serde_json::to_string(&body).unwrap();
+            assert!(
+                serialized.contains("[image omitted to fit request image limits;"),
+                "{api}: {serialized}"
+            );
+            assert!(
+                serialized.contains("iVBORw0KGgo"),
+                "{api}: expected retained newest image in {serialized}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
